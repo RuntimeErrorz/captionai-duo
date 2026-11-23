@@ -37,8 +37,9 @@ for (let i = 2; i < process.argv.length; i++) {
   const seeds = args.seed != null ? [args.seed]
     : Array.from({ length: args.seeds }, (_v, i) => args.from + i);
   const failures = [];
-  const totals = { stallMs: 0, virtualMs: 0, translateBatches: 0, providerRequests: 0, provider429: 0,
-    sentItems: 0, cancels: 0, promptTokens: 0, completionTokens: 0, stallBreakdown: {} };
+  const totals = { stallMs: 0, maxSingleStallMs: 0, lagReseeds: 0, virtualMs: 0, translateBatches: 0,
+    providerRequests: 0, provider429: 0, sentItems: 0, cancels: 0, promptTokens: 0, completionTokens: 0,
+    stallBreakdown: {} };
   for (const seed of seeds) {
     const started = Date.now();
     const result = await runSeed(seed, {
@@ -60,6 +61,8 @@ for (let i = 2; i < process.argv.length; i++) {
       continue;
     }
     totals.stallMs += result.metrics.stallMs;
+    totals.maxSingleStallMs = Math.max(totals.maxSingleStallMs, result.metrics.maxSingleStallMs || 0);
+    totals.lagReseeds += result.metrics.lagReseeds || 0;
     totals.virtualMs += result.virtualMs;
     totals.translateBatches += result.metrics.translateBatches;
     totals.providerRequests += result.providerRequests;

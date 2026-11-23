@@ -19,7 +19,8 @@ const PROVIDER_SETTINGS = Object.freeze({
   limited: { aiBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
     aiModel: "gemini-3.5-flash-lite", aiRateLimitRpm: 15 },
   flaky: { aiBaseUrl: "https://api.example.test/v1", aiModel: "flaky-model", aiRateLimitRpm: 60 },
-  slow: { aiBaseUrl: "https://api.example.test/v1", aiModel: "thinking-model", aiRateLimitRpm: 15 }
+  slow: { aiBaseUrl: "https://api.example.test/v1", aiModel: "thinking-model", aiRateLimitRpm: 15 },
+  jittery: { aiBaseUrl: "https://api.example.test/v1", aiModel: "gemini-3.5-flash-lite", aiRateLimitRpm: 60 }
 });
 
 // ---- synthetic video ---------------------------------------------------------
@@ -139,7 +140,12 @@ class Checker {
     this.requests = new Map();
     this.recentCancels = [];
     this.sendTimes = [];
-    this.metrics = { translateBatches: 0, sentItems: 0, cancels: 0, stallMs: 0, paints: 0, stallBreakdown: {} };
+    this.metrics = {
+      translateBatches: 0, sentItems: 0, cancels: 0, stallMs: 0, maxSingleStallMs: 0,
+      lagReseeds: 0, paints: 0, stallBreakdown: {}
+    };
+    this.currentStallMs = 0;
+    this.lagSpin = { key: "", count: 0 };
     this.untranslatedSince = -1;
     this.paints = [];
   }
@@ -169,8 +175,10 @@ class Checker {
       const request = { requestId: message.requestId, start: message.requestStart, end: message.requestEnd,
         focus: message.focusGeneration, t: event.t };
       // The same range must not be re-sent right after it was cancelled: that
-      // pays the provider twice for work that was still in flight.
+      // pays the provider twice for work that was still in flight. Replacing a
+      // deliberately stuck writer at the same boundary is the one valid resend.
       for (const cancel of this.recentCancels) {
+        if (cancel.reason === "stuck-writer") continue;
         if (event.t - cancel.t <= 30 && cancel.start === request.start && cancel.end === request.end) {
           this.fail("cancelled-range-resent", { cancelled: cancel.requestId, resent: request.requestId,
             range: [request.start, request.end], reason: cancel.reason });
@@ -181,7 +189,7 @@ class Checker {
       while (this.sendTimes.length && event.t - this.sendTimes[0] > 1000) this.sendTimes.shift();
       if (this.sendTimes.length > 30) this.fail("request-hot-loop", { perSecond: this.sendTimes.length, at: event.t });
     } else if (message.type === "cancelAiTranslationRequest") {
-      this.noteCancel(this.requests.get(message.requestId), event.t, "request");
+      this.noteCancel(this.requests.get(message.requestId), event.t, message.reason || "request");
     } else if (message.type === "cancelAiTranslation") {
       const keep = new Set(Array.isArray(message.keepRequestIds) ? message.keepRequestIds : []);
       const before = Number(message.beforeFocusGeneration);
@@ -304,7 +312,13 @@ class Checker {
       !session.transCache.has(`${session.cueVideoId} g${group}`);
     if (missing) {
       this.metrics.stallMs += STEP_MS;
+      this.currentStallMs += STEP_MS;
+      if (this.currentStallMs > this.metrics.maxSingleStallMs) {
+        this.metrics.maxSingleStallMs = this.currentStallMs;
+      }
       this.attributeStall(session, group, now);
+    } else {
+      this.currentStallMs = 0;
     }
     const idle = session.semanticRequestMeta.size === 0 && session.transInflight.size === 0 &&
       background.__sim.aiControllers.size === 0 && this.provider.inFlight === 0;
@@ -442,6 +456,23 @@ async function runSeed(seed, options = {}) {
       ctx.syncPlayerToggle = () => {};
       ctx.semanticDisplayWidth = () => 1100;
       ctx.emitDebug = ((original) => (event, data) => {
+        if (event === "semantic-playback-lag-reseed") {
+          checker.metrics.lagReseeds++;
+          const live = ctx.__sim && ctx.__sim.session && ctx.__sim.session.semanticRequestMeta &&
+            ctx.__sim.session.semanticRequestMeta.get(`dsb:${data && data.regionIndex}`);
+          const spinKey = `${data && data.regionIndex}:${live && live.requestId || ""}`;
+          if (live && live.requestId && checker.lagSpin.key === spinKey) {
+            checker.lagSpin.count++;
+            if (checker.lagSpin.count >= 5) {
+              checker.observe(() => checker.fail("stuck-writer-reseed-spin", {
+                regionIndex: data && data.regionIndex, requestId: live.requestId,
+                spins: checker.lagSpin.count, at: world.clock.now
+              }));
+            }
+          } else {
+            checker.lagSpin = { key: spinKey, count: 1 };
+          }
+        }
         if (options.onDebug) options.onDebug(event, data, world.clock.now);
         debugTail.push({ t: world.clock.now, event, data: JSON.stringify(data || {}).slice(0, 300) });
         if (debugTail.length > 200) debugTail.shift();

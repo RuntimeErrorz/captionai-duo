@@ -59,6 +59,68 @@ test("accelerated JSONL publishes a complete unit before the next unit arrives",
   assert.equal(observer.result(true).length, 2);
 });
 
+test("promoting a prefetch observer flushes its buffered unit and switches to immediate publish", () => {
+  const progress = [];
+  const observer = loadJsonlStreamObserver()(sampleItems(), "zh-CN", (translations) => {
+    progress.push(Array.from(translations, (item) => String(item.id)));
+  }, { requestClass: "prefetch" });
+
+  // Prefetch holds the newest unit provisionally until another arrives.
+  observer.onTextDelta(wireUnit(rangeChunk(0, 1, "第一句。")) + "\n", false);
+  assert.deepEqual(progress, []);
+
+  // Promotion flushes immediately and makes subsequent units publish right away.
+  observer.promote();
+  assert.deepEqual(progress, [["0", "1"]]);
+
+  observer.onTextDelta(wireUnit(rangeChunk(2, 2, "第二句。")) + "\n", false);
+  assert.deepEqual(progress, [["0", "1"], ["2"]]);
+});
+
+test("JSONL frames and repairs an unescaped interior quote without swallowing following lines", () => {
+  const raw = '[[0,1,"好吧。嗯，">>是的。"]]\n[[2,2,"继续。"]]\n[]\n';
+  const framed = shared.aiJsonlObjects(raw, true);
+  assert.equal(framed.objects.length, 3);
+  const first = shared.aiJsonlRecordFromLine(framed.objects[0]);
+  const second = shared.aiJsonlRecordFromLine(framed.objects[1]);
+  assert.equal(first.record.type, "unit");
+  assert.equal(first.record.chunks[0][2], '好吧。嗯，">>是的。');
+  assert.equal(second.record.type, "unit");
+  assert.equal(second.record.chunks[0][2], "继续。");
+});
+
+test("JSONL allows empty translation for bracketed non-speech annotations alongside spoken text", () => {
+  const items = [
+    { id: "0", text: ">>", startMs: 0, endMs: 100, hardAfter: false },
+    { id: "1", text: "[snorts]", startMs: 100, endMs: 300, hardAfter: false },
+    { id: "2", text: "Hello.", startMs: 300, endMs: 800, hardAfter: false }
+  ];
+  const state = shared.createAiJsonlTranslationState(items, "zh-CN");
+  const accepted = shared.pushAiJsonlTranslationRecord(state, {
+    type: "unit",
+    chunks: [[0, 1, ""], [2, 2, "你好。"]]
+  });
+  assert.equal(accepted.ok, true);
+  assert.deepEqual(Array.from(accepted.ids), ["0", "1", "2"]);
+  assert.equal(accepted.translations[0].translation, "你好");
+});
+
+test("simple fallback recovers complete leading segments from a truncated JSON payload", () => {
+  const items = sampleItems();
+  const truncated = '{"segments":[{"start":0,"end":1,"translation":"我遇到了美国士兵。"},{"start":2,"end":3,"translation":"他们帮';
+  const strictDiag = {};
+  assert.equal(shared.segmentedTranslationsFromJsonText(truncated, items, strictDiag, "zh-CN", "en"), null);
+
+  const partialDiag = {};
+  const recovered = shared.segmentedTranslationsFromJsonText(
+    truncated, items, partialDiag, "zh-CN", "en", { allowPartial: true }
+  );
+  assert.ok(Array.isArray(recovered));
+  assert.deepEqual(Array.from(recovered, (item) => String(item.id)), ["0", "1"]);
+  assert.deepEqual(Array.from(recovered.deferredIds), ["2", "3"]);
+  assert.equal(recovered.streamPartial, true);
+});
+
 test("compact JSONL ranges expand into the same ordered alignment coverage", () => {
   const state = shared.createAiJsonlTranslationState(sampleItems(), "zh-CN");
   const accepted = shared.pushAiJsonlTranslationRecord(state, {

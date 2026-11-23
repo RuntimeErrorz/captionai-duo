@@ -78,7 +78,7 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
   const commitGuardLocal = trace && Number.isInteger(trace.commitGuardLocal) &&
     trace.commitGuardLocal > 0 && trace.commitGuardLocal < items.length
     ? trace.commitGuardLocal : -1;
-  const publishUnitsImmediately = !!(trace &&
+  let publishUnitsImmediately = !!(trace &&
     (String(trace.requestClass || "").startsWith("urgent") ||
       String(trace.requestClass || "") === "prefetch-fast"));
   const status = (stop, reason) => ({
@@ -294,6 +294,10 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
       }
       return status(false, "");
     },
+    promote() {
+      publishUnitsImmediately = true;
+      publishPending();
+    },
     hasProgress() {
       return state.translations.length > 0;
     },
@@ -342,6 +346,9 @@ async function aiSegmentBatchFetch(
   const streamObserver = createAiJsonlStreamObserver(
     items, targetLang, trace && trace.onProgress, trace, sourceLang
   );
+  if (trace && typeof trace.onRegisterPromote === "function") {
+    trace.onRegisterPromote(() => streamObserver.promote());
+  }
   let completion;
   try {
     completion = await aiRawCompletion(config, [
@@ -479,7 +486,7 @@ Translate every segment completely into the requested target language, preservin
   );
   const diagnostics = {};
   const translations = YTDS_SHARED.segmentedTranslationsFromJsonText(
-    completion.raw, items, diagnostics, targetLang, sourceLang
+    completion.raw, items, diagnostics, targetLang, sourceLang, { allowPartial: true }
   );
   if (!translations) {
     const err = new Error(`AI service returned an invalid simple semantic fallback: ${diagnostics.reason || "unknown reason"}`);
@@ -518,7 +525,17 @@ async function aiTranslateBatch(
   // context match; otherwise promotion would spend tokens on the same body.
   const key = `${AI_PROMPT_CACHE_VERSION}|scope:${scope}|` +
     `cache:${bypassCache ? "bypass" : "normal"}|${responseCacheId}`;
-  if (AI_BATCH_INFLIGHT.has(key)) return AI_BATCH_INFLIGHT.get(key);
+  const existingInflight = AI_BATCH_INFLIGHT.get(key);
+  if (existingInflight && (!existingInflight.signal || !existingInflight.signal.aborted)) {
+    return existingInflight.promise;
+  }
+  let inflightEntry = null;
+  const clearInflight = () => {
+    if (inflightEntry && AI_BATCH_INFLIGHT.get(key) === inflightEntry) AI_BATCH_INFLIGHT.delete(key);
+  };
+  if (signal && typeof signal.addEventListener === "function") {
+    signal.addEventListener("abort", clearInflight, { once: true });
+  }
   const pending = (async () => {
     const started = Date.now();
     const cached = bypassCache ? null : await readAiResponseCache(responseCacheId);
@@ -555,6 +572,7 @@ async function aiTranslateBatch(
           requestId: requestMeta && requestMeta.requestId || "",
           requestClass: priority,
           onProgress: requestMeta && requestMeta.onProgress,
+          onRegisterPromote: requestMeta && requestMeta.onRegisterPromote,
           commitGuardLocal: requestMeta && Number.isInteger(requestMeta.commitGuardLocal)
             ? requestMeta.commitGuardLocal : -1
         }
@@ -589,19 +607,21 @@ async function aiTranslateBatch(
           requestClass: `${priority}-fallback`
         }
       );
-      if (fallbackItems.length < items.length) {
+      const fallbackDeferred = Array.isArray(result.deferredIds) ? result.deferredIds : [];
+      const tailDeferred = fallbackItems.length < items.length
+        ? items.slice(fallbackItems.length).map((item) => String(item && item.id)) : [];
+      if (fallbackDeferred.length || tailDeferred.length) {
         Object.defineProperties(result, {
-          deferredIds: {
-            value: items.slice(fallbackItems.length).map((item) => String(item && item.id))
-          },
-          streamPartial: { value: true }
+          deferredIds: { value: fallbackDeferred.concat(tailDeferred), configurable: true },
+          streamPartial: { value: true, configurable: true }
         });
       }
       Object.defineProperty(result, "failures", { value: [] });
     }
     if (!result.streamPartial) await writeAiResponseCache(responseCacheId, result);
     return result;
-  })().finally(() => AI_BATCH_INFLIGHT.delete(key));
-  AI_BATCH_INFLIGHT.set(key, pending);
+  })().finally(clearInflight);
+  inflightEntry = { promise: pending, signal };
+  if (!signal || !signal.aborted) AI_BATCH_INFLIGHT.set(key, inflightEntry);
   return pending;
 }

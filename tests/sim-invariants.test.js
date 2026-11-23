@@ -72,3 +72,14 @@ test("a smaller request-items setting keeps every invariant", async () => {
   }
   assert.deepEqual(failures, []);
 });
+
+test("jittery provider with tail spikes, mid-stream pauses and truncations keeps all invariants", async () => {
+  // Seeds 11, 13 and 114 previously failed stuck-writer-reseed-spin on the
+  // jittery profile (2.4x playback, tail TTFB spikes, mid-token EOF, post-unit hangs).
+  const failures = [];
+  for (const seed of [11, 13, 114, 101, 102, 103]) {
+    const result = await runSeed(seed, { profile: "jittery", rate: 2.4 });
+    if (!result.ok) failures.push(`seed ${seed} ${result.invariant} ${JSON.stringify(result.detail)}`);
+  }
+  assert.deepEqual(failures, []);
+});

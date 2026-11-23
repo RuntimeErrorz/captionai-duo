@@ -64,6 +64,21 @@ function handleCancelAiTranslation(msg, sender, sendResponse) {
   return false;
 }
 
+function handlePromoteAiTranslationRequest(msg, sender, sendResponse) {
+  const requestId = String(msg.requestId || "");
+  if (!isYoutubeSender(sender) || !AI_REQUEST_ID_PATTERN.test(requestId) ||
+      !YTDS_SHARED.videoIdMatchesPageUrls(msg.videoId, senderPageUrls(sender))) {
+    sendResponse({ ok: false, error: "invalid promotion request" });
+    return false;
+  }
+  sendResponse({
+    ok: true,
+    promoted: typeof promoteAiRequestForSender === "function" &&
+      promoteAiRequestForSender(sender, msg.videoId, requestId)
+  });
+  return false;
+}
+
 function handleCancelAiTranslationRequest(msg, sender, sendResponse) {
   const requestId = String(msg.requestId || "");
   if (!isYoutubeSender(sender) || !AI_REQUEST_ID_PATTERN.test(requestId) ||
@@ -242,8 +257,14 @@ function handleTranslateBatch(msg, sender, sendResponse) {
     return false;
   }
   const controller = new AbortController();
+  let promoted = !!batch.urgent;
+  let promoteObserver = null;
   const unregisterController = registerAiController(
-    sender, msg.videoId, controller, batch.focusGeneration, batch.requestId, batch.urgent
+    sender, msg.videoId, controller, batch.focusGeneration, batch.requestId, batch.urgent,
+    () => {
+      promoted = true;
+      if (typeof promoteObserver === "function") promoteObserver();
+    }
   );
   const batchStarted = Date.now();
   if (batch.debug) appendDebug("background", "batch-start", batchStartDiagnostics(msg, batch));
@@ -257,6 +278,10 @@ function handleTranslateBatch(msg, sender, sendResponse) {
       fastPath: !!msg.fastPath,
       bypassCache: !!msg.bypassCache,
       commitGuardLocal: batch.commitGuardLocal,
+      onRegisterPromote: (fn) => {
+        promoteObserver = fn;
+        if (promoted && typeof fn === "function") fn();
+      },
       onProgress: (translations) => sendTranslationBatchProgress(sender, {
         type: "translationBatchProgress",
         requestId: batch.requestId,
@@ -287,6 +312,7 @@ const RUNTIME_MESSAGE_HANDLERS = Object.freeze({
     respondAsync(clearDebugLogs(), sendResponse, () => ({ ok: true })),
   cancelAiTranslation: handleCancelAiTranslation,
   cancelAiTranslationRequest: handleCancelAiTranslationRequest,
+  promoteAiTranslationRequest: handlePromoteAiTranslationRequest,
   translateBatch: handleTranslateBatch
 });
 

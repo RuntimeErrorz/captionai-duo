@@ -18,6 +18,8 @@
   const SAMPLE_LIMIT = 8;
   // Before anything is measured: a slow, rate-limited provider.
   const PRIOR_FIRST_MS = 7000;
+  const MIN_FIRST_MS = 2000;
+  const MAX_FIRST_MS = 14000;
   const PRIOR_ITEMS_PER_SECOND = 40;
   // Simulated against the fixed thresholds: 1.5 was worse everywhere (up
   // to +16% stall on slow providers), 2 cost requests, 3 matched or beat
@@ -26,7 +28,9 @@
   // A sentence's worth of items: the next commit of a producing stream is
   // due within this many items at the measured rate.
   const UNIT_ITEMS = 32;
-  const MIN_PROGRESS_GAP_MS = 1000;
+  // A live stream that is already producing should not be cancelled on a
+  // brief 3 s inter-sentence pause: restarting pays a fresh first byte.
+  const MIN_PROGRESS_GAP_MS = 2500;
 
   function scheduleLatencyCreate(key) {
     return { key: String(key || ""), firstMs: [], rates: [] };
@@ -63,28 +67,37 @@
     return sorted[Math.floor(sorted.length / 2)];
   }
 
-  // Conservative for the wait (the slowest recent first progress), typical
-  // for the rate (the median), so one fast response does not make a healthy
-  // slow writer look stuck.
+  function upperQuartile(list) {
+    const sorted = list.slice().sort((a, b) => a - b);
+    return sorted[Math.floor((sorted.length - 1) * 0.75)];
+  }
+
+  // Conservative for the wait (upper quartile, bounded so one retry-inflated
+  // outlier cannot stretch the stuck threshold to ~80 s), typical for the
+  // rate (median).
   function scheduleLatencyEstimate(stats) {
     const firsts = stats && Array.isArray(stats.firstMs) ? stats.firstMs : [];
     const rates = stats && Array.isArray(stats.rates) ? stats.rates.map((rate) => rate.value) : [];
+    const measuredFirst = firsts.length
+      ? Math.max(MIN_FIRST_MS, Math.min(MAX_FIRST_MS, upperQuartile(firsts)))
+      : PRIOR_FIRST_MS;
     return {
-      firstMs: firsts.length ? Math.max(...firsts) : PRIOR_FIRST_MS,
+      firstMs: measuredFirst,
       itemsPerSecond: rates.length ? median(rates) : PRIOR_ITEMS_PER_SECOND,
       measured: firsts.length > 0
     };
   }
 
   // A producing stream is still producing while its next commit is not
-  // overdue.
+  // overdue — and never replaced faster than a fresh first-progress wait.
   function scheduleProgressFresh(input) {
     const estimate = input && input.estimate || scheduleLatencyEstimate(null);
     const now = Number(input && input.now);
     const lastProgressAt = Number(input && input.lastProgressAt);
     if (!Number.isFinite(now) || !Number.isFinite(lastProgressAt) || lastProgressAt <= 0) return false;
     const gapMs = UNIT_ITEMS * 1000 / Math.max(1, estimate.itemsPerSecond);
-    return now - lastProgressAt < OVERDUE_FACTOR * Math.max(MIN_PROGRESS_GAP_MS, gapMs);
+    const limitMs = Math.max(OVERDUE_FACTOR * Math.max(MIN_PROGRESS_GAP_MS, gapMs), estimate.firstMs);
+    return now - lastProgressAt < limitMs;
   }
 
   // A request that has produced nothing yet is overdue once it has waited

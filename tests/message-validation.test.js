@@ -15,7 +15,7 @@ const WATCH = "https://www.youtube.com/watch?v=abcdefghijk";
 // Real sender/batch validators from state.js; AI work is replaced by spies.
 function loadRouter() {
   let listener = null;
-  const calls = { translate: 0, cancel: 0, slot: 0 };
+  const calls = { translate: 0, cancel: 0, promote: 0, slot: 0 };
   const context = {
     console, Date, Math, JSON, Map, Set, URL, AbortController, setTimeout, clearTimeout,
     YTDS_SHARED: loadShared(),
@@ -39,6 +39,7 @@ function loadRouter() {
     aiTranslateBatch: async () => { calls.translate++; return []; },
     cancelAiForSender: () => { calls.cancel++; },
     cancelAiRequestForSender: () => true,
+    promoteAiRequestForSender: () => { calls.promote++; return true; },
     sendTranslationBatchProgress: () => {}
   });
   vm.runInContext(messagesSource, context, { filename: "background/messages.js" });
@@ -93,4 +94,15 @@ test("unknown and legacy message types are ignored", () => {
     assert.equal(send({ type, videoId: "abcdefghijk" }, youtube), undefined, type);
   }
   assert.equal(calls.cancel, 0);
+});
+
+test("promotion validates sender, videoId and requestId before notifying the worker", () => {
+  const { send, calls } = loadRouter();
+  const youtube = { tab: { id: 1, url: WATCH }, url: WATCH };
+  assert.equal(send({ type: "promoteAiTranslationRequest", videoId: "abcdefghijk", requestId: "commit:1:1:0-10" },
+    { tab: { id: 1, url: "https://evil.example/" }, url: "https://evil.example/" }).ok, false);
+  assert.equal(send({ type: "promoteAiTranslationRequest", videoId: "otherVideo1", requestId: "commit:1:1:0-10" }, youtube).ok, false);
+  assert.equal(calls.promote, 0);
+  assert.equal(send({ type: "promoteAiTranslationRequest", videoId: "abcdefghijk", requestId: "commit:1:1:0-10" }, youtube).promoted, true);
+  assert.equal(calls.promote, 1);
 });

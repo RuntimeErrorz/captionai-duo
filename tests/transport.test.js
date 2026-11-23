@@ -237,7 +237,8 @@ function loadSemanticCommitHarness(translations, retryAttempt, options = {}) {
     }),
     sendRuntimeMessage: (message, callback) => {
       messages.push(message);
-      if (options.deferResponses && typeof callback === "function") {
+      if (typeof callback !== "function") return true;
+      if (options.deferResponses) {
         pendingCallbacks.push({ message, callback });
         return true;
       }
@@ -542,7 +543,11 @@ test("promoting a live prefetch reuses it instead of cancelling it", () => {
   const begin = vm.runInContext("beginAiRequest", context);
   assert.equal(begin("dsb:1", "commit", 1, 80, true), "");
   assert.equal(existing.urgent, true);
-  assert.equal(messages.length, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(messages)), [{
+    type: "promoteAiTranslationRequest",
+    videoId: "video",
+    requestId: "commit:4:10:1-80"
+  }]);
   assert.equal(context.captionSession.transInflight.has("dsb:1"), true);
 });
 
@@ -656,7 +661,9 @@ test("an accelerated target abandons stale prefetch after its range has been pas
   // Buffered output alone is not committed playback progress.
   assert.equal(isStale(request, 5873), true);
   request.progressCursor = 5794;
-  request.lastProgressAt = Date.now() - 3000;
+  request.lastProgressAt = Date.now() - 4000;
+  assert.equal(isStale(request, 5873), false, "brief 4 s mid-stream pause is not stale");
+  request.lastProgressAt = Date.now() - 8000;
   assert.equal(isStale(request, 5873), true);
   request.lastProgressAt = Date.now();
   assert.equal(isStale(request, 5873), false);
@@ -719,7 +726,11 @@ test("an overlapping live prefetch remains the single writer after its start is 
 
   assert.equal(keep(0, 50), true);
   assert.equal(request.urgent, true);
-  assert.deepEqual(harness.messages, []);
+  assert.deepEqual(JSON.parse(JSON.stringify(harness.messages)), [{
+    type: "promoteAiTranslationRequest",
+    videoId: "video",
+    requestId: "prefetch:0:1:0-100"
+  }]);
   assert.equal(harness.context.captionSession.semanticRequestMeta.has("dsp:0:0"), true);
 });
 
@@ -815,11 +826,13 @@ test("accelerated playback rebuilds a live urgent request after its safe cursor 
   request.startedAt = Date.now() - 13000;
   request.lastProgressAt = Date.now() - 1000;
   assert.equal(isLagging(request, { cursor: 96 }, 160), true);
-  // Producing: 64 items to go at 40 items/s keeps it.
+  // Producing: 64 items to go at 40 items/s keeps it, including a 4 s pause.
   request.progressCursor = 96;
   assert.equal(isLagging(request, { cursor: 96 }, 160), false);
+  request.lastProgressAt = Date.now() - 4000;
+  assert.equal(isLagging(request, { cursor: 96 }, 160), false);
   // Producing but silent far beyond the next expected commit: stuck.
-  request.lastProgressAt = Date.now() - 5000;
+  request.lastProgressAt = Date.now() - 8000;
   assert.equal(isLagging(request, { cursor: 96 }, 160), true);
 });
 
@@ -978,7 +991,12 @@ test("playback-lag reseed preserves a valid future runway", () => {
 
   assert.equal(harness.messages[0].type, "cancelAiTranslationRequest");
   assert.equal(harness.messages[0].requestId, stalled.requestId);
-  assert.equal(harness.messages.some((message) => message.requestId === future.requestId), false);
+  assert.equal(harness.messages.some((message) =>
+    message.type === "cancelAiTranslationRequest" && message.requestId === future.requestId
+  ), false);
+  assert.equal(harness.messages.some((message) =>
+    message.type === "promoteAiTranslationRequest" && message.requestId === future.requestId
+  ), true);
   assert.equal(harness.context.captionSession.semanticRequestMeta.get("dsp:0:48"), future);
   assert.equal(future.urgent, true);
   // The preserved future request already covers the reseeded cursor, so it
@@ -1670,7 +1688,127 @@ test("3x playback consumes a streamed future prefix before its response settles"
 
   assert.equal(harness.state.cursor, 96);
   assert.equal(harness.context.captionSession.transCache.has("video g80"), true);
-  assert.deepEqual(harness.messages, []);
+  assert.deepEqual(JSON.parse(JSON.stringify(harness.messages)), [{
+    type: "promoteAiTranslationRequest",
+    videoId: "video",
+    requestId: "prefetch:0:1:80-175"
+  }]);
+});
+
+test("playback-lag reseed replaces a stuck writer even when reseed starts at the same cursor", () => {
+  const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0, {
+    windowItems: 160, targetThrough: 128, urgentTarget: 128, playbackRate: 3
+  });
+  const groupKey = harness.context.groupKey;
+  harness.context.captionSession.transCache.set(groupKey(10), "committed left boundary");
+  harness.state.cursor = 11;
+  harness.state.commitFloor = 11;
+  const sessionToken = harness.context.captureCaptionSession();
+  const stuck = {
+    requestId: "commit:0:1:11-170",
+    regionIndex: 0,
+    requestStart: 11,
+    requestEnd: 170,
+    startedAt: Date.now() - 25000,
+    urgent: true,
+    reqEpoch: 1,
+    reqVid: "video",
+    focusGeneration: 0,
+    sessionToken,
+    progressCursor: 11,
+    lastProgressAt: 0,
+    progressTranslations: [],
+    progressRecoveryTranslations: []
+  };
+  harness.context.captionSession.semanticRequestMeta.set("dsb:0", stuck);
+  harness.context.captionSession.transInflight.add("dsb:0");
+  harness.context.sendRuntimeMessage = (message) => {
+    harness.messages.push(message);
+    return true;
+  };
+
+  // Backtrack from 20 hits committed group 10 -> requestStart is still 11.
+  // Because the writer is stuck, reseed must cancel and replace it instead of
+  // keeping it alive in a spin loop.
+  vm.runInContext("aiRequestBatch(20, true, true)", harness.context);
+
+  assert.equal(harness.messages[0].type, "cancelAiTranslationRequest");
+  assert.equal(harness.messages[0].requestId, stuck.requestId);
+  assert.equal(harness.messages[0].reason, "stuck-writer");
+  assert.equal(harness.messages[1].type, "translateBatch");
+  assert.equal(harness.messages[1].requestStart, 11);
+  assert.equal(harness.debug.some((entry) => entry.event === "semantic-reseed-kept-live-writer"), false);
+});
+
+test("scheduleLatencyEstimate ignores a single retry-inflated outlier and bounds firstMs", () => {
+  const shared = loadShared();
+  const stats = shared.scheduleLatencyCreate("test");
+  for (const ms of [1400, 1600, 1800, 1700, 2100, 1900, 2200, 27000]) {
+    shared.scheduleLatencyNote(stats, { firstMs: ms });
+  }
+  const estimate = shared.scheduleLatencyEstimate(stats);
+  assert.equal(estimate.firstMs, 2100, "upper quartile ignores the 27 s outlier");
+  assert.equal(shared.scheduleFirstOverdue({ now: 10000, startedAt: 0, estimate }), true);
+
+  const extreme = shared.scheduleLatencyCreate("extreme");
+  for (const ms of [30000, 35000, 40000, 45000]) shared.scheduleLatencyNote(extreme, { firstMs: ms });
+  assert.equal(shared.scheduleLatencyEstimate(extreme).firstMs, 14000, "firstMs estimate is capped");
+});
+
+test("connect timeout retry escalates its deadline and adapts first-byte history", async () => {
+  let attempt = 0;
+  const deadlinesSeen = [];
+  const context = loadHttpContext((_url, options) => {
+    attempt++;
+    return new Promise((resolve, reject) => {
+      const started = Date.now();
+      const timer = setTimeout(() => {
+        resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          text: async () => JSON.stringify({ choices: [{ message: { content: '[[0,0,"ok"]]' } }] })
+        });
+      }, attempt === 1 ? 200 : 85);
+      options.signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        deadlinesSeen.push(Date.now() - started);
+        const error = new Error("aborted");
+        error.name = "AbortError";
+        reject(error);
+      }, { once: true });
+    });
+  }, {
+    chrome: {
+      storage: { local: { get: async () => ({ aiApiKeys: {} }) } },
+      permissions: { contains: async () => true }
+    },
+    AI_NETWORK_TRACE_HEADER: "X-Test-Trace",
+    AI_MAX_ATTEMPTS: 3,
+    AI_TIMEOUT_FAST_MS: 5000,
+    AI_TIMEOUT_THINKING_MS: 5000,
+    AI_CONNECT_TIMEOUT_URGENT_MS: 60,
+    AI_CONNECT_TIMEOUT_PREFETCH_MS: 60,
+    retryDelayMs: () => 5,
+    aiNetworkAttemptTraceId: (id, n) => `${id}.${n}`,
+    aiNetworkFailureForTrace: () => null,
+    recordAiTokenUsage: async () => null
+  });
+  const config = {
+    endpoint: "https://api.example.test/v1/chat/completions",
+    baseUrl: "https://api.example.test/v1",
+    model: "tail-model",
+    rateLimitRpm: 0
+  };
+  // Seed four fast samples so attempt 1 starts at the 60 ms urgent floor.
+  for (let i = 0; i < 4; i++) vm.runInContext("recordAiFirstByte", context)(config, 30);
+  const result = await vm.runInContext("aiRawCompletion", context)(
+    config, [{ role: "user", content: "hi" }], null, 128, 0, { requestId: "t1", requestClass: "urgent" }
+  );
+  assert.equal(attempt, 2, "attempt 2 succeeded after escalating connect timeout");
+  assert.equal(result.raw, '[[0,0,"ok"]]');
+  assert.equal(result.diagnostics.attempts[0].connectTimeoutMs, 60);
+  assert.equal(result.diagnostics.attempts[1].connectTimeoutMs, Math.ceil(60 * 1.75));
 });
 
 test("a gapped future stream cannot block the accelerated urgent writer", () => {

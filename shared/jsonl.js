@@ -7,6 +7,17 @@
   const internal = globalThis["__captionAiDuoSharedModulesV1__"];
   if (!internal) throw new Error("CaptionAI shared modules loaded out of order");
 
+  // Inside a JSON array string, a closing quote is followed (after optional
+  // horizontal space) by a structural delimiter or end-of-line. A quote
+  // followed immediately by text (e.g. `">>`) is an unescaped interior quote.
+  function isInteriorStringQuote(source, quoteIndex) {
+    let next = quoteIndex + 1;
+    while (next < source.length && (source[next] === " " || source[next] === "\t")) next++;
+    if (next >= source.length) return false;
+    const ch = source[next];
+    return ch !== "," && ch !== "]" && ch !== "}" && ch !== "\r" && ch !== "\n";
+  }
+
   function repairArraySyntax(value) {
     const source = String(value || "");
     if (!/^\s*\[/.test(source)) return "";
@@ -31,8 +42,12 @@
         } else if (char === "\\") {
           escaped = true;
         } else if (char === '"') {
-          repaired += char;
-          inString = false;
+          if (isInteriorStringQuote(source, index)) {
+            repaired += '\\"';
+          } else {
+            repaired += char;
+            inString = false;
+          }
         } else if (char === "\r" || char === "\n") {
           repaired += "\\n";
           if (char === "\r" && source[index + 1] === "\n") index++;
@@ -120,7 +135,9 @@
       if (inString) {
         if (escaped) escaped = false;
         else if (char === "\\") escaped = true;
-        else if (char === '"') inString = false;
+        else if (char === '"' && !(stack.length >= 2 && isInteriorStringQuote(source, index))) {
+          inString = false;
+        }
         continue;
       }
       if (char === '"') { inString = true; continue; }
@@ -170,7 +187,9 @@
       if (inString) {
         if (escaped) escaped = false;
         else if (char === "\\") escaped = true;
-        else if (char === '"') inString = false;
+        else if (char === '"' && !(brackets.length >= 2 && isInteriorStringQuote(input, index))) {
+          inString = false;
+        }
         continue;
       }
       if (char === '"') {
@@ -218,7 +237,9 @@
       if (inString) {
         if (escaped) escaped = false;
         else if (char === "\\") escaped = true;
-        else if (char === '"') inString = false;
+        else if (char === '"' && !(brackets.length >= 2 && isInteriorStringQuote(text, index))) {
+          inString = false;
+        }
         continue;
       }
       if (char === '"') {
@@ -336,7 +357,9 @@
       if (inString) {
         if (escaped) escaped = false;
         else if (char === "\\") escaped = true;
-        else if (char === '"') inString = false;
+        else if (char === '"' && !(depth >= 2 && isInteriorStringQuote(text, index))) {
+          inString = false;
+        }
         continue;
       }
       if (char === '"') {
@@ -400,10 +423,53 @@
     return { ignored: false, records, record: null, error: "" };
   }
 
+  // Recover complete leading segment objects from a truncated simple-fallback
+  // payload (`{"segments":[{"start":0,"end":5,"translation":"..."},...`).
+  function extractLeadingSegmentObjects(value) {
+    const source = String(value || "");
+    const match = /"segments"\s*:\s*\[/.exec(source);
+    if (!match) return [];
+    const segments = [];
+    let index = match.index + match[0].length;
+    let depth = 0;
+    let objStart = -1;
+    let inString = false;
+    let escaped = false;
+    for (; index < source.length; index++) {
+      const char = source[index];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (char === "\\") escaped = true;
+        else if (char === '"') inString = false;
+        continue;
+      }
+      if (char === '"') { inString = true; continue; }
+      if (depth === 0) {
+        if (char === "]") break;
+        if (char === "{") { objStart = index; depth = 1; }
+        else if (!/[\s,]/.test(char)) break;
+      } else if (char === "{") {
+        depth++;
+      } else if (char === "}") {
+        depth--;
+        if (depth === 0 && objStart >= 0) {
+          try {
+            const parsed = JSON.parse(source.slice(objStart, index + 1));
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) segments.push(parsed);
+            else break;
+          } catch (_e) { break; }
+          objStart = -1;
+        }
+      }
+    }
+    return segments;
+  }
+
   Object.assign(internal, {
     compactJsonlCoordinate,
     aiJsonlObjects,
     aiJsonlOpenUnitChunks,
-    aiJsonlRecordFromLine
+    aiJsonlRecordFromLine,
+    extractLeadingSegmentObjects
   });
 })();

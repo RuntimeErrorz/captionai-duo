@@ -162,15 +162,21 @@
     return children.some(containsLegacyAlignmentIds);
   }
 
-  function segmentedTranslationsFromJsonText(value, items, diagnostics, targetLang, sourceLang) {
+  function segmentedTranslationsFromJsonText(value, items, diagnostics, targetLang, sourceLang, options) {
+    const allowPartial = !!(options && options.allowPartial);
     const reject = (reason) => {
       if (diagnostics && typeof diagnostics === "object") diagnostics.reason = reason;
       return null;
     };
     const parsed = jsonObjectFromText(value);
-    const segments = parsed && parsed.segments;
     if (containsLegacyAlignmentIds(parsed)) {
       return reject("legacy ids arrays are not supported; use start/end ranges");
+    }
+    let segments = parsed && parsed.segments;
+    if ((!Array.isArray(segments) || !segments.length) && allowPartial &&
+        typeof internal.extractLeadingSegmentObjects === "function") {
+      const recovered = internal.extractLeadingSegmentObjects(value);
+      if (recovered.length && !containsLegacyAlignmentIds(recovered)) segments = recovered;
     }
     if (!Array.isArray(segments) || !segments.length || !Array.isArray(items) || !items.length) {
       return reject("missing segments or current cue items");
@@ -178,6 +184,7 @@
     const expected = items.map((item) => String(item && item.id));
     const translations = [];
     let cursor = 0;
+    const stopOrReject = (reason) => allowPartial && translations.length > 0 ? "break" : reject(reason);
     for (const segment of segments) {
       const range = aiJsonlRangeIds(
         { expected }, segment && segment.start, segment && segment.end, cursor
@@ -189,33 +196,47 @@
       );
       if (range.error || !ids.length || !translation || untranslated ||
           cursor + ids.length > expected.length) {
-        return reject(range.error || untranslated || `invalid segment at cue offset ${cursor}`);
+        const res = stopOrReject(range.error || untranslated || `invalid segment at cue offset ${cursor}`);
+        if (res === "break") break;
+        return res;
       }
+      let badId = "";
       for (let i = 0; i < ids.length; i++) {
-        if (ids[i] !== expected[cursor + i]) {
-          return reject(`unexpected cue id ${ids[i]} at offset ${cursor + i}`);
-        }
+        if (ids[i] !== expected[cursor + i]) { badId = `unexpected cue id ${ids[i]} at offset ${cursor + i}`; break; }
       }
+      if (badId) { const res = stopOrReject(badId); if (res === "break") break; return res; }
       // A model-selected segment may not cross a locally established hard
       // timing boundary (the flag belongs to the item before the boundary).
+      let crossedHard = "";
       for (let i = cursor; i < cursor + ids.length - 1; i++) {
-        if (items[i] && items[i].hardAfter) {
-          return reject(`segment crosses hard boundary after cue ${expected[i]}`);
-        }
+        if (items[i] && items[i].hardAfter) { crossedHard = `segment crosses hard boundary after cue ${expected[i]}`; break; }
       }
+      if (crossedHard) { const res = stopOrReject(crossedHard); if (res === "break") break; return res; }
       const firstItem = items[cursor] || {};
       const lastItem = items[cursor + ids.length - 1] || {};
       const durationMs = Number(lastItem.endMs) - Number(firstItem.startMs);
       const sourceChars = items.slice(cursor, cursor + ids.length)
         .reduce((sum, item) => sum + String(item && item.text || "").length, 0);
       if (ids.length > 1 && aiUnitOversized(durationMs, sourceChars)) {
-        return reject(`oversized segment ${ids[0]}-${ids[ids.length - 1]}: ${durationMs}ms, ${sourceChars} chars`);
+        const res = stopOrReject(`oversized segment ${ids[0]}-${ids[ids.length - 1]}: ${durationMs}ms, ${sourceChars} chars`);
+        if (res === "break") break;
+        return res;
       }
       const unitId = `semantic-${ids[0]}-${ids[ids.length - 1]}`;
       for (const id of ids) translations.push({ id, translation, unitId });
       cursor += ids.length;
     }
-    if (cursor !== expected.length) return reject(`missing cue coverage after offset ${cursor}`);
+    if (cursor !== expected.length) {
+      if (allowPartial && translations.length > 0) {
+        Object.defineProperties(translations, {
+          deferredIds: { value: expected.slice(cursor) },
+          streamPartial: { value: true }
+        });
+        if (diagnostics && typeof diagnostics === "object") diagnostics.reason = "";
+        return translations;
+      }
+      return reject(`missing cue coverage after offset ${cursor}`);
+    }
     if (diagnostics && typeof diagnostics === "object") diagnostics.reason = "";
     return translations;
   }
@@ -270,6 +291,11 @@
       : "";
   }
 
+  function isNonSpeechAnnotation(value) {
+    const text = String(value == null ? "" : value).trim();
+    return /^\[[^\[\]]{1,40}\]$/.test(text);
+  }
+
   function aiJsonlChunkMayBeEmpty(stateValue, idsValue, offsetValue) {
     const state = stateValue && typeof stateValue === "object" ? stateValue : null;
     const ids = Array.isArray(idsValue) ? idsValue : [];
@@ -278,7 +304,8 @@
     return ids.every((_id, index) => {
       const source = String(state.items[offset + index] &&
         state.items[offset + index].text || "").trim();
-      return isSpeakerSwitchMarker(source) || !source || /^[\p{P}\s]+$/u.test(source);
+      return isSpeakerSwitchMarker(source) || isNonSpeechAnnotation(source) ||
+        !source || /^[\p{P}\s]+$/u.test(source);
     });
   }
 

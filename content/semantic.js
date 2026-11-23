@@ -212,6 +212,7 @@ function aiPrefetchAtCursor(regionIndex, cursorValue) {
           if (!request.urgent) {
             request.urgent = true;
             request.promotedAt = Date.now();
+            notifyAiRequestPromoted(request);
             emitDebug("ai-prefetch-promoted", {
               requestId: request.requestId, regionIndex, cursor: state.cursor
             });
@@ -268,6 +269,7 @@ function aiPrefetchAtCursor(regionIndex, cursorValue) {
       if (!request.urgent) {
         request.urgent = true;
         request.promotedAt = Date.now();
+        notifyAiRequestPromoted(request);
         emitDebug("ai-prefetch-promoted", {
           requestId: request.requestId, regionIndex, cursor: state.cursor
         });
@@ -310,7 +312,7 @@ function aiResponseWithBufferedProgress(request, response, state) {
   };
 }
 
-function reseedSemanticCommitState(regionIndex, targetGroup) {
+function reseedSemanticCommitState(regionIndex, targetGroup, forceReplace) {
   const regions = captionSession.semanticCommitRegions;
   const region = regions ? regions[regionIndex] : null;
   const state = semanticCommitState(regionIndex);
@@ -344,9 +346,10 @@ function reseedSemanticCommitState(regionIndex, targetGroup) {
     }
   }
   // A live writer that already starts at the reseed position and reaches the
-  // target is exactly the request a reseed would send: keep it.
+  // target is exactly the request a reseed would send: keep it — unless the
+  // caller is explicitly replacing a stuck or stale writer.
   const liveWriter = captionSession.semanticRequestMeta.get(`dsb:${regionIndex}`);
-  if (liveWriter && !liveWriter.prefetch && Number(liveWriter.requestStart) === requestStart &&
+  if (!forceReplace && liveWriter && !liveWriter.prefetch && Number(liveWriter.requestStart) === requestStart &&
       Number(liveWriter.requestEnd) >= effectiveTarget && state.cursor === requestStart &&
       liveWriter.reqEpoch === captionSession.cueEpoch && isCaptionSessionCurrent(liveWriter.sessionToken)) {
     if (!liveWriter.reseedKept) {
@@ -358,7 +361,7 @@ function reseedSemanticCommitState(regionIndex, targetGroup) {
     return state;
   }
   // Replace only the stalled writer; preserve future ranges that still reach the new cursor.
-  cancelAiRegionRequests(regionIndex, requestStart);
+  cancelAiRegionRequests(regionIndex, requestStart, forceReplace ? "stuck-writer" : "");
   const provenLeftBoundary = requestStart === region.start ||
     (requestStart > region.start && captionSession.transCache.has(groupKey(requestStart - 1)));
   YTDS_SHARED.commitStateReseed(state, requestStart,
@@ -791,7 +794,7 @@ function aiRequestBatch(gIdx, _includePredecessor = true, urgent = false, reques
   const playbackLagging = urgent && aiRequestIsPlaybackLagging(liveRequest, state, gIdx);
   if ((shouldReseed || stalePrefetch || playbackLagging) &&
       !canContinueAiInflight(regionIndex, state, gIdx)) {
-    state = reseedSemanticCommitState(regionIndex, gIdx);
+    state = reseedSemanticCommitState(regionIndex, gIdx, !!(stalePrefetch || playbackLagging));
     if (stalePrefetch) emitDebug("semantic-stale-prefetch-reseed", {
       regionIndex, targetGroup: gIdx, requestEnd: liveRequest.requestEnd,
       ageMs: Math.max(0, Date.now() - Number(liveRequest.startedAt))

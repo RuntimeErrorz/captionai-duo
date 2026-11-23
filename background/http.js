@@ -476,7 +476,7 @@ async function fetchAiStreamWithTimeout(
 }
 
 function registerAiController(
-  sender, videoId, controller, focusGeneration, requestId, urgent
+  sender, videoId, controller, focusGeneration, requestId, urgent, onPromote
 ) {
   const tabId = sender && sender.tab && sender.tab.id;
   if (!Number.isInteger(tabId)) return () => {};
@@ -485,7 +485,8 @@ function registerAiController(
     focusGeneration: Math.max(0, Math.floor(Number(focusGeneration) || 0)),
     requestId: String(requestId || ""),
     urgent: !!urgent,
-    controller
+    controller,
+    onPromote: typeof onPromote === "function" ? onPromote : null
   };
   const set = aiControllers.get(tabId) || new Set();
   set.add(entry);
@@ -494,6 +495,22 @@ function registerAiController(
     set.delete(entry);
     if (!set.size) aiControllers.delete(tabId);
   };
+}
+
+function promoteAiRequestForSender(sender, videoId, requestId) {
+  const tabId = sender && sender.tab && sender.tab.id;
+  const set = aiControllers.get(tabId);
+  const wanted = String(requestId || "");
+  if (!set || !wanted) return false;
+  let promoted = false;
+  for (const entry of Array.from(set)) {
+    if (entry.videoId === String(videoId || "") && entry.requestId === wanted) {
+      entry.urgent = true;
+      if (typeof entry.onPromote === "function") entry.onPromote();
+      promoted = true;
+    }
+  }
+  return promoted;
 }
 
 function cancelAiRequestForSender(sender, videoId, requestId) {
@@ -766,7 +783,7 @@ async function aiRawCompletion(
   const attempts = [];
   const timeoutMs = aiTotalTimeoutMs(config);
   const requestClass = String(trace.requestClass || "");
-  const connectTimeoutMs = aiConnectTimeoutMs(config, requestClass.startsWith("urgent"));
+  let connectTimeoutMs = aiConnectTimeoutMs(config, requestClass.startsWith("urgent"));
   for (let attempt = 0; attempt < AI_MAX_ATTEMPTS; attempt++) {
     const attemptNumber = attempt + 1;
     const networkTraceId = aiNetworkAttemptTraceId(trace.requestId, attemptNumber);
@@ -800,6 +817,10 @@ async function aiRawCompletion(
     } catch (cause) {
       const failure = await noteAiAttemptFailure(cause, attemptInfo, trace, externalSignal, attempt);
       if (failure.willRetry) {
+        if (attemptInfo.connectTimeout) {
+          recordAiFirstByte(config, connectTimeoutMs);
+          connectTimeoutMs = Math.min(AI_MAX_CONNECT_TIMEOUT_MS, Math.ceil(connectTimeoutMs * 1.75));
+        }
         await aiDelay(failure.delayMs);
         continue;
       }

@@ -163,12 +163,21 @@ function aiAlignedRecoveryInput(translationsValue, requestStartValue) {
 function aiBatchRetryKey(start, end, videoId, epoch) {
   return `${videoId}:${epoch}:${start}:${end}`;
 }
+function notifyAiRequestPromoted(request) {
+  if (!request || !request.requestId || typeof sendRuntimeMessage !== "function") return;
+  sendRuntimeMessage({
+    type: "promoteAiTranslationRequest",
+    videoId: captionSession.cueVideoId,
+    requestId: request.requestId
+  });
+}
 function beginAiRequest(inflightKey, kind, start, end, urgent) {
   const existing = captionSession.semanticRequestMeta.get(inflightKey);
   if (existing) {
     if (!urgent || existing.urgent) return "";
     existing.urgent = true;
     existing.promotedAt = Date.now();
+    notifyAiRequestPromoted(existing);
     emitCaptionStateTransition("semantic-request", "promoted", {
       requestId: existing.requestId, kind, start, end
     });
@@ -217,7 +226,7 @@ function aiPrefetchState(state) {
   if (!(state.prefetchResponses instanceof Map)) state.prefetchResponses = new Map();
   return state;
 }
-function cancelAiRegionRequests(regionIndex, preserveFromValue) {
+function cancelAiRegionRequests(regionIndex, preserveFromValue, cancelReason) {
   const wanted = Number(regionIndex);
   const preserveFrom = Number.isInteger(Number(preserveFromValue)) ? Number(preserveFromValue) : -1;
   if (!Number.isInteger(wanted)) return;
@@ -229,7 +238,8 @@ function cancelAiRegionRequests(regionIndex, preserveFromValue) {
     if (request && request.requestId) sendRuntimeMessage({
       type: "cancelAiTranslationRequest",
       videoId: captionSession.cueVideoId,
-      requestId: request.requestId
+      requestId: request.requestId,
+      ...(cancelReason ? { reason: cancelReason } : {})
     });
     releaseAiRequestOwner(key);
   }
