@@ -102,30 +102,18 @@ function loadHarness(options = {}) {
       cueToGroups: [[0]],
       sentGroups: groups,
       semanticCommitRegions: [{ start: 0, end: groupCount - 1 }],
-      semanticCommitRegions: [{ start: 0, end: groupCount - 1 }],
-      semanticGroupToCommitRegion: new Array(groupCount).fill(0),
       semanticGroupToCommitRegion: new Array(groupCount).fill(0),
       semanticCommitStateByRegion: new Map([[0, state]]),
-      semanticCommitStateByRegion: new Map([[0, state]]),
-      semanticGroupToBatch: groups.map((_g, id) => Math.floor(id / batchSize)),
       semanticGroupToBatch: groups.map((_g, id) => Math.floor(id / batchSize)),
       semanticBatchWindows: batchWindows,
-      semanticBatchWindows: batchWindows,
-      semanticRequestMeta: new Map(),
       semanticRequestMeta: new Map(),
       transInflight: new Set(),
       semanticRetryCounts: new Map(),
-      semanticRetryCounts: new Map(),
-      semanticExhaustedRegions: new Map(),
       semanticExhaustedRegions: new Map(),
       transCache: new Map(),
       semanticUnitCache: new Map(),
-      semanticUnitCache: new Map(),
-      semanticSourceCache: new Map(),
       semanticSourceCache: new Map(),
       semanticAlignedChunksCache: new Map(),
-      semanticAlignedChunksCache: new Map(),
-      semanticDisplayCache: new Map(),
       semanticDisplayCache: new Map(),
       semanticSpeculativeBackoffReason: "",
       semanticSpeculativeBackoffUntil: 0,
@@ -142,7 +130,6 @@ function loadHarness(options = {}) {
     },
     ...contentConstants(),
     // Scenario override: 16-item batch scopes keep the fixtures small.
-    SEMANTIC_CORE_ITEMS: 16,
     SEMANTIC_CORE_ITEMS: 16,
     emitDebug: () => {},
     emitCaptionStateTransition: () => {},
@@ -237,7 +224,7 @@ test("adaptive batch window reduces size when response has deferredIds", () => {
   assert.equal(harness.state.windowItems, vm.runInContext("Math.min(aiConfiguredRequestItems(), 96)", harness.context));
 });
 
-test("a request-limited profile prioritizes urgent commit over speculative prefetch", async () => {
+test("a request-limited profile prioritizes urgent commit over future-region lookahead", async () => {
   const harness = loadHarness({
     aiBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
     aiRateLimitRpm: 15,
@@ -245,8 +232,15 @@ test("a request-limited profile prioritizes urgent commit over speculative prefe
     targetThrough: 200,
     urgentTarget: 200
   });
-  harness.state.prefetchQueue.push(100);
-  harness.state.prefetchQueued.add(100);
+  harness.context.captionSession.semanticCommitRegions = [
+    { start: 0, end: 149 },
+    { start: 150, end: 299 }
+  ];
+  harness.context.captionSession.semanticGroupToCommitRegion = Array.from(
+    { length: 300 },
+    (_v, id) => (id < 150 ? 0 : 1)
+  );
+  harness.state.limitEnd = 149;
 
   const handleResult = vm.runInContext("handleAiBatchResult", harness.context);
 
@@ -254,7 +248,7 @@ test("a request-limited profile prioritizes urgent commit over speculative prefe
     regionIndex: 0,
     requestStart: 0,
     requestEnd: 63,
-    limitEnd: 299,
+    limitEnd: 149,
     itemCount: 64,
     effectiveGuardItems: 16,
     urgent: true,
@@ -272,11 +266,11 @@ test("a request-limited profile prioritizes urgent commit over speculative prefe
   // Wait for microtask (queueMicrotask)
   await Promise.resolve();
 
-  // The urgent commit request should be dispatched for region 0
+  // The urgent commit request should be dispatched first for region 0,
+  // before any non-urgent lookahead is launched for region 1.
   assert.ok(harness.messages.length >= 1);
   assert.equal(harness.messages[0].urgent, true);
   assert.equal(harness.messages[0].requestStart, 32);
-  // Speculative prefetch for 100 should NOT have been launched ahead of urgent commit
-  assert.equal(harness.messages.some((msg) => msg.requestStart === 100), false);
+  assert.equal(harness.messages.some((msg) => msg.requestStart === 150), false);
 });
 

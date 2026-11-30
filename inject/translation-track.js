@@ -3,6 +3,7 @@
 (() => {
   "use strict";
   if (window.__ytdsCaptionTranslationTrack) return;
+  const initialTransport = window.__ytdsCaptionTrackTransport;
 
   function normalizeSelection(value) {
     const text = String(value || "").trim().slice(0, 160);
@@ -19,7 +20,7 @@
       if (!isCurrent() || typeof opts.onNocues !== "function") return;
       opts.onNocues(String(reason || "fetch-error").slice(0, 160));
     };
-    const transport = window.__ytdsCaptionTrackTransport;
+    const transport = initialTransport || window.__ytdsCaptionTrackTransport;
     if (!trackId || trackId === "ai" || !sourceUrl || !transport) {
       noCues("source-unavailable");
       return;

@@ -23,11 +23,11 @@
   function aiSseEvents(value, flush) {
     const input = String(value || "");
     const events = [];
+    const boundaryPattern = /\r?\n\r?\n/g;
     let cursor = 0;
     while (true) {
-      const match = /\r?\n\r?\n/g;
-      match.lastIndex = cursor;
-      const boundary = match.exec(input);
+      boundaryPattern.lastIndex = cursor;
+      const boundary = boundaryPattern.exec(input);
       if (!boundary) break;
       const block = input.slice(cursor, boundary.index);
       cursor = boundary.index + boundary[0].length;

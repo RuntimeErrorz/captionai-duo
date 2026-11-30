@@ -40,6 +40,7 @@ const CONTENT_FILES = Object.freeze([
 const BACKGROUND_FILES = Object.freeze([
   "background/state.js",
   "background/network.js",
+  "background/rate-limit.js",
   "background/http.js",
   "background/translation.js",
   "background/messages.js"
@@ -99,12 +100,6 @@ function contentConstants() {
   return { ...contentConstantsCache };
 }
 
-function loadSharedGlobal() {
-  const root = path.resolve(__dirname, "..");
-  for (const file of SHARED_FILES) require(path.join(root, file));
-  return globalThis.YTDS_SHARED;
-}
-
 module.exports = {
   SHARED_FILES,
   MAIN_SHARED_FILES,
@@ -114,6 +109,5 @@ module.exports = {
   POPUP_FILES,
   readSourceFiles,
   loadShared,
-  loadSharedGlobal,
   contentConstants
 };

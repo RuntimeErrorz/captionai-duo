@@ -382,21 +382,11 @@ test("semanticCommitGuardStart matches monotonicSemanticCommitPlan.guardStart ac
   }
 });
 
-test("bridge hand-off commits the gap and eliminates adaptive-no-progress deadlocks (2.log scenario)", () => {
+test("gap hand-off commits up to the trailing guard boundary and lands on futureStart", () => {
   const requestStart = 7341;
   const futureStart = 7361; // gap of 20 items
-  const gap = futureStart - requestStart;
-  const maxItems = 208;
   const limitEnd = 10000;
-
-  // Bridge request size calculation using SSOT runway items
-  let count = Math.min(maxItems, limitEnd - requestStart + 1, gap + 1);
-  while (count < maxItems && count < limitEnd - requestStart + 1 &&
-      count - shared.semanticCommitRunwayItems(count, 16, 32) < gap) {
-    count++;
-  }
-  assert.equal(count, 52); // 52 items ensures guardStart (7341 + 52 - 32) = 7361 >= 7361
-  const requestEnd = requestStart + count - 1;
+  const requestEnd = requestStart + 52 - 1; // 52 items => guardStart = 7361
 
   // When sentences complete before futureStart (gap boundary 7361):
   const gapTranslations = [
@@ -409,7 +399,6 @@ test("bridge hand-off commits the gap and eliminates adaptive-no-progress deadlo
     gapTranslations, requestStart, requestEnd, limitEnd, 16, requestStart, 32
   );
 
-  // Assertions proving that the gap was fully crossed and committed:
   assert.equal(plan.commitStart, 7341);
   assert.equal(plan.commitThrough, 7360);
   assert.equal(plan.carryStart, 7361);

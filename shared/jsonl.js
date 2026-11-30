@@ -187,7 +187,8 @@
       if (inString) {
         if (escaped) escaped = false;
         else if (char === "\\") escaped = true;
-        else if (char === '"' && !(brackets.length >= 2 && isInteriorStringQuote(input, index))) {
+        else if (char === '"' && !(brackets.length >= 2 && brackets[brackets.length - 1] === "[" &&
+            isInteriorStringQuote(input, index))) {
           inString = false;
         }
         continue;
@@ -237,7 +238,8 @@
       if (inString) {
         if (escaped) escaped = false;
         else if (char === "\\") escaped = true;
-        else if (char === '"' && !(brackets.length >= 2 && isInteriorStringQuote(text, index))) {
+        else if (char === '"' && !(brackets.length >= 2 && brackets[brackets.length - 1] === "[" &&
+            isInteriorStringQuote(text, index))) {
           inString = false;
         }
         continue;
@@ -257,10 +259,8 @@
       }
     }
     if (lastChunkEnd < 0) return "";
-    try {
-      const parsed = JSON.parse(`${text.slice(0, lastChunkEnd)}]`);
-      if (Array.isArray(parsed) && parsed.length) return JSON.stringify(parsed);
-    } catch (_e) { /* the last complete chunk may still have malformed data */ }
+    const parsed = parseArray(`${text.slice(0, lastChunkEnd)}]`);
+    if (parsed && parsed.length) return JSON.stringify(parsed);
     return "";
   }
 
@@ -375,8 +375,8 @@
         if (depth === 1) {
           const raw = text.slice(chunkStart, index + 1);
           if (/^\[\s*\]$/.test(raw)) continue;
-          let parsed = null;
-          try { parsed = JSON.parse(raw); } catch (_e) { return chunks; }
+          const parsed = parseArray(raw);
+          if (!parsed) return chunks;
           const parts = aiJsonlTupleParts(parsed);
           if (!parts) return chunks;
           chunks.push(...parts);
@@ -465,11 +465,13 @@
     return segments;
   }
 
-  Object.assign(internal, {
+  internal.__jsonlProtocol = Object.freeze({
     compactJsonlCoordinate,
+    extractLeadingSegmentObjects
+  });
+  Object.assign(internal, {
     aiJsonlObjects,
     aiJsonlOpenUnitChunks,
-    aiJsonlRecordFromLine,
-    extractLeadingSegmentObjects
+    aiJsonlRecordFromLine
   });
 })();

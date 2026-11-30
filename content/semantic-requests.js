@@ -22,12 +22,6 @@ function releaseAiRequestOwner(inflightKey, request) {
   if (!aiRequestHolds().has(inflightKey)) captionSession.transInflight.delete(inflightKey);
   return released;
 }
-function releaseAiRequestOwnerOf(request) {
-  for (const [key, value] of captionSession.semanticRequestMeta.entries()) {
-    if (value === request) return releaseAiRequestOwner(key, request) ? key : "";
-  }
-  return "";
-}
 function holdAiRequestKey(inflightKey) {
   const hold = Object.freeze({ inflightKey });
   aiRequestHolds().set(inflightKey, hold);
@@ -74,7 +68,7 @@ function noteAiRequestProgress(request, nextCursor, streamed) {
     const stats = aiLatencyStats();
     if (!(Number(request.firstProgressAt) > 0)) {
       request.firstProgressAt = now;
-      request.firstProgressCursor = Number(request.progressCursor);
+      request.firstProgressCursor = nextCursor;
       YTDS_SHARED.scheduleLatencyNote(stats, { firstMs: now - Number(request.startedAt) });
     } else {
       YTDS_SHARED.scheduleLatencyNote(stats, { id: request.requestId,
@@ -94,15 +88,8 @@ function aiRequestHasProgress(request) {
   return YTDS_SHARED.scheduleProgressFresh({ now: Date.now(), lastProgressAt: request.lastProgressAt,
     estimate: aiLatencyEstimate() });
 }
-function aiRequestHasBufferedProgress(request) {
-  if (!request || !request.prefetch || !Array.isArray(request.progressTranslations)) return false;
-  const requestStart = Number(request.requestStart);
-  if (!Number.isInteger(requestStart)) return false;
-  return request.progressTranslations.some((item) => Number(item && item.id) === requestStart);
-}
 function aiRequestIsStaleForTarget(request, targetGroup) {
-  if (!request || request.urgent || aiRequestHasProgress(request) ||
-      (request.prefetch && aiRequestHasBufferedProgress(request))) return false;
+  if (!request || request.urgent || aiRequestHasProgress(request)) return false;
   // Playback has passed its whole range: it keeps its slot only while its
   // first progress is still expected (the provider's usual wait).
   const target = Number(targetGroup);
@@ -119,7 +106,7 @@ function aiRequestIsPlaybackLagging(request, state, targetGroup) {
     return false;
   }
   const target = Number(targetGroup);
-  if (!Number.isInteger(target) || !Number.isInteger(Number(state.cursor)) || target <= Number(state.cursor)) return false;
+  if (!Number.isInteger(target) || !Number.isInteger(Number(state.cursor)) || target < Number(state.cursor)) return false;
   return YTDS_SHARED.scheduleWriterStuck({
     now: Date.now(), requestStart: Number(request.requestStart),
     progressCursor: Number(request.progressCursor), startedAt: request.startedAt,
@@ -221,8 +208,6 @@ function finishAiRequest(inflightKey, requestId) {
 }
 function aiPrefetchState(state) {
   if (!state || typeof state !== "object") return null;
-  if (!Array.isArray(state.prefetchQueue)) state.prefetchQueue = [];
-  if (!(state.prefetchQueued instanceof Set)) state.prefetchQueued = new Set();
   if (!(state.prefetchResponses instanceof Map)) state.prefetchResponses = new Map();
   return state;
 }
@@ -230,28 +215,28 @@ function cancelAiRegionRequests(regionIndex, preserveFromValue, cancelReason) {
   const wanted = Number(regionIndex);
   const preserveFrom = Number.isInteger(Number(preserveFromValue)) ? Number(preserveFromValue) : -1;
   if (!Number.isInteger(wanted)) return;
-  const prefix = `dsp:${wanted}:`;
-  for (const [key, request] of Array.from(captionSession.semanticRequestMeta.entries())) {
-    if (key !== `dsb:${wanted}` && !String(key).startsWith(prefix)) continue;
-    if (preserveFrom >= 0 && request && request.prefetch &&
-        Number(request.requestEnd) >= preserveFrom) continue;
-    if (request && request.requestId) sendRuntimeMessage({
+  const inflightKey = `dsb:${wanted}`;
+  const request = captionSession.semanticRequestMeta.get(inflightKey);
+  if (request) {
+    if (request.requestId) sendRuntimeMessage({
       type: "cancelAiTranslationRequest",
       videoId: captionSession.cueVideoId,
       requestId: request.requestId,
       ...(cancelReason ? { reason: cancelReason } : {})
     });
-    releaseAiRequestOwner(key);
+    releaseAiRequestOwner(inflightKey, request);
   }
   const state = typeof semanticCommitState === "function" ? semanticCommitState(wanted) : null;
-  if (state) { aiPrefetchState(state);
+  if (state) {
+    aiPrefetchState(state);
     if (preserveFrom < 0) {
-      state.prefetchQueue.length = 0; state.prefetchQueued.clear(); state.prefetchResponses.clear();
+      state.prefetchResponses.clear();
     } else {
-      state.prefetchQueue = state.prefetchQueue.filter((start) => start >= preserveFrom);
-      state.prefetchQueued = new Set(state.prefetchQueue);
-      for (const [start, stored] of Array.from(state.prefetchResponses.entries()))
-        if (!stored || Number(stored.request && stored.request.requestEnd) < preserveFrom) state.prefetchResponses.delete(start);
+      for (const [start, stored] of Array.from(state.prefetchResponses.entries())) {
+        if (!stored || Number(stored.request && stored.request.requestEnd) < preserveFrom) {
+          state.prefetchResponses.delete(start);
+        }
+      }
     }
   }
 }
@@ -277,8 +262,6 @@ function cancelAiRequestsBeforeRegion(regionIndex) {
   for (const [index, state] of captionSession.semanticCommitStateByRegion.entries()) {
     if (Number(index) >= wanted) continue;
     aiPrefetchState(state);
-    state.prefetchQueue.length = 0;
-    state.prefetchQueued.clear();
     state.prefetchResponses.clear();
   }
 }
@@ -286,28 +269,6 @@ function cancelAiStaleSpeculativeRequests(regionIndex, targetGroup) {
   const wanted = Number(regionIndex);
   const target = Number(targetGroup);
   if (!Number.isInteger(wanted) || !Number.isInteger(target)) return;
-  const cancel = (inflightKey, request) => {
-    if (!request || !aiRequestIsStaleForTarget(request, target)) return false;
-    if (request.requestId) sendRuntimeMessage({
-      type: "cancelAiTranslationRequest",
-      videoId: captionSession.cueVideoId,
-      requestId: request.requestId
-    });
-    emitCaptionStateTransition("semantic-request", "cancelled", {
-      requestId: request.requestId,
-      reason: "stale-prefetch-target-passed",
-      regionIndex: wanted,
-      targetGroup: target,
-      requestStart: request.requestStart,
-      requestEnd: request.requestEnd
-    });
-    releaseAiRequestOwner(inflightKey);
-    return true;
-  };
-  for (const [key, request] of Array.from(captionSession.semanticRequestMeta.entries())) {
-    if (!request || !request.prefetch || request.regionIndex !== wanted) continue;
-    cancel(key, request);
-  }
   const state = typeof semanticCommitState === "function"
     ? semanticCommitState(wanted) : null;
   if (state) {
@@ -374,7 +335,15 @@ function aiTrimPrefetchCandidate(requestValue, responseValue, cursorValue) {
   return {
     start,
     request: { ...requestValue, requestStart: start, commitFloor: Math.max(cursor, start) },
-    response: { ...responseValue, translations, ...(responseValue.error !== undefined ? { error: responseValue.error } : {}), ...(responseValue.errorCode !== undefined ? { errorCode: responseValue.errorCode } : {}), ...(responseValue.providerCode !== undefined ? { providerCode: responseValue.providerCode } : {}), ...(responseValue.streamError !== undefined ? { streamError: responseValue.streamError } : {}) }
+    // Explicit copies preserve non-enumerable diagnostic properties defined via Object.defineProperties.
+    response: {
+      ...responseValue,
+      translations,
+      ...(responseValue.error !== undefined ? { error: responseValue.error } : {}),
+      ...(responseValue.errorCode !== undefined ? { errorCode: responseValue.errorCode } : {}),
+      ...(responseValue.providerCode !== undefined ? { providerCode: responseValue.providerCode } : {}),
+      ...(responseValue.streamError !== undefined ? { streamError: responseValue.streamError } : {})
+    }
   };
 }
 function reconcileAiPrefetchCandidates(stateValue, cursorValue) {
@@ -401,11 +370,9 @@ function storeAiPrefetchCandidate(stateValue, request, response) {
   return candidate;
 }
 
-
-// Live commit requests whose range contains `group`, keyed by inflight key.
 // Live commit writers the scheduler would send again right after a seek to
-// `group`: the writer whose range covers the target, and every lookahead lane
-// that runs from its region's cursor at or ahead of the target within reach.
+// `group`: the writer whose committable range covers the target, and every
+// lookahead lane that runs from its region's cursor at or ahead of the target.
 function aiCommitRequestsWantedAfterSeek(group) {
   const kept = new Map();
   const target = Number(group);
@@ -423,9 +390,15 @@ function aiCommitRequestsWantedAfterSeek(group) {
         request.reqEpoch !== captionSession.cueEpoch ||
         !isCaptionSessionCurrent(request.sessionToken)) continue;
     const start = Number(request.requestStart);
-    const covers = request.regionIndex === targetRegion && start <= target && target <= Number(request.requestEnd);
     const state = captionSession.semanticCommitStateByRegion &&
       captionSession.semanticCommitStateByRegion.get(request.regionIndex);
+    const commitStart = Math.max(
+      start,
+      Number.isInteger(Number(request.commitFloor)) ? Number(request.commitFloor) : start,
+      state && Number.isInteger(Number(state.cursor)) ? Number(state.cursor) : start
+    );
+    const covers = request.regionIndex === targetRegion &&
+      commitStart <= target && target <= Number(request.requestEnd);
     const lookaheadLane = request.regionIndex >= targetRegion && !!state && state.cursor === start &&
       start >= target && start <= reach;
     if (covers || lookaheadLane) kept.set(key, request);
@@ -473,8 +446,6 @@ function cancelAiPrefetchRequests() {
   }
   for (const state of captionSession.semanticCommitStateByRegion.values()) {
     aiPrefetchState(state);
-    state.prefetchQueue.length = 0;
-    state.prefetchQueued.clear();
     state.prefetchResponses.clear();
   }
 }
@@ -484,8 +455,10 @@ function scheduleAiBatchRetry(
   const key = aiBatchRetryKey(start, end, videoId, epoch);
   const attempt = captionSession.semanticRetryCounts.get(key) || 0;
   const rateLimited = !!(retryOptions && retryOptions.rateLimited);
-  const errorInfo = YTDS_SHARED.aiErrorDescriptor(retryOptions && retryOptions.error || retryOptions || { message: reason });
-  const errorMessage = YTDS_SHARED.aiErrorMessage(retryOptions && retryOptions.error != null ? retryOptions.error : retryOptions, reason);
+  const errorInput = retryOptions && retryOptions.error && typeof retryOptions.error === "object"
+    ? retryOptions.error : (retryOptions || { message: reason });
+  const errorInfo = YTDS_SHARED.aiErrorDescriptor(errorInput);
+  const errorMessage = YTDS_SHARED.aiErrorMessage(errorInput, reason);
   const maxAttempts = rateLimited ? AI_RATE_RETRY_LIMIT
     : /^(?:HTTP_\d+|AI_CONFIG_MISSING|AI_KEY_MISSING|AI_HOST_PERMISSION_MISSING|AI_OUTPUT_EXHAUSTED|AI_PROVIDER_FILTERED)$/.test(errorInfo.code) ? 0 : AI_COLD_RETRY_DELAYS_MS.length;
   // The worker's local concurrency cap only means "wait for a free slot";
@@ -505,7 +478,9 @@ function scheduleAiBatchRetry(
       start, end, attempts: attempt, reason: String(reason || "")
     });
     emitDebug("batch-retry-exhausted", { start, end, reason: String(reason || ""), errorCode: errorInfo.code });
-    if (captionSession.activeGroupIdx >= 0 &&
+    const activeCached = captionSession.activeGroupIdx >= 0 && captionSession.transCache &&
+      typeof groupKey === "function" && captionSession.transCache.has(groupKey(captionSession.activeGroupIdx));
+    if (!activeCached && captionSession.activeGroupIdx >= 0 &&
         captionSession.semanticGroupToCommitRegion[captionSession.activeGroupIdx] === regionIndex &&
         captionSession.activeCueIdx >= 0 && captionSession.cueList) {
       clearPendingTimer();

@@ -82,7 +82,7 @@ test("the violation check names broken lanes", () => {
 
 test("content code never assigns lane fields directly", () => {
   const fields = "cursor|commitFloor|limitEnd|targetThrough|urgentTarget|lookaheadThrough|windowItems|recoveryWindowItems|noProgressRange";
-  const assignment = new RegExp(`\\bstate\\.(${fields})\\s*=(?!=)`);
+  const assignment = new RegExp(`\\.(${fields})\\s*(?:[+\\-*/%&|^]?=(?!=)|\\+\\+|--)`);
   const dir = path.join(__dirname, "..", "content");
   const offenders = [];
   for (const file of fs.readdirSync(dir).filter((name) => name.endsWith(".js"))) {

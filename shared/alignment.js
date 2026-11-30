@@ -3,10 +3,10 @@
   "use strict";
   if (globalThis.YTDS_SHARED) return;
   const internal = globalThis["__captionAiDuoSharedModulesV1__"];
-  if (!internal || !internal.__translationProtocol) {
+  if (!internal || !internal.__translationProtocol || !internal.__jsonlProtocol) {
     throw new Error("CaptionAI shared modules loaded out of order");
   }
-  const compactJsonlCoordinate = internal.compactJsonlCoordinate;
+  const { compactJsonlCoordinate } = internal.__jsonlProtocol;
   const {
     aiJsonlAdjustUnitChunks,
     aiJsonlChunkHasSentenceBoundary,
@@ -221,6 +221,10 @@
           : { id: ids[i], translation, unitId });
       }
       cursor += ids.length;
+    }
+    if (pendingTrimmedCount > 0 && cursor + pendingTrimmedCount === completedCount) {
+      deferredIds.unshift(...expected.slice(cursor, completedCount));
+      cursor = completedCount;
     }
     if (cursor !== completedCount) return reject(`missing completed cue coverage after offset ${cursor}`);
     Object.defineProperty(translations, "deferredIds", { value: deferredIds });

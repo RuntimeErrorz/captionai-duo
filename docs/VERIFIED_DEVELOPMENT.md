@@ -69,13 +69,13 @@ npm run sim:fuzz -- --seed 20035
 ```
 
 Experiment flags fix one dimension: `--rpm N` (provider and setting),
-`--rate R` (every play action), `--ttfb A-B` (first-byte range), and
-`--profile fast|limited|slow|flaky`. A scheduling change is accepted only if
-it is no worse across a matrix of RPM 0-60, fast/medium/slow/flaky providers
-and 1-3x playback, on two disjoint fixed seed sets, for stall seconds,
-requests and items sent. This is how the provider and speed tiers were
-replaced by one policy (see ARCHITECTURE.md); a threshold that survives must
-show a measured loss when removed.
+`--rate R` (every play action), `--request-items N` (batch size), `--ttfb A-B`
+(first-byte range), and `--profile fast|limited|slow|flaky|jittery`. A
+scheduling change is accepted only if it is no worse across a matrix of RPM
+0-60, fast/medium/slow/flaky providers and 1-3x playback, on two disjoint fixed
+seed sets, for stall seconds, requests and items sent. This is how the provider
+and speed tiers were replaced by one policy (see ARCHITECTURE.md); a threshold
+that survives must show a measured loss when removed.
 
 A single `--seed` replays the identical event sequence with its trace. To compare
 with an older release, export it and run the same seeds against it:
@@ -83,10 +83,11 @@ with an older release, export it and run the same seeds against it:
 ```sh
 git archive <old-commit> | tar -x -C /tmp/old
 npm run sim:fuzz -- --seeds 60 --from 9000 --profile limited --root /tmp/old
-``` When a
-scheduling change is proposed, compare the per-profile totals on fixed seeds
-before and after; a failing seed is a reproducible fixture, but add a reduced
-unit test for the invariant it exposed.
+```
+
+When a scheduling change is proposed, compare the per-profile totals on fixed
+seeds before and after; a failing seed is a reproducible fixture, but add a
+reduced unit test for the invariant it exposed.
 
 Every fuzz run also attributes stall time (`stallBreakdown`): each stalled
 50 ms step is booked by playback phase (after start, seek, reload or rate
@@ -172,7 +173,8 @@ Perform the relevant checks whenever behavior crosses the browser boundary:
   and within the configured line budget.
 - Switch configuration profiles, including two profiles sharing one Base URL;
   exactly the selected model/key/parameters apply and only one retranslation starts.
-- Set a new non-DeepSeek Base URL: Chrome asks for that origin only; after
+- Set a local HTTP Base URL (`http://localhost:<port>/v1` or
+  `http://127.0.0.1:<port>/v1`): Chrome asks for that origin only; after
   granting (even if the popup closed), the open video retries translation. With
   the grant revoked in `chrome://extensions`, captions show
   `AI_HOST_PERMISSION_MISSING` and the popup offers **Allow access**.

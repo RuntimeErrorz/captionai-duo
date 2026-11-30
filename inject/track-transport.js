@@ -5,6 +5,26 @@
   if (window.__ytdsCaptionTrackTransport) return;
 
   const pageFetch = typeof window.fetch === "function" ? window.fetch.bind(window) : null;
+  const SESSION_PARAMS = [
+    "pot", "potc", "c", "cver", "cplayer", "cbr", "cbrver", "cos", "cosver", "cplatform"
+  ];
+  const NAMED_ENTITIES = Object.freeze({
+    amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " "
+  });
+
+  function isAllowedTimedtext(value) {
+    if (typeof YTDS_SHARED !== "undefined" && YTDS_SHARED &&
+        typeof YTDS_SHARED.isAllowedTimedtextUrl === "function") {
+      return YTDS_SHARED.isAllowedTimedtextUrl(value);
+    }
+    try {
+      const url = new URL(String(value || ""), location.href);
+      const host = url.hostname.toLowerCase();
+      return url.protocol === "https:" &&
+        (host === "youtube.com" || host.endsWith(".youtube.com")) &&
+        url.pathname.startsWith("/api/timedtext");
+    } catch (_e) { return false; }
+  }
 
   function hasTlang(value) {
     try {
@@ -51,8 +71,7 @@
   function hasSessionParams(value) {
     try {
       const params = new URL(value, location.href).searchParams;
-      return ["pot", "potc", "c", "cver", "cplayer", "cbr", "cbrver", "cos", "cosver", "cplatform"]
-        .some((name) => params.has(name));
+      return SESSION_PARAMS.some((name) => params.has(name));
     } catch (_e) { return false; }
   }
 
@@ -63,7 +82,7 @@
   function graftSessionParams(base, donor) {
     const target = new URL(base, location.href);
     const source = new URL(donor, location.href);
-    for (const name of ["pot", "potc", "c", "cver", "cplayer", "cbr", "cbrver", "cos", "cosver", "cplatform"]) {
+    for (const name of SESSION_PARAMS) {
       const value = source.searchParams.get(name);
       if (value !== null && !target.searchParams.has(name)) target.searchParams.set(name, value);
     }
@@ -124,15 +143,18 @@
 
   function decodeEntities(value) {
     const text = String(value || "").replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, "");
-    if (typeof document !== "undefined" && typeof DOMParser === "function") {
-      try {
-        const node = new DOMParser().parseFromString(`<body>${text}</body>`, "text/html").body;
-        if (node) return (node.textContent || "").replace(/\s+/g, " ").trim();
-      } catch (_e) { /* use the small entity table below */ }
-    }
-    return text.replace(/&(amp|lt|gt|quot|apos|#39|#x27);/gi, (_all, entity) => ({
-      amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", "#39": "'", "#x27": "'"
-    }[String(entity).toLowerCase()] || _all)).replace(/\s+/g, " ").trim();
+    return text.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (all, dec, hex, named) => {
+      if (dec !== undefined) {
+        const code = parseInt(dec, 10);
+        return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : all;
+      }
+      if (hex !== undefined) {
+        const code = parseInt(hex, 16);
+        return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : all;
+      }
+      const mapped = NAMED_ENTITIES[String(named).toLowerCase()];
+      return mapped !== undefined ? mapped : all;
+    }).replace(/\s+/g, " ").trim();
   }
 
   function timestampMs(value) {
@@ -146,7 +168,7 @@
   }
 
   function attributeValue(attributes, name) {
-    const match = new RegExp(`${name}=["']([^"']*)["']`, "i").exec(attributes || "");
+    const match = new RegExp(`(?:^|\\s)${name}\\s*=\\s*["']([^"']*)["']`, "i").exec(attributes || "");
     return match ? match[1] : "";
   }
 
@@ -171,14 +193,20 @@
     const cues = [];
     const source = String(text || "");
     const add = (attributes, value, seconds) => {
-      const startValue = attributeValue(attributes, seconds ? "start" : "t");
-      const durationValue = attributeValue(attributes, seconds ? "dur" : "d");
-      const start = Number(startValue) * (seconds ? 1000 : 1);
-      const duration = Number(durationValue || 0) * (seconds ? 1000 : 1);
+      const startValue = attributeValue(attributes, seconds ? "start" : "t").trim();
+      if (!startValue) return;
+      const durationValue = attributeValue(attributes, seconds ? "dur" : "d").trim();
+      const scale = seconds ? 1000 : 1;
+      const start = Number(startValue) * scale;
+      const duration = durationValue ? Number(durationValue) * scale : 0;
       const cueText = decodeEntities(value);
       if (cueText && Number.isFinite(start) && start >= 0) {
-        cues.push({ start: Math.round(start), dur: Math.max(0, Math.round(duration)),
-          text: cueText, lastOff: Math.round(start) });
+        cues.push({
+          start: Math.round(start),
+          dur: Number.isFinite(duration) ? Math.max(0, Math.round(duration)) : 0,
+          text: cueText,
+          lastOff: Math.round(start)
+        });
       }
     };
     let match;
@@ -221,6 +249,7 @@
 
   async function fetchJson3(url, markInternal) {
     if (!pageFetch) throw new Error("fetch unavailable");
+    if (!isAllowedTimedtext(url)) throw new Error("timedtext url not allowed");
     if (typeof markInternal === "function") markInternal(url);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
@@ -247,7 +276,7 @@
   }
 
   window.__ytdsCaptionTrackTransport = Object.freeze({
-    buildUrl, graftSessionParams, hasSessionParams, parseJson3, parseCaptionResponse, fetchJson3,
+    graftSessionParams, hasSessionParams, parseJson3, parseCaptionResponse,
     fetchCaptionCues, xhrResponseText,
     hasTlang, trackKindOf, sourceLanguageOf, vidOfUrl
   });

@@ -17,6 +17,8 @@ function configBoundedString(value, maxLength) {
 }
 
 function configFiniteNumber(value, fallback, min, max) {
+  if (value == null || typeof value === "boolean" ||
+      (typeof value === "string" && !value.trim())) return fallback;
   const number = Number(value);
   return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback;
 }
@@ -221,15 +223,17 @@ async function readCurrentConfigBackup() {
 
 async function restoreConfigBackup(backupValue) {
   const backup = normalizeConfigBackup(backupValue);
+  if (typeof cancelPendingSyncPatch === "function") cancelPendingSyncPatch();
+  if (typeof cancelPendingAiExtraBodySave === "function") cancelPendingAiExtraBodySave();
   const current = await chrome.storage.sync.get({ aiExtraBodyRevision: 0 });
   backup.settings.aiExtraBodyRevision = Math.max(
     Number(current.aiExtraBodyRevision) || 0,
     backup.settings.aiExtraBodyRevision
   ) + 1;
 
-  await Promise.all([
-    chrome.storage.sync.set(backup.settings),
-    chrome.storage.local.set(backup.local)
-  ]);
+  // Materialize local secrets/profiles before updating sync so storage.onChanged
+  // listeners in content/background never observe a new revision with stale local keys.
+  await chrome.storage.local.set(backup.local);
+  await chrome.storage.sync.set(backup.settings);
   return backup;
 }

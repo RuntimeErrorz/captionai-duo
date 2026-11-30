@@ -102,6 +102,39 @@
     return merged.trim();
   }
 
+  const ONSET_OUTLIER_FLOOR_MS = 900;
+  const ONSET_OUTLIER_RATIO = 2.5;
+  const ONSET_MIN_SAMPLES = 3;
+  const ONSET_NEIGHBOR_WINDOW = 8;
+  const LOCAL_CONCURRENCY_RETRY_MS = 1500;
+  const WORD_SEGMENTER = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
+
+  function lexicalMatches(value) {
+    if (/\s/u.test(value)) return Array.from(value.matchAll(/\S+/gu));
+    if (WORD_SEGMENTER) {
+      const segments = Array.from(WORD_SEGMENTER.segment(value));
+      const visible = segments.filter((segment) => /\S/u.test(segment.segment));
+      if (visible.length) {
+        return visible.map((segment) => ({ 0: segment.segment, index: segment.index }));
+      }
+    }
+    const chars = [];
+    let index = 0;
+    for (const char of Array.from(value)) {
+      chars.push({ 0: char, index });
+      index += char.length;
+    }
+    return chars;
+  }
+
+  function medianValue(values) {
+    if (!values.length) return 0;
+    const ordered = values.slice().sort((a, b) => a - b);
+    const middle = Math.floor(ordered.length / 2);
+    return ordered.length % 2 ? ordered[middle] : (ordered[middle - 1] + ordered[middle]) / 2;
+  }
+
   // Produce addressable lexical reference atoms without making any semantic
   // boundary decision. YouTube ASR word offsets are used when their token
   // sequence matches the normalized cue; otherwise positions are interpolated
@@ -113,23 +146,6 @@
       const cue = list[cueIndex] || {};
       const text = String(cue.text || "").replace(/\s+/g, " ").trim();
       if (!text) continue;
-      const lexicalMatches = (value) => {
-        if (/\s/u.test(value)) return Array.from(value.matchAll(/\S+/gu));
-        if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
-          const segments = Array.from(new Intl.Segmenter(undefined, { granularity: "word" }).segment(value));
-          const visible = segments.filter((segment) => /\S/u.test(segment.segment));
-          if (visible.length) {
-            return visible.map((segment) => ({ 0: segment.segment, index: segment.index }));
-          }
-        }
-        const chars = [];
-        let index = 0;
-        for (const char of Array.from(value)) {
-          chars.push({ 0: char, index });
-          index += char.length;
-        }
-        return chars;
-      };
       const matches = lexicalMatches(text);
       if (!matches.length) continue;
 
@@ -181,11 +197,7 @@
         const interval = starts[index + 1] - starts[index];
         if (Number.isFinite(interval) && interval > 0) positiveIntervals.push(interval);
       }
-      const orderedIntervals = positiveIntervals.slice().sort((a, b) => a - b);
-      const middle = Math.floor(orderedIntervals.length / 2);
-      const typicalInterval = orderedIntervals.length
-        ? orderedIntervals.length % 2 ? orderedIntervals[middle]
-          : (orderedIntervals[middle - 1] + orderedIntervals[middle]) / 2 : 0;
+      const typicalInterval = medianValue(positiveIntervals);
       const pauseAfter = (index, atomStart, nextStart) => {
         if (!useTimedOffsets || index >= starts.length - 1) return 0;
         const interval = Math.max(0, nextStart - atomStart);
@@ -198,8 +210,8 @@
         // baseline prevents uniformly slow speech from becoming a fabricated
         // boundary, while preserving a real one-second onset gap such as the
         // common ASR shape where the first segment has an implicit zero offset.
-        if (positiveIntervals.length < 3 || !typicalInterval ||
-            interval < Math.max(900, typicalInterval * 2.5)) return 0;
+        if (positiveIntervals.length < ONSET_MIN_SAMPLES || !typicalInterval ||
+            interval < Math.max(ONSET_OUTLIER_FLOOR_MS, typicalInterval * ONSET_OUTLIER_RATIO)) return 0;
         // Without word durations the exact silence is unknowable. Keep the
         // observed onset gap as the conservative signal sent to the model;
         // it must not be erased merely because the preceding word's duration
@@ -243,8 +255,8 @@
       const interval = Number(next.start) - Number(current.start);
       if (!Number.isFinite(interval) || interval <= 0) continue;
       const nearbyIntervals = [];
-      const from = Math.max(0, index - 8);
-      const through = Math.min(atoms.length - 2, index + 8);
+      const from = Math.max(0, index - ONSET_NEIGHBOR_WINDOW);
+      const through = Math.min(atoms.length - 2, index + ONSET_NEIGHBOR_WINDOW);
       for (let neighbor = from; neighbor <= through; neighbor++) {
         if (neighbor === index) continue;
         const left = atoms[neighbor];
@@ -253,13 +265,9 @@
         const value = Number(right.start) - Number(left.start);
         if (Number.isFinite(value) && value > 0) nearbyIntervals.push(value);
       }
-      if (nearbyIntervals.length < 3) continue;
-      nearbyIntervals.sort((a, b) => a - b);
-      const middle = Math.floor(nearbyIntervals.length / 2);
-      const typicalInterval = nearbyIntervals.length % 2
-        ? nearbyIntervals[middle]
-        : (nearbyIntervals[middle - 1] + nearbyIntervals[middle]) / 2;
-      if (!typicalInterval || interval < Math.max(900, typicalInterval * 2.5)) continue;
+      if (nearbyIntervals.length < ONSET_MIN_SAMPLES) continue;
+      const typicalInterval = medianValue(nearbyIntervals);
+      if (!typicalInterval || interval < Math.max(ONSET_OUTLIER_FLOOR_MS, typicalInterval * ONSET_OUTLIER_RATIO)) continue;
       current.pauseAfterMs = Math.max(Number(current.pauseAfterMs) || 0,
         Math.round(interval));
     }
@@ -277,9 +285,11 @@
     const atomList = Array.isArray(atoms) ? atoms : [];
     if (!atomList.length) return [];
     const limits = limitsValue && typeof limitsValue === "object" ? limitsValue : {};
-    const coreItems = Math.max(1, Math.min(300,
+    const maxItems = typeof internal.aiRequestItemsLimit === "function"
+      ? internal.aiRequestItemsLimit() : 320;
+    const coreItems = Math.max(1, Math.min(maxItems,
       Math.floor(Number(limits.coreItems) || atomList.length)));
-    const requestItems = Math.max(coreItems, Math.min(300,
+    const requestItems = Math.max(coreItems, Math.min(maxItems,
       Math.floor(Number(limits.requestItems) ||
         (protectAdjacentWindows ? coreItems * 2 : coreItems))));
     const windows = [];
@@ -299,12 +309,6 @@
     const count = Math.max(0, Math.floor(Number(itemCountValue) || 0));
     const limit = Math.max(0, Math.floor(Number(guardLimitValue) || 0));
     return Math.min(limit, Math.floor(count / 3));
-  }
-
-  function semanticCommitRunwayItems(itemCountValue, guardLimitValue, minimumRunwayValue) {
-    const effectiveGuard = semanticEffectiveGuardItems(itemCountValue, guardLimitValue);
-    const minimumRunway = Math.max(0, Math.floor(Number(minimumRunwayValue) || 0));
-    return Math.max(effectiveGuard, minimumRunway);
   }
 
   function semanticCommitGuardStart(
@@ -385,8 +389,7 @@
       unit.members.sort((a, b) => a - b);
       let contiguous = true;
       for (let i = 0; i < unit.members.length; i++) {
-        if (unit.members[i] !== unit.members[0] + i ||
-            (i > 0 && unit.members[i] === unit.members[i - 1])) {
+        if (unit.members[i] !== unit.members[0] + i) {
           contiguous = false;
           break;
         }
@@ -556,11 +559,6 @@
       ? `ai-batch:${batch}` : `ai-group:${group}`;
   }
 
-  // Return the starts of the next distinct semantic request windows. Looking
-  // ahead by raw cue/group count is not enough: several adjacent groups often
-  // belong to the same already in-flight DeepSeek batch and therefore do not
-  // warm any future network request.
-
   function aiConcurrencyStatus(activeValue, maxActiveValue, urgentValue) {
     const active = Math.max(0, Math.floor(Number(activeValue) || 0));
     const maxActive = Math.max(1, Math.floor(Number(maxActiveValue) || 1));
@@ -570,7 +568,7 @@
     if (urgentValue) return { allowed: true, reason: "urgent-bypass", retryAfterMs: 0 };
     return active < maxActive
       ? { allowed: true, reason: "", retryAfterMs: 0 }
-      : { allowed: false, reason: "local-concurrency", retryAfterMs: 1500 };
+      : { allowed: false, reason: "local-concurrency", retryAfterMs: LOCAL_CONCURRENCY_RETRY_MS };
   }
 
   // ---- region commit state ---------------------------------------------------
@@ -642,9 +640,14 @@
   function commitStateSkipCommitted(state, cursorValue, limitEndValue) {
     const cursor = commitStateInt(cursorValue, NaN);
     if (!state || !Number.isInteger(cursor) || cursor < state.cursor) return false;
+    const moved = cursor > state.cursor;
     state.cursor = cursor;
-    state.commitFloor = cursor;
+    state.commitFloor = Math.max(cursor, state.commitFloor);
     state.limitEnd = commitStateInt(limitEndValue, state.limitEnd);
+    if (moved) {
+      state.recoveryWindowItems = false;
+      state.noProgressRange = "";
+    }
     return true;
   }
 
@@ -702,7 +705,7 @@
     return problems;
   }
 
-  Object.assign(internal, { cuePauseMs, semanticPauseThresholds, semanticPauseKind, mergeTimedCueTexts, cueReferenceAtoms, referenceBatchWindows, semanticEffectiveGuardItems, semanticCommitRunwayItems, semanticCommitGuardStart, monotonicSemanticCommitPlan, shouldReseedSemanticCommitState, semanticCommitRequestPlan, semanticCommitWindowPlan, pendingTranslationScopeKey, aiConcurrencyStatus,
+  Object.assign(internal, { cuePauseMs, semanticPauseThresholds, semanticPauseKind, mergeTimedCueTexts, cueReferenceAtoms, referenceBatchWindows, semanticEffectiveGuardItems, semanticCommitGuardStart, monotonicSemanticCommitPlan, shouldReseedSemanticCommitState, semanticCommitRequestPlan, semanticCommitWindowPlan, pendingTranslationScopeKey, aiConcurrencyStatus,
     commitStateCreate, commitStateAdvance, commitStateReseed, commitStateComplete, commitStateSkipCommitted,
     commitStateRaiseDemand, commitStateExtendLookahead, commitStateDropDemand, commitStateNoProgress,
     commitStateViolations });

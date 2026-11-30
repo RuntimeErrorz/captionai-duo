@@ -29,11 +29,12 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
+const { StringDecoder } = require("node:string_decoder");
 const { startFakeProvider, cuesFromFile, analyze } = require("./lib/e2e-common");
 
 const root = path.resolve(__dirname, "..");
 const args = {
-  video: "v9PmiWRdDA0", proxy: "127.0.0.1:7890", headful: false, provider: "fake",
+  video: "v9PmiWRdDA0", proxy: process.env.HTTPS_PROXY || "", headful: false, provider: "fake",
   model: "gemini-3.5-flash-lite", rpm: 15, keep: false, out: path.join(root, "e2e-results"), cues: "auto",
   login: false, persistent: false,
   profileDir: path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), ".local", "share"), "CaptionAI-E2E", "profile")
@@ -139,9 +140,22 @@ class Cdp {
     this.nextId = 1;
     this.pending = new Map();
     this.handlers = [];
+    this.closedError = null;
+    const decoder = new StringDecoder("utf8");
     let buffer = "";
+    const failAll = (reason) => {
+      if (this.closedError) return;
+      this.closedError = reason instanceof Error ? reason : new Error(String(reason || "CDP pipe closed"));
+      for (const { reject } of this.pending.values()) reject(this.closedError);
+      this.pending.clear();
+    };
+    child.on("exit", (code, signal) => failAll(`Chrome exited (${signal || code})`));
+    child.on("error", (err) => failAll(err));
+    child.stdio[3].on("error", (err) => failAll(err));
+    child.stdio[4].on("error", (err) => failAll(err));
+    child.stdio[4].on("close", () => failAll("CDP read pipe closed"));
     child.stdio[4].on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
+      buffer += decoder.write(chunk);
       let end;
       while ((end = buffer.indexOf("\0")) >= 0) {
         const message = JSON.parse(buffer.slice(0, end));
@@ -158,6 +172,7 @@ class Cdp {
     });
   }
   send(method, params = {}, sessionId) {
+    if (this.closedError) return Promise.reject(this.closedError);
     const id = this.nextId++;
     const message = { id, method, params, ...(sessionId ? { sessionId } : {}) };
     return new Promise((resolve, reject) => {
@@ -516,7 +531,11 @@ async function main() {
       report.failures.push(`video played ${Math.round(played)} s of the intended ${Math.round(intended)} s`);
     }
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    fs.writeFileSync(path.join(args.out, `e2e-${stamp}.json`), JSON.stringify({ report, committed, bundle }, null, 1));
+    const serialized = JSON.stringify({ report, committed, bundle }, null, 1);
+    if (secret && serialized.includes(secret)) {
+      throw new Error("Refusing to write e2e result: API key appeared in output payload");
+    }
+    fs.writeFileSync(path.join(args.out, `e2e-${stamp}.json`), serialized);
     const { requestLog, ...brief } = report;
     console.log(JSON.stringify(brief, null, 1));
     process.exitCode = report.failures.length ? 1 : 0;

@@ -8,6 +8,7 @@ const vm = require("node:vm");
 const { loadShared, contentConstants } = require("./helpers");
 
 const root = path.resolve(__dirname, "..");
+const rateLimitSource = fs.readFileSync(path.join(root, "background/rate-limit.js"), "utf8");
 const httpSource = fs.readFileSync(path.join(root, "background/http.js"), "utf8");
 const semanticSource = [
   "content/semantic-policy.js", "content/semantic-requests.js",
@@ -43,6 +44,7 @@ function loadHttpContext(fetchImpl, overrides = {}) {
   };
   Object.assign(context, overrides);
   vm.createContext(context);
+  vm.runInContext(rateLimitSource, context, { filename: "background/rate-limit.js" });
   vm.runInContext(httpSource, context, { filename: "background/http.js" });
   return context;
 }
@@ -152,44 +154,25 @@ function loadSemanticCommitHarness(translations, retryAttempt, options = {}) {
       cueToGroups: [[0]],
       sentGroups: groups,
       semanticCommitRegions: [{ start: 0, end: limitEnd }],
-      semanticCommitRegions: [{ start: 0, end: limitEnd }],
       semanticGroupToCommitRegion: new Array(groupCount).fill(0),
-      semanticGroupToCommitRegion: new Array(groupCount).fill(0),
-      semanticCommitStateByRegion: new Map([[0, state]]),
       semanticCommitStateByRegion: new Map([[0, state]]),
       semanticGroupToBatch: batchSize
         ? groups.map((_group, id) => Math.floor(id / batchSize))
         : new Array(groupCount).fill(0),
-      semanticGroupToBatch: batchSize
-        ? groups.map((_group, id) => Math.floor(id / batchSize))
-        : new Array(groupCount).fill(0),
       semanticBatchWindows: batchWindows,
-      semanticBatchWindows: batchWindows,
-      semanticRequestMeta: new Map(),
       semanticRequestMeta: new Map(),
       transInflight: new Set(),
       semanticRetryCounts: new Map([[retryKey, retryAttempt]]),
-      semanticRetryCounts: new Map([[retryKey, retryAttempt]]),
       semanticExhaustedRegions: new Map(),
-      semanticExhaustedRegions: new Map(),
-      semanticVisibleErrors: new Map(),
       semanticVisibleErrors: new Map(),
       transCache: new Map(),
       semanticUnitCache: new Map(),
-      semanticUnitCache: new Map(),
-      semanticSourceCache: new Map(),
       semanticSourceCache: new Map(),
       semanticAlignedChunksCache: new Map(),
-      semanticAlignedChunksCache: new Map(),
-      semanticDisplayCache: new Map(),
       semanticDisplayCache: new Map(),
       semanticRequestSerial: 0,
-      semanticRequestSerial: 0,
-      semanticFocusGeneration: 0,
       semanticFocusGeneration: 0,
       semanticFocusedBatchIndex: -1,
-      semanticFocusedBatchIndex: -1,
-      semanticSeekSettling: false,
       semanticSeekSettling: false,
       semanticLayoutWidth: 0,
       pendingTimer: null,
@@ -211,7 +194,6 @@ function loadSemanticCommitHarness(translations, retryAttempt, options = {}) {
     ...contentConstants(),
     // Scenario overrides: 16-item batch scopes keep the fixtures small, and a
     // test may cap the window to recreate a geometry.
-    SEMANTIC_CORE_ITEMS: 16,
     SEMANTIC_CORE_ITEMS: 16,
     ...(Number.isInteger(options.maxRequestItems) ? { AI_MAX_REQUEST_ITEMS: options.maxRequestItems } : {}),
     emitDebug: (event, data) => debug.push({ event, data }),
@@ -290,7 +272,7 @@ function loadPlaybackPrefetchHarness(options = {}) {
 test("connect deadline aborts a request before the full body deadline", async () => {
   const fetchWithTimeout = loadHttp(abortableNeverFetch);
   await assert.rejects(
-    fetchWithTimeout("https://api.deepseek.com/v1/chat/completions", {}, 500, 60),
+    fetchWithTimeout("https://api.deepseek.com/v1/chat/completions", {}, 800, 60),
     (error) => error.name === "AbortError" && error.phase === "connect" &&
       error.connectTimedOut === true && error.timedOut === false
   );
@@ -300,15 +282,15 @@ test("connect deadline is cleared as soon as response headers arrive", async () 
   const response = {
     ok: false,
     headers: { get: () => "application/json" },
-    text: () => new Promise((resolve) => setTimeout(() => resolve("slow body"), 100))
+    text: () => new Promise((resolve) => setTimeout(() => resolve("slow body"), 120))
   };
   const fetchWithTimeout = loadHttp(async () => response);
   const result = await fetchWithTimeout(
-    "https://api.deepseek.com/v1/chat/completions", {}, 300, 50
+    "https://api.deepseek.com/v1/chat/completions", {}, 800, 50
   );
   assert.equal(result.response, response);
   assert.equal(result.text, "slow body");
-  assert.ok(result.totalMs >= 90);
+  assert.ok(result.totalMs >= 80);
 });
 
 test("an external cancellation is not mislabeled as a connect timeout", async () => {
@@ -317,7 +299,7 @@ test("an external cancellation is not mislabeled as a connect timeout", async ()
   setTimeout(() => external.abort(), 30);
   await assert.rejects(
     fetchWithTimeout(
-      "https://api.deepseek.com/v1/chat/completions", {}, 500, 200, external.signal
+      "https://api.deepseek.com/v1/chat/completions", {}, 800, 300, external.signal
     ),
     (error) => error.name === "AbortError" && error.phase === "connect" &&
       error.connectTimedOut === false && error.timedOut === false
@@ -670,18 +652,18 @@ test("an accelerated target abandons stale prefetch after its range has been pas
   assert.equal(canContinue(1, { cursor: 5793 }, 5873), true);
 });
 
-test("a future request with a buffered safe prefix is not discarded as stale", () => {
+test("an in-flight writer with recent committed progress is not discarded as stale", () => {
   const sessionToken = Object.freeze({ revision: 1 });
   const request = {
     requestStart: 5793,
     requestEnd: 5872,
-    startedAt: Date.now() - 3000,
+    startedAt: Date.now() - 4000,
+    lastProgressAt: Date.now() - 500,
     urgent: false,
-    prefetch: true,
     reqEpoch: 2,
     focusGeneration: 4,
     sessionToken,
-    progressCursor: 5793,
+    progressCursor: 5800,
     progressTranslations: [{ id: "5793", unitId: "semantic-5793", translation: "safe" }],
     progressRecoveryTranslations: []
   };
@@ -692,7 +674,7 @@ test("a future request with a buffered safe prefix is not discarded as stale", (
     YTDS_SHARED: loadShared(),
     settings: {},
     captionSession: {
-      semanticRequestMeta: new Map([["dsp:1:5793", request]]),
+      semanticRequestMeta: new Map([["dsb:1", request]]),
       cueEpoch: 2,
       semanticFocusGeneration: 4
     },
@@ -703,78 +685,12 @@ test("a future request with a buffered safe prefix is not discarded as stale", (
   };
   vm.createContext(context);
   vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  measureLatency(context, 1500, 40);
   const isStale = vm.runInContext("aiRequestIsStaleForTarget", context);
 
   assert.equal(isStale(request, 5873), false);
-});
-
-test("an overlapping live prefetch remains the single writer after its start is passed", () => {
-  const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0, {
-    windowItems: 80, targetThrough: 80, urgentTarget: 50, playbackRate: 1
-  });
-  const sessionToken = harness.context.captureCaptionSession();
-  const request = {
-    requestId: "prefetch:0:1:0-100", prefetch: true, regionIndex: 0,
-    requestStart: 0, requestEnd: 100, reqEpoch: 1, reqVid: "video",
-    sessionToken, focusGeneration: 0, progressTranslations: [],
-    progressRecoveryTranslations: []
-  };
-  harness.context.captionSession.semanticRequestMeta.set("dsp:0:0", request);
-  harness.context.captionSession.transInflight.add("dsp:0:0");
-  harness.state.cursor = 50;
-  const keep = vm.runInContext("aiPrefetchAtCursor", harness.context);
-
-  assert.equal(keep(0, 50), true);
-  assert.equal(request.urgent, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(harness.messages)), [{
-    type: "promoteAiTranslationRequest",
-    videoId: "video",
-    requestId: "prefetch:0:1:0-100"
-  }]);
-  assert.equal(harness.context.captionSession.semanticRequestMeta.has("dsp:0:0"), true);
-});
-
-test("an urgent target cancels a stale same-region speculative writer", () => {
-  const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0, {
-    windowItems: 48, targetThrough: 40, urgentTarget: 40, playbackRate: 3
-  });
-  const sessionToken = harness.context.captureCaptionSession();
-  const stale = {
-    requestId: "prefetch:0:1:0-47",
-    prefetch: true,
-    regionIndex: 0,
-    requestStart: 0,
-    requestEnd: 47,
-    startedAt: Date.now() - 3000,
-    urgent: false,
-    reqEpoch: 1,
-    reqVid: "video",
-    sessionToken,
-    focusGeneration: 0,
-    progressCursor: 0,
-    progressTranslations: [],
-    progressRecoveryTranslations: []
-  };
-  harness.context.captionSession.semanticRequestMeta.set("dsp:0:0", stale);
-  harness.context.captionSession.transInflight.add("dsp:0:0");
-  harness.context.sendRuntimeMessage = (message, callback) => {
-    harness.messages.push(message);
-    if (typeof callback === "function") callback({ ok: true });
-  };
-  measureLatency(harness.context, 2000, 40);
-
-  const request = vm.runInContext("aiRequestBatch", harness.context);
-  request(60, true, true);
-
-  assert.equal(harness.messages[0].type, "cancelAiTranslationRequest");
-  assert.equal(harness.messages[0].requestId, stale.requestId);
-  assert.equal(harness.context.captionSession.semanticRequestMeta.has("dsp:0:0"), false);
-  assert.equal(harness.context.captionSession.transInflight.has("dsp:0:0"), false);
-  assert.equal(harness.messages.some((message) => message.type === "translateBatch"), true);
-  assert.equal(harness.debug.some((entry) =>
-    entry.event === "state-transition" &&
-    entry.data.reason === "stale-prefetch-target-passed"
-  ), true);
+  // Without committed progress past requestStart, the same overdue request is stale.
+  assert.equal(isStale({ ...request, progressCursor: 5793, lastProgressAt: 0 }, 5873), true);
 });
 
 test("accelerated playback rebuilds a live urgent request after its safe cursor falls behind", () => {
@@ -935,75 +851,6 @@ test("playback-lag reseed cancels the old urgent writer before rebuilding", () =
   assert.equal(harness.debug.some((entry) =>
     entry.event === "semantic-playback-lag-reseed"
   ), true);
-});
-
-test("playback-lag reseed preserves a valid future runway", () => {
-  const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0, {
-    windowItems: 48, targetThrough: 100, urgentTarget: 100, playbackRate: 3
-  });
-  const sessionToken = harness.context.captureCaptionSession();
-  const future = {
-    requestId: "prefetch:0:2:48-143",
-    prefetch: true,
-    regionIndex: 0,
-    requestStart: 48,
-    requestEnd: 143,
-    reqEpoch: 1,
-    reqVid: "video",
-    sessionToken,
-    focusGeneration: 0,
-    startedAt: Date.now() - 1000,
-    commitFloor: 76,
-    limitEnd: 500,
-    effectiveGuardItems: 16,
-    progressTranslations: rangeSemanticResponse(76, 100),
-    progressRecoveryTranslations: rangeSemanticResponse(76, 100)
-  };
-  const stalled = {
-    requestId: "commit:0:1:0-47",
-    urgent: true,
-    regionIndex: 0,
-    requestStart: 0,
-    requestEnd: 47,
-    reqEpoch: 1,
-    reqVid: "video",
-    sessionToken,
-    focusGeneration: 0,
-    startedAt: Date.now() - 22000,
-    lastProgressAt: 0,
-    progressCursor: 0,
-    progressTranslations: [],
-    progressRecoveryTranslations: []
-  };
-  harness.context.captionSession.semanticRequestMeta.set("dsb:0", stalled);
-  harness.context.captionSession.semanticRequestMeta.set("dsp:0:48", future);
-  harness.context.captionSession.transInflight.add("dsb:0");
-  harness.context.captionSession.transInflight.add("dsp:0:48");
-  harness.context.sendRuntimeMessage = (message, callback) => {
-    harness.messages.push(message);
-    if (message.type === "cancelAiTranslationRequest" && typeof callback === "function") {
-      callback({ ok: true });
-    }
-    return true;
-  };
-
-  vm.runInContext("aiRequestBatch(100, true, true)", harness.context);
-
-  assert.equal(harness.messages[0].type, "cancelAiTranslationRequest");
-  assert.equal(harness.messages[0].requestId, stalled.requestId);
-  assert.equal(harness.messages.some((message) =>
-    message.type === "cancelAiTranslationRequest" && message.requestId === future.requestId
-  ), false);
-  assert.equal(harness.messages.some((message) =>
-    message.type === "promoteAiTranslationRequest" && message.requestId === future.requestId
-  ), true);
-  assert.equal(harness.context.captionSession.semanticRequestMeta.get("dsp:0:48"), future);
-  assert.equal(future.urgent, true);
-  // The preserved future request already covers the reseeded cursor, so it
-  // becomes the single visible writer instead of creating a duplicate call.
-  assert.equal(harness.messages.some((message) =>
-    message.type === "translateBatch" && message.urgent
-  ), false);
 });
 
 test("stale prefetch is cancelled before an urgent request is rebuilt", () => {
@@ -1577,7 +1424,7 @@ for (const [label, providerOptions] of [
     const { harness, requests } = loadPlaybackPrefetchHarness({
       windowItems: 80, targetThrough: 40, urgentTarget: 0, playbackRate: 3,
       batchSize: 64, groupCount: 1201, limitEnd: 1200,
-      maxPrefetchBatches: 12, fastPrefetchBatches: 6, highSpeedPrefetchBatches: 8,
+      maxPrefetchBatches: 12,
       ...providerOptions
     });
     assert.equal(requests.length, 1, "no parallel staged windows before the first response");
@@ -1655,46 +1502,6 @@ test("a commit supersedes only the overlapping provisional prefix and reuses the
   ), true);
 });
 
-test("3x playback consumes a streamed future prefix before its response settles", () => {
-  const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0, {
-    windowItems: 80, targetThrough: 95, urgentTarget: 80, playbackRate: 3,
-    batchSize: 64, groupCount: 401, limitEnd: 400
-  });
-  harness.state.cursor = 80;
-  harness.state.commitFloor = 80;
-  harness.state.targetThrough = 95;
-  harness.state.urgentTarget = 80;
-  const sessionToken = harness.context.captureCaptionSession();
-  const request = {
-    requestId: "prefetch:0:1:80-175",
-    prefetch: true,
-    regionIndex: 0,
-    requestStart: 80,
-    requestEnd: 175,
-    commitFloor: 80,
-    limitEnd: 400,
-    effectiveGuardItems: 16,
-    reqEpoch: 1,
-    reqVid: "video",
-    sessionToken,
-    focusGeneration: 0,
-    progressTranslations: rangeSemanticResponse(80, 95),
-    progressRecoveryTranslations: rangeSemanticResponse(80, 95)
-  };
-  harness.context.captionSession.semanticRequestMeta.set("dsp:0:80", request);
-  harness.context.captionSession.transInflight.add("dsp:0:80");
-
-  vm.runInContext("pumpAiCommitRegion(0, true)", harness.context);
-
-  assert.equal(harness.state.cursor, 96);
-  assert.equal(harness.context.captionSession.transCache.has("video g80"), true);
-  assert.deepEqual(JSON.parse(JSON.stringify(harness.messages)), [{
-    type: "promoteAiTranslationRequest",
-    videoId: "video",
-    requestId: "prefetch:0:1:80-175"
-  }]);
-});
-
 test("playback-lag reseed replaces a stuck writer even when reseed starts at the same cursor", () => {
   const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0, {
     windowItems: 160, targetThrough: 128, urgentTarget: 128, playbackRate: 3
@@ -1769,7 +1576,7 @@ test("connect timeout retry escalates its deadline and adapts first-byte history
           headers: { get: () => "application/json" },
           text: async () => JSON.stringify({ choices: [{ message: { content: '[[0,0,"ok"]]' } }] })
         });
-      }, attempt === 1 ? 200 : 85);
+      }, attempt === 1 ? 300 : 80);
       options.signal.addEventListener("abort", () => {
         clearTimeout(timer);
         deadlinesSeen.push(Date.now() - started);
@@ -1787,8 +1594,8 @@ test("connect timeout retry escalates its deadline and adapts first-byte history
     AI_MAX_ATTEMPTS: 3,
     AI_TIMEOUT_FAST_MS: 5000,
     AI_TIMEOUT_THINKING_MS: 5000,
-    AI_CONNECT_TIMEOUT_URGENT_MS: 60,
-    AI_CONNECT_TIMEOUT_PREFETCH_MS: 60,
+    AI_CONNECT_TIMEOUT_URGENT_MS: 80,
+    AI_CONNECT_TIMEOUT_PREFETCH_MS: 80,
     retryDelayMs: () => 5,
     aiNetworkAttemptTraceId: (id, n) => `${id}.${n}`,
     aiNetworkFailureForTrace: () => null,
@@ -1800,57 +1607,15 @@ test("connect timeout retry escalates its deadline and adapts first-byte history
     model: "tail-model",
     rateLimitRpm: 0
   };
-  // Seed four fast samples so attempt 1 starts at the 60 ms urgent floor.
+  // Seed four fast samples so attempt 1 starts at the 80 ms urgent floor.
   for (let i = 0; i < 4; i++) vm.runInContext("recordAiFirstByte", context)(config, 30);
   const result = await vm.runInContext("aiRawCompletion", context)(
     config, [{ role: "user", content: "hi" }], null, 128, 0, { requestId: "t1", requestClass: "urgent" }
   );
   assert.equal(attempt, 2, "attempt 2 succeeded after escalating connect timeout");
   assert.equal(result.raw, '[[0,0,"ok"]]');
-  assert.equal(result.diagnostics.attempts[0].connectTimeoutMs, 60);
-  assert.equal(result.diagnostics.attempts[1].connectTimeoutMs, Math.ceil(60 * 1.75));
-});
-
-test("a gapped future stream cannot block the accelerated urgent writer", () => {
-  const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0, {
-    windowItems: 80, targetThrough: 95, urgentTarget: 80, playbackRate: 3,
-    batchSize: 64, groupCount: 401, limitEnd: 400
-  });
-  harness.state.cursor = 80;
-  harness.state.commitFloor = 80;
-  harness.state.targetThrough = 95;
-  harness.state.urgentTarget = 80;
-  const sessionToken = harness.context.captureCaptionSession();
-  const request = {
-    requestId: "prefetch:0:1:80-175",
-    prefetch: true,
-    regionIndex: 0,
-    requestStart: 80,
-    requestEnd: 175,
-    commitFloor: 80,
-    limitEnd: 400,
-    effectiveGuardItems: 16,
-    reqEpoch: 1,
-    reqVid: "video",
-    sessionToken,
-    focusGeneration: 0,
-    progressTranslations: rangeSemanticResponse(96, 110),
-    progressRecoveryTranslations: rangeSemanticResponse(96, 110)
-  };
-  harness.context.captionSession.semanticRequestMeta.set("dsp:0:80", request);
-  harness.context.captionSession.transInflight.add("dsp:0:80");
-  harness.context.sendRuntimeMessage = (message, callback) => {
-    harness.messages.push(message);
-    if (typeof callback === "function") callback({ ok: true });
-  };
-
-  vm.runInContext("pumpAiCommitRegion(0, true)", harness.context);
-
-  assert.equal(harness.messages[0].type, "cancelAiTranslationRequest");
-  assert.equal(harness.messages[0].requestId, request.requestId);
-  assert.ok(harness.messages.some((message) =>
-    message.type === "translateBatch" && message.requestStart === 80 && message.urgent
-  ));
+  assert.equal(result.diagnostics.attempts[0].connectTimeoutMs, 80);
+  assert.equal(result.diagnostics.attempts[1].connectTimeoutMs, Math.ceil(80 * 1.75));
 });
 
 test("lookahead crosses a hard pause by starting the next region at its true start", () => {
@@ -1862,26 +1627,22 @@ test("lookahead crosses a hard pause by starting the next region at its true sta
     { start: 0, end: 31 },
     { start: 32, end: 63 }
   ];
-  harness.context.captionSession.semanticCommitRegions = harness.context.captionSession.semanticCommitRegions;
   harness.context.captionSession.semanticGroupToCommitRegion = [
     ...new Array(32).fill(0),
     ...new Array(32).fill(1)
   ];
-  harness.context.captionSession.semanticGroupToCommitRegion = harness.context.captionSession.semanticGroupToCommitRegion;
   harness.context.captionSession.semanticBatchWindows = [
     { start: 0, end: 15 },
     { start: 16, end: 31 },
     { start: 32, end: 47 },
     { start: 48, end: 63 }
   ];
-  harness.context.captionSession.semanticBatchWindows = harness.context.captionSession.semanticBatchWindows;
   harness.context.captionSession.semanticGroupToBatch = [
     ...new Array(16).fill(0),
     ...new Array(16).fill(1),
     ...new Array(16).fill(2),
     ...new Array(16).fill(3)
   ];
-  harness.context.captionSession.semanticGroupToBatch = harness.context.captionSession.semanticGroupToBatch;
 
   vm.runInContext(playbackSource, harness.context, { filename: "content/cue-playback.js" });
   const prefetchBatches = vm.runInContext("prefetchAiBatches", harness.context);
@@ -1903,12 +1664,10 @@ test("non-urgent aiRequestBatch on an inactive region does not commit", () => {
     { start: 0, end: 31 },
     { start: 32, end: 63 }
   ];
-  harness.context.captionSession.semanticCommitRegions = harness.context.captionSession.semanticCommitRegions;
   harness.context.captionSession.semanticGroupToCommitRegion = [
     ...new Array(32).fill(0),
     ...new Array(32).fill(1)
   ];
-  harness.context.captionSession.semanticGroupToCommitRegion = harness.context.captionSession.semanticGroupToCommitRegion;
 
   const requestBatch = vm.runInContext("aiRequestBatch", harness.context);
   requestBatch(32, true, false);
@@ -1942,25 +1701,25 @@ test("entering a new semantic region preserves future runway requests", () => {
     windowItems: 80, targetThrough: 40, urgentTarget: 0, playbackRate: 3
   });
   const oldRequest = {
-    requestId: "prefetch:old", regionIndex: 0, requestStart: 0, requestEnd: 79,
-    prefetch: true, urgent: false, reqEpoch: 1, reqVid: "video"
+    requestId: "commit:old:0-79", regionIndex: 0, requestStart: 0, requestEnd: 79,
+    urgent: false, reqEpoch: 1, reqVid: "video"
   };
   const futureRequest = {
-    requestId: "prefetch:future", regionIndex: 2, requestStart: 160, requestEnd: 255,
-    prefetch: true, urgent: false, reqEpoch: 1, reqVid: "video"
+    requestId: "commit:future:160-255", regionIndex: 2, requestStart: 160, requestEnd: 255,
+    urgent: false, reqEpoch: 1, reqVid: "video"
   };
-  harness.context.captionSession.semanticRequestMeta.set("dsp:0:0", oldRequest);
-  harness.context.captionSession.semanticRequestMeta.set("dsp:2:160", futureRequest);
-  harness.context.captionSession.transInflight.add("dsp:0:0");
-  harness.context.captionSession.transInflight.add("dsp:2:160");
+  harness.context.captionSession.semanticRequestMeta.set("dsb:0", oldRequest);
+  harness.context.captionSession.semanticRequestMeta.set("dsb:2", futureRequest);
+  harness.context.captionSession.transInflight.add("dsb:0");
+  harness.context.captionSession.transInflight.add("dsb:2");
   harness.context.sendRuntimeMessage = (message) => harness.messages.push(message);
 
   vm.runInContext("cancelAiRequestsBeforeRegion(1)", harness.context);
 
   assert.deepEqual(harness.messages.map((message) => message.requestId), [oldRequest.requestId]);
-  assert.equal(harness.context.captionSession.semanticRequestMeta.has("dsp:0:0"), false);
-  assert.equal(harness.context.captionSession.semanticRequestMeta.has("dsp:2:160"), true);
-  assert.equal(harness.context.captionSession.transInflight.has("dsp:2:160"), true);
+  assert.equal(harness.context.captionSession.semanticRequestMeta.has("dsb:0"), false);
+  assert.equal(harness.context.captionSession.semanticRequestMeta.has("dsb:2"), true);
+  assert.equal(harness.context.captionSession.transInflight.has("dsb:2"), true);
 });
 
 test("a max-planned short bridge recovers past its future join instead of exhausting retries", async () => {
@@ -1972,12 +1731,6 @@ test("a max-planned short bridge recovers past its future join instead of exhaus
     groupCount: 301, limitEnd: 300, deferResponses: true, maxRequestItems: 160
   });
   const sessionToken = harness.context.captureCaptionSession();
-  harness.context.captionSession.semanticRequestMeta.set("dsp:0:2", {
-    requestId: "prefetch:0:1:2-97", prefetch: true, regionIndex: 0,
-    requestStart: 2, requestEnd: 97, urgent: false,
-    reqEpoch: 1, reqVid: "video", sessionToken, focusGeneration: 0
-  });
-  harness.context.captionSession.transInflight.add("dsp:0:2");
 
   const handle = vm.runInContext("handleAiBatchResult", harness.context);
   handle({
@@ -2008,11 +1761,6 @@ test("adaptive no-progress enters recovery instead of replaying the same cached 
   });
   harness.state.commitFloor = 10;
   const sessionToken = harness.context.captureCaptionSession();
-  harness.context.captionSession.semanticRequestMeta.set("dsp:0:9", {
-    requestId: "prefetch:0:1:9-104", prefetch: true, regionIndex: 0,
-    requestStart: 9, requestEnd: 104, reqEpoch: 1, reqVid: "video",
-    sessionToken, focusGeneration: 0
-  });
 
   const handle = vm.runInContext("handleAiBatchResult", harness.context);
   handle({

@@ -23,8 +23,10 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
-const { loadShared } = require(path.join(root, "tests/helpers.js"));
+const { loadShared, contentConstants } = require(path.join(root, "tests/helpers.js"));
+const { median } = require("./lib/e2e-common");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
+const RUNTIME_RUNWAY = contentConstants().SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS || 32;
 
 // ---- arguments ---------------------------------------------------------------
 const args = { logs: [], windows: [64, 96, 160, 320], variants: ["current"], promptAppend: "",
@@ -163,16 +165,21 @@ function dryRunFetch(_url, options) {
 
 // Keep the provider's error text (keys redacted) so an HTTP failure explains itself.
 let lastErrorBody = "";
-async function inspectingFetch(url, options) {
-  const response = await globalThis.fetch(url, options);
-  if (!response.ok) {
-    try {
-      lastErrorBody = (await response.clone().text())
-        .replace(/AIza[0-9A-Za-z_-]{20,}/g, "<key>").replace(/sk-[0-9A-Za-z]{16,}/g, "<key>")
-        .replace(/\s+/g, " ").slice(0, 400);
-    } catch (_e) { lastErrorBody = ""; }
-  }
-  return response;
+function createInspectingFetch(secret) {
+  const key = String(secret || "").trim();
+  return async function inspectingFetch(url, options) {
+    const response = await globalThis.fetch(url, options);
+    if (!response.ok) {
+      try {
+        const raw = await response.clone().text();
+        const scrubbed = String(shared.sanitizeDiagnosticValue(
+          key ? raw.split(key).join("[REDACTED]") : raw
+        ));
+        lastErrorBody = scrubbed.replace(/\s+/g, " ").slice(0, 400);
+      } catch (_e) { lastErrorBody = ""; }
+    }
+    return response;
+  };
 }
 
 function createRuntime(variant, profile) {
@@ -193,7 +200,7 @@ function createRuntime(variant, profile) {
     console, Date, Math, JSON, Map, Set, URL, Promise, AbortController, TextDecoder, TextEncoder,
     Uint8Array, setTimeout, clearTimeout, queueMicrotask, structuredClone,
     YTDS_SHARED: shared,
-    fetch: args.dryRun ? dryRunFetch : inspectingFetch,
+    fetch: args.dryRun ? dryRunFetch : createInspectingFetch(profile.apiKey),
     chrome: {
       runtime: { onMessage: { addListener: () => {} }, onInstalled: { addListener: () => {} } },
       tabs: { sendMessage: () => Promise.resolve() },
@@ -206,6 +213,7 @@ function createRuntime(variant, profile) {
   vm.createContext(context);
   vm.runInContext(read("background/state.js"), context, { filename: "background/state.js" });
   vm.runInContext(read("background/network.js"), context, { filename: "background/network.js" });
+  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
   vm.runInContext(read("background/http.js"), context, { filename: "background/http.js" });
   vm.runInContext(translationSource(variant), context, { filename: "background/translation.js" });
   context.appendDebug = (scope, event, data) => events.push({ t: Date.now(), event, data });
@@ -237,10 +245,9 @@ function lineStats(raw) {
   return { lines: lines.length, sentencesPerLine: lines.length ? +(sentences / lines.length).toFixed(2) : 0, maxLineItems: maxItems };
 }
 
-async function measure(runtime, sample, size, requestId, spanWith) {
+async function measure(runtime, sample, size, requestId, spanWith, targetLang) {
   const items = spanWith ? spanItems(sample, spanWith, size) : sampleItems(sample, size);
-  const runway = 32;
-  const guardLocal = items.length > runway * 2 ? items.length - runway : -1;
+  const guardLocal = items.length > RUNTIME_RUNWAY * 2 ? items.length - RUNTIME_RUNWAY : -1;
   const before = sample.contextBefore.map(([id, text]) => ({ id, text }));
   const after = sample.contextAfter.map(([id, text]) => ({ id, text }));
   runtime.events.length = 0;
@@ -250,9 +257,9 @@ async function measure(runtime, sample, size, requestId, spanWith) {
   let error = "";
   try {
     result = await vm.runInContext("aiTranslateBatch", runtime.context)(
-      items, runtime.context.chrome && "zh-CN", sample.sourceLang, before, after, true,
+      items, targetLang || "zh-CN", sample.sourceLang, before, after, true,
       `bench:${requestId}`, undefined,
-      { requestId, urgent: !!args.urgent, fastPath: false, bypassCache: true, commitGuardLocal: guardLocal }
+      { requestId, urgent: !!args.urgent, bypassCache: true, commitGuardLocal: guardLocal }
     );
   } catch (err) {
     error = String(err && (err.errorCode || err.message) || err);
@@ -300,7 +307,7 @@ async function measure(runtime, sample, size, requestId, spanWith) {
     attempts: runtime.events.filter((event) => event.event === "ai-http-attempt-start").length,
     fallbacks: runtime.events.filter((event) => /fallback-request|alignment-fallback/.test(event.event)).length,
     committable, committableRatio: +(committable / items.length).toFixed(2),
-    units: result ? new Set(result.map((item) => item.unitId)).size : 0,
+    units: Array.isArray(result) ? new Set(result.map((item) => item.unitId)).size : 0,
     ...lineStats(raw && raw.data.rawResponse),
     promptTokens: usage ? usage.promptTokens : null,
     completionTokens: usage ? usage.completionTokens : null,
@@ -319,11 +326,6 @@ function loadProfiles() {
   const profiles = store && Array.isArray(store.profiles) ? store.profiles : [];
   return profiles.filter((profile) => !args.profiles || args.profiles.includes(profile.name));
 }
-
-const median = (values) => {
-  const list = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
-  return list.length ? list[Math.floor((list.length - 1) / 2)] : null;
-};
 
 (async () => {
   const samples = samplesFromLogs(args.logs, args.samples);
@@ -345,15 +347,18 @@ const median = (values) => {
           if (sample.rows.length < Math.min(size, 64)) continue;
           for (let repeat = 0; repeat < args.repeat; repeat++) {
             const spanWith = args.span ? samples[(sampleIndex + 1) % samples.length] : null;
-            const metrics = await measure(runtime, sample, size, `bench-${++serial}`, spanWith);
+            const metrics = await measure(
+              runtime, sample, size, `bench-${++serial}`, spanWith, profile.targetLang || "zh-CN"
+            );
             const run = { profile: profile.name, model: profile.model, rpm: profile.rateLimitRpm ?? 0,
               variant, window: size, sample: sampleIndex, repeat, span: !!spanWith, ...metrics };
             runs.push(run);
             process.stdout.write(`${run.profile} ${variant} w${size} s${sampleIndex} r${repeat}: ` +
               `ttfb ${run.ttfbMs}ms first ${run.firstUnitMs}ms total ${run.totalMs}ms ` +
               `sent/line ${run.sentencesPerLine} commit ${run.committableRatio} ${run.error}\n`);
-            if (run.providerMessage && !reported.has(`${profile.name}|${run.error}`)) {
-              reported.add(`${profile.name}|${run.error}`);
+            const reportKey = JSON.stringify([profile.name, run.error]);
+            if (run.providerMessage && !reported.has(reportKey)) {
+              reported.add(reportKey);
               process.stdout.write(`  provider says: ${run.providerMessage}\n`);
               if (/location is not supported/i.test(run.providerMessage)) {
                 process.stdout.write("  -> this provider needs your proxy: set HTTPS_PROXY and run node --use-env-proxy\n");
@@ -366,27 +371,24 @@ const median = (values) => {
   }
   const groups = new Map();
   for (const run of runs) {
-    const key = `${run.profile}|${run.variant}|${run.window}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(run);
+    const key = JSON.stringify([run.profile, run.variant, run.window]);
+    if (!groups.has(key)) groups.set(key, { profile: run.profile, variant: run.variant, window: run.window, list: [] });
+    groups.get(key).list.push(run);
   }
-  const summary = Array.from(groups, ([key, list]) => {
-    const [profile, variant, window] = key.split("|");
-    return {
-      profile, variant, window: Number(window), runs: list.length,
-      errors: list.filter((run) => run.error).length,
-      ttfbMs: median(list.map((run) => run.ttfbMs)),
-      firstUnitMs: median(list.map((run) => run.firstUnitMs)),
-      totalMs: median(list.map((run) => run.totalMs)),
-      sentencesPerLine: median(list.map((run) => run.sentencesPerLine)),
-      maxLineItems: median(list.map((run) => run.maxLineItems)),
-      committableRatio: median(list.map((run) => run.committableRatio)),
-      completionTokens: median(list.map((run) => run.completionTokens)),
-      promptTokens: median(list.map((run) => run.promptTokens)),
-      // Throughput the lane can sustain: committed items per second of wall time.
-      committedItemsPerSecond: median(list.map((run) => run.totalMs ? run.committable / (run.totalMs / 1000) : null))
-    };
-  });
+  const summary = Array.from(groups.values(), ({ profile, variant, window, list }) => ({
+    profile, variant, window, runs: list.length,
+    errors: list.filter((run) => run.error).length,
+    ttfbMs: median(list.map((run) => run.ttfbMs)),
+    firstUnitMs: median(list.map((run) => run.firstUnitMs)),
+    totalMs: median(list.map((run) => run.totalMs)),
+    sentencesPerLine: median(list.map((run) => run.sentencesPerLine)),
+    maxLineItems: median(list.map((run) => run.maxLineItems)),
+    committableRatio: median(list.map((run) => run.committableRatio)),
+    completionTokens: median(list.map((run) => run.completionTokens)),
+    promptTokens: median(list.map((run) => run.promptTokens)),
+    // Throughput the lane can sustain: committed items per second of wall time.
+    committedItemsPerSecond: median(list.map((run) => run.totalMs ? run.committable / (run.totalMs / 1000) : null))
+  }));
   console.table(summary);
   const out = `benchmark-results-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
   fs.writeFileSync(out, JSON.stringify({ createdAt: new Date().toISOString(), dryRun: args.dryRun,

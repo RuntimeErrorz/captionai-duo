@@ -3,10 +3,7 @@
 
 function aiMaxConcurrency() {
   const value = typeof settings === "object" && settings ? settings.aiMaxConcurrency : 4;
-  const shared = typeof YTDS_SHARED === "object" && YTDS_SHARED ? YTDS_SHARED : null;
-  return shared && typeof shared.normalizeAiMaxConcurrency === "function"
-    ? shared.normalizeAiMaxConcurrency(value, 4)
-    : Math.max(1, Math.min(16, Math.round(Number(value) || 4)));
+  return YTDS_SHARED.normalizeAiMaxConcurrency(value, 4);
 }
 
 // The profile's "request items" setting (DEFAULTS when absent): the one
@@ -19,13 +16,17 @@ function aiConfiguredRequestItems() {
   return YTDS_SHARED.normalizeAiRequestItems(custom);
 }
 
-function aiMaxSpeculativeRequests() {
-  // Speculative lanes follow playback speed, round(rate + 1); the profile's
-  // concurrency caps them, always leaving one slot for the visible subtitle.
+function aiPlaybackLookaheadFloor() {
   const video = typeof getVideo === "function" ? getVideo() : null;
   const rate = Number(video && video.playbackRate);
-  const wanted = Math.round((Number.isFinite(rate) && rate > 0 ? rate : 1) + 1);
-  return Math.max(1, Math.min(wanted, aiMaxConcurrency() - 1));
+  return Math.round((Number.isFinite(rate) && rate > 0 ? rate : 1) + 1);
+}
+
+function aiMaxSpeculativeRequests() {
+  // Speculative lanes follow playback speed, round(rate + 1); capped to keep
+  // at least one slot free for urgent playback when concurrency > 1 (urgent
+  // requests still bypass local concurrency at concurrency === 1).
+  return Math.max(1, Math.min(aiPlaybackLookaheadFloor(), aiMaxConcurrency() - 1));
 }
 
 function aiMaxRequestItems() {

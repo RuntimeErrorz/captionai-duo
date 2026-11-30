@@ -7,6 +7,7 @@ const PLAYER_CONTROLS_SELECTOR = ".ytp-right-controls";
 let playerToggleButton = null;
 let playerControlsObserver = null;
 let playerControlsObserverRoot = null;
+let playerToggleCheckPending = false;
 
 function playerToggleLabel(enabled) {
   return enabled
@@ -72,6 +73,12 @@ function insertPlayerToggle(controls, button) {
 }
 
 function ensurePlayerToggle() {
+  if (playerToggleButton && playerToggleButton.isConnected &&
+      playerToggleButton.parentNode &&
+      playerToggleButton.parentNode.children &&
+      playerToggleButton.parentNode.children[0] === playerToggleButton) {
+    return playerToggleButton;
+  }
   const controls = playerToggleControls();
   if (!controls) return null;
 
@@ -79,10 +86,12 @@ function ensurePlayerToggle() {
     playerToggleButton = null;
   }
 
+  let created = false;
   if (!playerToggleButton) {
     const stale = controls.querySelector("#" + PLAYER_TOGGLE_ID);
     if (stale) stale.remove();
     playerToggleButton = createPlayerToggle();
+    created = true;
   }
 
   if (playerToggleButton.parentNode !== controls ||
@@ -90,12 +99,17 @@ function ensurePlayerToggle() {
     insertPlayerToggle(controls, playerToggleButton);
   }
 
-  paintPlayerToggle();
+  if (created) paintPlayerToggle();
   return playerToggleButton;
 }
 
 function onPlayerToggleClick() {
-  if (!extensionContextAlive()) return;
+  if (!extensionContextAlive()) {
+    if (typeof stopForInvalidatedExtensionContext === "function") {
+      stopForInvalidatedExtensionContext();
+    }
+    return;
+  }
   const previous = !!settings.enabled;
   const next = !previous;
   settings.enabled = next;
@@ -120,6 +134,27 @@ function onPlayerToggleClick() {
   }
 }
 
+function scheduleEnsurePlayerToggle() {
+  if (typeof requestAnimationFrame !== "function") {
+    if (typeof extensionContextAlive === "function" && !extensionContextAlive()) {
+      stopPlayerToggle();
+      return;
+    }
+    ensurePlayerToggle();
+    return;
+  }
+  if (playerToggleCheckPending) return;
+  playerToggleCheckPending = true;
+  requestAnimationFrame(() => {
+    playerToggleCheckPending = false;
+    if (typeof extensionContextAlive === "function" && !extensionContextAlive()) {
+      stopPlayerToggle();
+      return;
+    }
+    ensurePlayerToggle();
+  });
+}
+
 function observePlayerControls() {
   if (typeof MutationObserver !== "function") return;
   const root = document.body || document.documentElement;
@@ -127,13 +162,21 @@ function observePlayerControls() {
   if (playerControlsObserverRoot === root) return;
   if (playerControlsObserver) playerControlsObserver.disconnect();
   playerControlsObserverRoot = root;
-  playerControlsObserver = new MutationObserver(() => ensurePlayerToggle());
+  playerControlsObserver = new MutationObserver(() => {
+    if (playerToggleButton && playerToggleButton.isConnected &&
+        playerToggleButton.parentNode &&
+        playerToggleButton.parentNode.children &&
+        playerToggleButton.parentNode.children[0] === playerToggleButton) {
+      return;
+    }
+    scheduleEnsurePlayerToggle();
+  });
   playerControlsObserver.observe(root, { childList: true, subtree: true });
 }
 
 function syncPlayerToggle() {
-  ensurePlayerToggle();
-  paintPlayerToggle();
+  const button = ensurePlayerToggle();
+  if (button) paintPlayerToggle();
 }
 
 function initializePlayerToggle() {
@@ -142,6 +185,7 @@ function initializePlayerToggle() {
 }
 
 function stopPlayerToggle() {
+  playerToggleCheckPending = false;
   if (playerControlsObserver) playerControlsObserver.disconnect();
   playerControlsObserver = null;
   playerControlsObserverRoot = null;

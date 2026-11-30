@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
+const { loadShared, contentConstants } = require("./helpers");
 
 const root = path.resolve(__dirname, "..");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
@@ -47,6 +47,7 @@ function loadBackground(syncSeed = {}, localSeed = {}) {
   };
   vm.createContext(context);
   vm.runInContext(read("background/state.js"), context, { filename: "background/state.js" });
+  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
   vm.runInContext(read("background/http.js"), context, { filename: "background/http.js" });
   return { context, sync, local };
 }
@@ -91,20 +92,22 @@ test("the whole-request deadline follows measured complete responses, never belo
   assert.equal(timeout(reasoning), 75000, "three times the slowest recent response");
   record(reasoning, 90000);
   assert.equal(timeout(reasoning), 180000, "capped");
-  assert.equal(timeout(thinking), context.AI_TIMEOUT_THINKING_MS ?? 90000, "the thinking prior");
+  assert.equal(timeout(thinking), vm.runInContext("AI_TIMEOUT_THINKING_MS", context), "the thinking prior");
 });
 
 test("one request policy for every RPM and provider", () => {
   const load = (settings) => {
-    const context = { YTDS_SHARED: loadShared(), settings, getVideo: () => ({ playbackRate: 1 }) };
+    const context = {
+      YTDS_SHARED: loadShared(),
+      settings,
+      getVideo: () => ({ playbackRate: 1 }),
+      ...contentConstants()
+    };
     vm.createContext(context);
-    vm.runInContext(read("content/state-ui.js").split("\n").filter((line) =>
-      /^const (AI_|SEMANTIC_)\w+ = [^;]*;/.test(line)).join("\n"), context);
     vm.runInContext(read("content/semantic-policy.js"), context);
     return (expr) => vm.runInContext(expr, context);
   };
-  const lanes = ["aiConfiguredRequestItems()", "aiConfiguredRequestItems()", "aiConfiguredRequestItems()",
-    "aiConfiguredRequestItems()", "aiMaxRequestItems()", "aiMaxSpeculativeRequests()"];
+  const lanes = ["aiConfiguredRequestItems()", "aiMaxRequestItems()", "aiMaxSpeculativeRequests()"];
   const limited = load({ aiBaseUrl: "https://gateway.example/v1", aiModel: "m", aiRateLimitRpm: 10, aiRequestItems: 256 });
   const unlimited = load({ aiBaseUrl: GEMINI, aiModel: "gemini-3.5-flash-lite-preview", aiRateLimitRpm: 0, aiRequestItems: 256 });
   for (const lane of lanes) assert.equal(limited(lane), unlimited(lane), lane);
@@ -115,8 +118,8 @@ test("one request policy for every RPM and provider", () => {
 
 test("one request-size cap: the popup, the content lanes and the background agree", () => {
   const cap = loadShared().aiRequestItemsLimit();
-  const constant = (file, name) => Number(new RegExp(`const ${name} = (\\d+)`).exec(read(file))[1]);
-  assert.equal(constant("content/state-ui.js", "AI_MAX_REQUEST_ITEMS"), cap);
-  assert.equal(constant("background/state.js", "MAX_BATCH_ITEMS"), cap);
+  const { context } = loadBackground();
+  assert.equal(contentConstants().AI_MAX_REQUEST_ITEMS, cap);
+  assert.equal(vm.runInContext("MAX_BATCH_ITEMS", context), cap);
   assert.equal(Number(/id="aiRequestItems"[^>]*max="(\d+)"/.exec(read("popup.html"))[1]), cap);
 });

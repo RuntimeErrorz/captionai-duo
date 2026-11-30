@@ -12,12 +12,16 @@ function emitDebug(event, data) {
   if (!settings.debugEnabled) return;
   try {
     const session = contentDebugContextProvider ? contentDebugContextProvider() : null;
+    const rawTime = data && typeof data === "object" && data.videoTimeMs != null
+      ? Number(data.videoTimeMs) : NaN;
     const payload = Object.assign({}, data || {}, {
       protocolVersion: 1,
       sequence: ++contentDebugSequence,
       session,
       videoId: captionSession.cueVideoId || captionSession.currentVideoId || "",
-      videoTimeMs: Math.round(((getVideo() && getVideo().currentTime) || 0) * 1000)
+      videoTimeMs: Number.isFinite(rawTime)
+        ? Math.round(rawTime)
+        : Math.round(((getVideo() && getVideo().currentTime) || 0) * 1000)
     });
     sendRuntimeMessage({
       type: "debugLog",

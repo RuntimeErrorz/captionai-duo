@@ -134,14 +134,12 @@
   // must use HTTPS; plain HTTP is accepted only for local model servers.
   function normalizeAiBaseUrl(value) {
     const raw = String(value || "").trim() || AI_DEFAULT_BASE_URL;
-    if (!raw) return "";
     try {
       const url = new URL(raw);
       if (url.username || url.password || url.search || url.hash) return "";
       if (url.protocol !== "https:" &&
           !(url.protocol === "http:" && isLocalAiHostname(url.hostname))) return "";
-      let pathname = url.pathname.replace(/\/{2,}/g, "/").replace(/\/$/, "");
-      if (pathname === "/") pathname = "";
+      const pathname = url.pathname.replace(/\/{2,}/g, "/").replace(/\/$/, "");
       return `${url.origin}${pathname}`;
     } catch (_e) {
       return "";
@@ -327,6 +325,18 @@
   }
 
   // Normalize OpenAI/DeepSeek/Gemini usage shapes without estimating missing
+  const AI_MAX_OUTPUT_TOKENS = 16384;
+  const AI_DEFAULT_OUTPUT_TOKENS = 2048;
+  const AI_CONTEXT_ITEM_OVERHEAD_CHARS = 32;
+  const AI_DEFAULT_MAX_SOURCE_CHARS = 28000;
+
+  function parseFiniteNumber(value) {
+    if (value == null || typeof value === "boolean") return NaN;
+    if (typeof value === "string" && value.trim() === "") return NaN;
+    const num = Number(value);
+    return Number.isFinite(num) ? num : NaN;
+  }
+
   // values. A null result means that the endpoint did not report token usage.
   function normalizeAiTokenUsage(value) {
     const root = value && typeof value === "object" ? value : null;
@@ -336,7 +346,7 @@
       "prompt_tokens", "completion_tokens", "total_tokens",
       "input_tokens", "output_tokens", "total_input_tokens", "total_output_tokens",
       "promptTokenCount", "candidatesTokenCount", "totalTokenCount"
-    ].some((key) => Number.isFinite(Number(usage[key])));
+    ].some((key) => Number.isFinite(parseFiniteNumber(usage[key])));
     if (!hasReportedCount) return null;
     const promptTokens = nonNegativeTokenCount(
       usage.prompt_tokens != null ? usage.prompt_tokens
@@ -416,17 +426,21 @@
     const options = optionsValue && typeof optionsValue === "object" ? optionsValue : {};
     const endpointKind = aiEndpointKind(config.baseUrl);
     const parsedExtra = parseAiExtraBody(config.extraBody || {});
-    const usesThinking = parsedExtra.ok && aiExtraBodyUsesThinking(parsedExtra.value);
+    const usesThinking = parsedExtra.ok && extraObjectUsesThinking(parsedExtra.value);
+    const resolvedMaxTokens = Math.max(
+      1, Math.min(AI_MAX_OUTPUT_TOKENS, Math.round(parseFiniteNumber(maxTokens) || AI_DEFAULT_OUTPUT_TOKENS))
+    );
+    const resolvedTemperature = parseFiniteNumber(temperature);
     const body = {
       messages: Array.isArray(messages) ? messages : [],
       ...(endpointKind === "deepseek" ? {
         ...(!options.jsonLines ? { response_format: { type: "json_object" } } : {})
       } : {}),
       stream_options: { include_usage: true },
-      max_tokens: Math.max(1, Math.min(16384, Math.round(Number(maxTokens) || 2048))),
+      max_tokens: resolvedMaxTokens,
       model: String(config.model || "").trim(),
       ...(!usesThinking ? {
-        temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0.2
+        temperature: Number.isFinite(resolvedTemperature) ? resolvedTemperature : 0.2
       } : {}),
       stream: true
     };
@@ -437,16 +451,14 @@
     // though the parser rejects them. This keeps direct programmatic callers
     // safe if validation rules evolve independently.
     body.messages = Array.isArray(messages) ? messages : [];
-    body.max_tokens = Math.max(1, Math.min(16384, Math.round(Number(maxTokens) || 2048)));
+    body.max_tokens = resolvedMaxTokens;
     body.model = String(config.model || "").trim();
     body.stream = true;
     return body;
   }
 
-  function aiExtraBodyUsesThinking(value) {
-    const parsed = parseAiExtraBody(value);
-    if (!parsed.ok) return false;
-    const extra = parsed.value;
+  function extraObjectUsesThinking(extra) {
+    if (!extra || typeof extra !== "object") return false;
     if (extra.enable_thinking === true || extra.thinking === true) return true;
     if (extra.thinking && typeof extra.thinking === "object") {
       const type = String(extra.thinking.type || "").trim().toLowerCase();
@@ -459,17 +471,22 @@
     return false;
   }
 
+  function aiExtraBodyUsesThinking(value) {
+    const parsed = parseAiExtraBody(value);
+    return parsed.ok && extraObjectUsesThinking(parsed.value);
+  }
+
   function normalizeAiPrefetchBatches(value) {
-    const count = Number(value);
+    const count = parseFiniteNumber(value);
     return Number.isFinite(count)
       ? Math.max(0, Math.min(10, Math.round(count)))
       : DEFAULTS.aiPrefetchBatches;
   }
 
   function normalizeAiRequestItems(value, fallbackValue) {
-    const items = Number(value);
-    const fallback = Number.isFinite(Number(fallbackValue))
-      ? Number(fallbackValue) : DEFAULTS.aiRequestItems;
+    const items = parseFiniteNumber(value);
+    const parsedFallback = parseFiniteNumber(fallbackValue);
+    const fallback = Number.isFinite(parsedFallback) ? parsedFallback : DEFAULTS.aiRequestItems;
     return Number.isFinite(items)
       ? Math.max(32, Math.min(AI_REQUEST_ITEMS_MAX, Math.round(items)))
       : Math.max(32, Math.min(AI_REQUEST_ITEMS_MAX, Math.round(fallback)));
@@ -481,8 +498,8 @@
 
   // Requests per minute the provider allows; 0 means no client-side limit.
   function normalizeAiRateLimitRpm(value, fallbackValue) {
-    const rpm = Number(value);
-    const fallback = Number(fallbackValue);
+    const rpm = parseFiniteNumber(value);
+    const fallback = parseFiniteNumber(fallbackValue);
     const chosen = Number.isFinite(rpm) ? rpm : Number.isFinite(fallback) ? fallback : 0;
     return Math.max(0, Math.min(AI_MAX_RATE_LIMIT_RPM, Math.round(chosen)));
   }
@@ -491,8 +508,8 @@
   // subtitle being watched; the rest run lookahead.
   const AI_MAX_CONCURRENCY = 16;
   function normalizeAiMaxConcurrency(value, fallbackValue) {
-    const count = Number(value);
-    const fallback = Number(fallbackValue);
+    const count = parseFiniteNumber(value);
+    const fallback = parseFiniteNumber(fallbackValue);
     const chosen = Number.isFinite(count) ? count : Number.isFinite(fallback) ? fallback : 4;
     return Math.max(1, Math.min(AI_MAX_CONCURRENCY, Math.round(chosen)));
   }
@@ -504,9 +521,9 @@
   }
 
   function normalizeAiContextCount(value, fallbackValue) {
-    const count = Number(value);
-    const fallback = Number.isFinite(Number(fallbackValue))
-      ? Number(fallbackValue) : 0;
+    const count = parseFiniteNumber(value);
+    const parsedFallback = parseFiniteNumber(fallbackValue);
+    const fallback = Number.isFinite(parsedFallback) ? parsedFallback : 0;
     return Number.isFinite(count)
       ? Math.max(0, Math.min(20, Math.round(count)))
       : Math.max(0, Math.min(20, Math.round(fallback)));
@@ -549,13 +566,14 @@
     const currentItems = Array.isArray(currentItemsValue) ? currentItemsValue.filter(Boolean) : [];
     const currentText = currentItems.map((item) => String(item.text || "")).join(" ");
     const currentChars = currentItems.reduce(
-      (sum, item) => sum + String(item.text || "").length + 32, 0
+      (sum, item) => sum + String(item.text || "").length + AI_CONTEXT_ITEM_OVERHEAD_CHARS, 0
     );
-    const maxSourceChars = Math.max(1024, Math.floor(Number(maxSourceCharsValue) || 28000));
+    const maxSourceChars = Math.max(
+      1024, Math.floor(parseFiniteNumber(maxSourceCharsValue) || AI_DEFAULT_MAX_SOURCE_CHARS)
+    );
     let remaining = Math.max(0, maxSourceChars - currentChars);
-    const pastCandidates = dedupeRollingContext(
-      (Array.isArray(beforeValue) ? beforeValue : []).slice(-pastCount), currentText
-    );
+    const pastSlice = pastCount > 0 && Array.isArray(beforeValue) ? beforeValue.slice(-pastCount) : [];
+    const pastCandidates = dedupeRollingContext(pastSlice, currentText);
     const futureCandidates = dedupeRollingContext(
       (Array.isArray(afterValue) ? afterValue : []).slice(0, futureCount), currentText
     );

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Deterministic simulation fuzzing of the real extension runtime.
-//   node scripts/sim-fuzz.js [--seeds N] [--from S] [--seed S] [--profile fast|limited|slow|flaky]
-//                            [--rpm N] [--rate R] [--ttfb A-B] [--root DIR] [--set NAME=VALUE,...]
+//   node scripts/sim-fuzz.js [--seeds N] [--from S] [--seed S] [--profile fast|limited|slow|flaky|jittery]
+//                            [--rpm N] [--rate R] [--request-items N] [--ttfb A-B]
+//                            [--root DIR] [--set NAME=VALUE,...] [--json] [--verbose]
 // --root runs the same seeds against another checkout of the runtime.
 // Every failure prints its seed; rerun it alone with --seed to reproduce the
 // identical event sequence.
@@ -52,11 +53,13 @@ for (let i = 2; i < process.argv.length; i++) {
     const wallMs = Date.now() - started;
     if (!result.ok) {
       failures.push(result);
-      console.log(`seed ${seed} [${result.profile}] FAIL ${result.invariant} at ${result.at}ms ` +
-        JSON.stringify(result.detail));
-      if (args.verbose || args.seed != null) {
-        console.log(JSON.stringify({ trace: result.trace, paints: result.paints }, null, 1));
-        for (const entry of result.debug || []) console.log(entry.t, entry.event, entry.data);
+      if (!args.json) {
+        console.log(`seed ${seed} [${result.profile}] FAIL ${result.invariant} at ${result.at}ms ` +
+          JSON.stringify(result.detail));
+        if (args.verbose || args.seed != null) {
+          console.log(JSON.stringify({ trace: result.trace, paints: result.paints }, null, 1));
+          for (const entry of result.debug || []) console.log(entry.t, entry.event, entry.data);
+        }
       }
       continue;
     }
@@ -75,7 +78,7 @@ for (let i = 2; i < process.argv.length; i++) {
       totals.stallBreakdown[key] = (totals.stallBreakdown[key] || 0) + ms;
     }
     totals.completionTokens += result.completionTokens;
-    if (args.verbose || args.seed != null) {
+    if (!args.json && (args.verbose || args.seed != null)) {
       console.log(`seed ${seed} [${result.profile}] ok ${wallMs}ms wall ` + JSON.stringify(result.metrics));
     }
   }

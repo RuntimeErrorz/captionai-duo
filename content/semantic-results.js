@@ -2,14 +2,13 @@
 // commit of accepted responses into the region timeline.
 "use strict";
 
+const AI_DEFERRAL_SHRINK_ITEMS = 96;
+const AI_NO_PROGRESS_EXPAND_STEP = 32;
+
 function aiBatchCancelled(runtimeError, resp) {
   return !!(runtimeError && (runtimeError.cancelled ||
       YTDS_SHARED.aiErrorDescriptor(runtimeError).code === "AI_CANCELLED")) ||
     !!(resp && resp.cancelled) || YTDS_SHARED.aiErrorDescriptor(resp).code === "AI_CANCELLED";
-}
-
-function aiUrgentCommitPending(state) {
-  return state.cursor <= state.targetThrough && state.cursor <= state.limitEnd;
 }
 
 // After a lane settles, keep lookahead moving: continue this region or start
@@ -17,33 +16,36 @@ function aiUrgentCommitPending(state) {
 function continueAiLookahead(fromGroup) {
   const active = captionSession.activeGroupIdx;
   const anchor = Number.isInteger(active) && active >= 0 ? active : fromGroup;
-  queueMicrotask(() => advanceAiLookahead(anchor));
+  const token = captureCaptionSession();
+  queueMicrotask(() => {
+    if (isCaptionSessionCurrent(token)) advanceAiLookahead(anchor);
+  });
 }
 
 function queueAiCommitPump(ctx) {
-  queueMicrotask(() => pumpAiCommitRegion(
-    ctx.regionIndex, aiKeepUrgentLane(ctx.urgent, ctx.state)
-  ));
+  const token = captureCaptionSession();
+  queueMicrotask(() => {
+    if (isCaptionSessionCurrent(token)) {
+      pumpAiCommitRegion(ctx.regionIndex, aiKeepUrgentLane(ctx.urgent, ctx.state));
+    }
+  });
 }
 
 function handleAiBatchCancelled(ctx) {
-  const { request, state, regionIndex, requestStart } = ctx;
+  const { state, regionIndex, requestStart } = ctx;
   emitCaptionStateTransition("semantic-response", "cancelled", {
     requestId: ctx.requestId, requestStart, requestEnd: ctx.requestEnd
   });
-  if (!request.prefetch) { clearPendingTimer(); repaintActiveAiTranslation(); }
-  if (aiUrgentCommitPending(state) && (!request.prefetch || state.cursor === requestStart)) {
-    queueMicrotask(() => pumpAiCommitRegion(regionIndex,
-      request.prefetch ? true : aiKeepUrgentLane(ctx.urgent, state)));
+  clearPendingTimer();
+  repaintActiveAiTranslation();
+  if (aiKeepUrgentLane(true, state)) {
+    const token = captureCaptionSession();
+    queueMicrotask(() => {
+      if (isCaptionSessionCurrent(token)) {
+        pumpAiCommitRegion(regionIndex, aiKeepUrgentLane(ctx.urgent, state));
+      }
+    });
   }
-}
-
-// A failed prefetch never retries itself: if the commit cursor already waits
-// on its range, the commit lane fetches that range directly; otherwise the
-// lane reaches it in order.
-function handleAiPrefetchFailure(ctx) {
-  const { state, requestStart } = ctx;
-  if (state.cursor === requestStart) aiRequestBatch(requestStart, true, true, { bypassCache: true });
 }
 
 // A failed commit request either continues from progress streamed before
@@ -58,10 +60,6 @@ function continueOrRetryAiCommit(ctx, scheduleRetry) {
 }
 
 function handleAiBatchRuntimeError(ctx, runtimeError) {
-  if (ctx.request.prefetch) {
-    handleAiPrefetchFailure(ctx, null, runtimeError);
-    return;
-  }
   continueOrRetryAiCommit(ctx, () => {
     scheduleAiBatchRetry(
       ctx.requestStart, ctx.requestStart, ctx.requestEnd, ctx.reqVid, ctx.reqEpoch,
@@ -71,11 +69,7 @@ function handleAiBatchRuntimeError(ctx, runtimeError) {
   });
 }
 
-function handleAiBatchRejected(ctx, resp, runtimeError) {
-  if (ctx.request.prefetch) {
-    handleAiPrefetchFailure(ctx, resp, runtimeError);
-    return;
-  }
+function handleAiBatchRejected(ctx, resp) {
   const { regionIndex, requestStart, requestEnd } = ctx;
   const error = resp && resp.error || "empty background response";
   emitDebug("batch-rejected", {
@@ -132,10 +126,19 @@ function advanceAiCommitCursor(ctx, resp, nextCursor) {
   noteAiRequestProgress(request, nextCursor);
   const hadDeferrals = Array.isArray(resp && resp.deferredIds) && resp.deferredIds.length > 0;
   YTDS_SHARED.commitStateAdvance(state, nextCursor,
-    hadDeferrals ? Math.min(aiConfiguredRequestItems(), 96) : aiConfiguredRequestItems());
+    hadDeferrals ? Math.min(aiConfiguredRequestItems(), AI_DEFERRAL_SHRINK_ITEMS) : aiConfiguredRequestItems());
   if (typeof aiSkipCommittedBlock === "function") aiSkipCommittedBlock(ctx.regionIndex, state);
   reconcileAiPrefetchCandidates(state, state.cursor);
-  if (request.promotedFromPrefetch) storeAiPrefetchCandidate(state, request, resp);
+  // Only preserve a promoted prefetch's remainder when it still extends past
+  // the uncommitted trailing guard; re-storing the guard itself immediately
+  // yields zero committable units and a spurious AI_NO_PROGRESS retry.
+  if (request.promotedFromPrefetch && state.cursor <= ctx.requestEnd) {
+    const remainingItems = ctx.requestEnd - state.cursor + 1;
+    const minGuard = Math.max(Number(request.effectiveGuardItems) || 0, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS);
+    if (ctx.requestEnd >= request.limitEnd || remainingItems > minGuard) {
+      storeAiPrefetchCandidate(state, request, resp);
+    }
+  }
 }
 
 function clearAiRegionRetryState(ctx) {
@@ -158,9 +161,7 @@ function handleAiBatchAccepted(ctx, resp) {
     requestId: ctx.requestId, translationCount: resp.translations.length, partial: !!resp.partial
   });
   const finalStart = state.cursor;
-  const finalTranslations = resp.translations.filter(
-    (item) => Number(item && item.id) >= finalStart
-  );
+  const finalTranslations = aiAlignedRecoveryInput(resp.translations, finalStart);
   const maxRequestItems = Number(request.maxRequestItems) || aiMaxRequestItems();
   const requestItems = Number(request.itemCount) || Number(request.targetAwareItems) || 0;
   const canExpand = requestEnd < request.limitEnd && requestItems < maxRequestItems;
@@ -169,25 +170,28 @@ function handleAiBatchAccepted(ctx, resp) {
   );
   if (nextCursor == null) return;
   if (nextCursor > finalStart) advanceAiCommitCursor(ctx, resp, nextCursor);
+  else if (state.cursor > requestStart && typeof aiSkipCommittedBlock === "function") {
+    aiSkipCommittedBlock(regionIndex, state);
+  }
 
   const madeProgress = state.cursor > requestStart;
   const noProgressRange = `${finalStart}:${requestEnd}`;
-  const repeatedNoProgress = !request.prefetch && !madeProgress && state.noProgressRange === noProgressRange;
-  if (!request.prefetch && !madeProgress) YTDS_SHARED.commitStateNoProgress(state, noProgressRange);
+  const repeatedNoProgress = !madeProgress && state.noProgressRange === noProgressRange;
+  if (!madeProgress) YTDS_SHARED.commitStateNoProgress(state, noProgressRange);
   if (madeProgress) {
     clearAiRegionRetryState(ctx);
-  } else if (canExpand && !request.prefetch && !repeatedNoProgress) {
+  } else if (canExpand && !repeatedNoProgress) {
     clearAiRegionRetryState(ctx);
     const leadingUnitReachesEnd = aiLeadingUnitReachesRequestEnd(
       finalTranslations, finalStart, requestEnd
     );
     YTDS_SHARED.commitStateNoProgress(state, null, leadingUnitReachesEnd
-      ? maxRequestItems : Math.min(maxRequestItems, requestItems + 32));
+      ? maxRequestItems : Math.min(maxRequestItems, requestItems + AI_NO_PROGRESS_EXPAND_STEP));
     emitDebug("semantic-commit-window-expanded", {
       regionIndex, cursor: state.cursor, windowItems: state.windowItems,
       reason: leadingUnitReachesEnd ? "leading-unit-reaches-window-end" : "adaptive-no-progress"
     });
-  } else if (!request.prefetch) {
+  } else {
     scheduleAiBatchRetry(
       requestStart, requestStart, requestEnd, ctx.reqVid, ctx.reqEpoch,
       "no immutable semantic prefix", { urgent: ctx.urgent, bypassCache: true, error: resp && resp.error || "", errorCode: resp && resp.errorCode || "AI_NO_PROGRESS", providerCode: resp && resp.providerCode }
@@ -235,14 +239,17 @@ function handleAiBatchResult(request, resp, runtimeError) {
   if (runtimeError) { handleAiBatchRuntimeError(ctx, runtimeError); return; }
   if (ctx.reqEpoch !== captionSession.cueEpoch || ctx.reqVid !== captionSession.cueVideoId) return;
   if (!resp || !resp.ok || !Array.isArray(resp.translations)) {
-    handleAiBatchRejected(ctx, resp, runtimeError);
+    handleAiBatchRejected(ctx, resp);
     return;
   }
   if (typeof distributeAiSpanResponse === "function") distributeAiSpanResponse(request, resp);
   if (request.prefetch) {
     const stored = storeAiPrefetchCandidate(state, request, resp);
     if (stored && state.cursor === stored.start) {
-      queueMicrotask(() => pumpAiCommitRegion(regionIndex, true));
+      const token = captureCaptionSession();
+      queueMicrotask(() => {
+        if (isCaptionSessionCurrent(token)) pumpAiCommitRegion(regionIndex, true);
+      });
     }
     return;
   }

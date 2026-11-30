@@ -84,11 +84,26 @@
     return codeLabel || fallback;
   }
 
+  function isAllowedTimedtext(value) {
+    if (typeof YTDS_SHARED !== "undefined" && YTDS_SHARED &&
+        typeof YTDS_SHARED.isAllowedTimedtextUrl === "function") {
+      return YTDS_SHARED.isAllowedTimedtextUrl(value);
+    }
+    try {
+      const url = new URL(String(value || ""), location.href);
+      const host = url.hostname.toLowerCase();
+      return url.protocol === "https:" &&
+        (host === "youtube.com" || host.endsWith(".youtube.com")) &&
+        url.pathname.startsWith(TIMEDTEXT_MARK);
+    } catch (_e) { return false; }
+  }
+
   function canonicalSource(value) {
     try {
       const url = new URL(String(value || ""), location.href);
-      if (!url.pathname.includes(TIMEDTEXT_MARK)) return "";
-      return url.toString();
+      const normalized = url.toString();
+      if (!url.pathname.includes(TIMEDTEXT_MARK) || !isAllowedTimedtext(normalized)) return "";
+      return normalized;
     } catch (_e) { return ""; }
   }
 
@@ -139,7 +154,7 @@
     }
 
     const sameTrack = tracks.filter((track) =>
-      track.languageCode === observed.track.languageCode &&
+      track.languageCode.toLowerCase() === observed.track.languageCode.toLowerCase() &&
       track.kind === observed.track.kind
     );
     if (sameTrack.length === 1) {
@@ -171,7 +186,7 @@
     const language = languageCode(url.searchParams.get("lang"));
     const kind = url.searchParams.get("kind") === "asr" ? "asr" : "manual";
     const matches = tracks.filter((track) =>
-      track.languageCode === language && track.kind === kind
+      track.languageCode.toLowerCase() === language.toLowerCase() && track.kind === kind
     );
     return matches.length === 1 ? matches[0].id : "";
   }
@@ -242,15 +257,17 @@
     const renderer = captionTrackRenderer(response);
     const audioTracks = Array.isArray(renderer && renderer.audioTracks) ? renderer.audioTracks : [];
     for (const audio of audioTracks) {
+      if (!audio || typeof audio !== "object") continue;
       const rawId = typeof audio.audioTrackId === "string" ? audio.audioTrackId.split(".")[0] : (typeof audio.id === "string" ? audio.id.split(".")[0] : "");
-      add(audio && (audio.languageCode || audio.language || rawId));
+      add(audio.languageCode || audio.language || rawId);
     }
     const streaming = asObject(response && response.streamingData);
     for (const format of Array.isArray(streaming && streaming.adaptiveFormats)
       ? streaming.adaptiveFormats : []) {
       const audio = asObject(format && format.audioTrack);
-      const rawId = typeof audio && typeof audio.id === "string" ? audio.id.split(".")[0] : "";
-      add(audio && (audio.languageCode || audio.language || rawId));
+      if (!audio) continue;
+      const rawId = typeof audio.id === "string" ? audio.id.split(".")[0] : "";
+      add(audio.languageCode || audio.language || rawId);
     }
     return out;
   }
@@ -295,6 +312,7 @@
 
     // 4. Default audio track's caption track indices across any audio track
     for (const audio of Array.isArray(renderer && renderer.audioTracks) ? renderer.audioTracks : []) {
+      if (!audio || typeof audio !== "object") continue;
       const index = Number(audio.defaultCaptionTrackIndex != null
         ? audio.defaultCaptionTrackIndex
         : (Array.isArray(audio.captionTrackIndices) ? audio.captionTrackIndices[0] : null));
@@ -424,6 +442,7 @@
     observed: observedTrack,
     mergeObserved: mergeObservedTrack,
     trackIdForUrl,
+    sourceKey,
     requestPlayerTrack
   });
 })();

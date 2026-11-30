@@ -152,17 +152,18 @@ function analyze(bundle, secret, quotedTranslations) {
           fail("cancelled-range-resent", { range: key, cancelled: cancel.requestId, resent: data.requestId });
         }
       }
-      batches.set(data.requestId, { key, t, done: false });
+      batches.set(data.requestId, { key, t });
       const second = Math.floor(t / 1000);
       perSecond.set(second, (perSecond.get(second) || 0) + 1);
       if (perSecond.get(second) > 20) fail("request-hot-loop", { second, count: perSecond.get(second) });
-    } else if (entry.event === "batch-complete" || entry.event === "batch-error" || entry.event === "batch-cancelled") {
-      for (const batch of batches.values()) if (!batch.done) { batch.done = true; break; }
     } else if (entry.event === "state-transition") {
       const key = `${data.machine}:${data.transition}${data.reason ? ":" + data.reason : ""}`;
       transitions[key] = (transitions[key] || 0) + 1;
       if (data.machine === "semantic-request" && data.transition === "cancelled") {
-        const range = data.requestStart != null ? `${data.requestStart}-${data.requestEnd}` : "";
+        const started = batches.get(data.requestId);
+        const range = data.requestStart != null
+          ? `${data.requestStart}-${data.requestEnd}`
+          : (started ? started.key : "");
         cancels.push({ t, range, requestId: data.requestId });
       }
     } else if (entry.event === "translation-painted") {
@@ -193,7 +194,7 @@ function analyze(bundle, secret, quotedTranslations) {
     requestSummary: stats.summary, requestLog: stats.requests,
     entries: entries.length, requests: batches.size, paints, stalePaints, networkErrors,
     networkStopped: stopped, provider429, errorEvents: errors, // inject-cue-fetch-error is expected when captions are replayed
-    cancelled: transitions["semantic-request:cancelled"] || 0, transitions, failures
+    cancelled: cancels.length, transitions, failures
   };
 }
 

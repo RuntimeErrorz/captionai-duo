@@ -4,15 +4,27 @@
 (() => {
   "use strict";
   if (window.__ytdsNetworkHooks) return;
+  const initialTransport = window.__ytdsCaptionTrackTransport;
+  let installed = false;
+
+  function normalizeUrlInput(value) {
+    if (typeof value === "string") return value;
+    if (value && typeof value.url === "string") return value.url;
+    if (value && typeof value.href === "string") return value.href;
+    return "";
+  }
 
   function install(handlers) {
+    if (installed) return;
+    installed = true;
     const isTimedtext = handlers && handlers.isTimedtext;
     const isInternalTimedtext = handlers && handlers.isInternalTimedtext;
     const noteTimedtext = handlers && handlers.noteTimedtext;
     const getSourceRevision = handlers && handlers.getSourceRevision;
     const consumePlayerTimedtext = handlers && handlers.consumePlayerTimedtext;
     const playerResponseUnavailable = handlers && handlers.playerResponseUnavailable;
-    const trackTransport = window.__ytdsCaptionTrackTransport;
+    const trackTransport = initialTransport || window.__ytdsCaptionTrackTransport;
+    const xhrMeta = new WeakMap();
 
     // ---- hook XMLHttpRequest --------------------------------------------------
     try {
@@ -22,17 +34,20 @@
 
       XHR.open = function (method, url) {
         try {
-          this.__ytdsUrl = url;
-          this.__ytdsMethod = String(method || "GET").toUpperCase();
+          xhrMeta.set(this, {
+            url: normalizeUrlInput(url),
+            method: String(method || "GET").toUpperCase()
+          });
         } catch (_e) { /* ignore */ }
         return origOpen.apply(this, arguments);
       };
 
       XHR.send = function () {
         try {
-          const url = this.__ytdsUrl;
-          if (isTimedtext && isTimedtext(url) && (!isInternalTimedtext || !isInternalTimedtext(url))) {
-            const method = this.__ytdsMethod || "GET";
+          const meta = xhrMeta.get(this);
+          const url = meta ? meta.url : "";
+          if (url && isTimedtext && isTimedtext(url) && (!isInternalTimedtext || !isInternalTimedtext(url))) {
+            const method = (meta && meta.method) || "GET";
             const startedAt = Date.now();
             const watchesPlayerResponse = noteTimedtext ? noteTimedtext(url, true, { transport: "xhr", method }) : false;
             const revision = getSourceRevision ? getSourceRevision() : 0;
@@ -78,10 +93,9 @@
           let method = "GET";
           const startedAt = Date.now();
           try {
-            if (typeof input === "string") url = input;
-            else if (input && typeof input.url === "string") {
-              url = input.url;
-              if (input.method) method = String(input.method).toUpperCase();
+            url = normalizeUrlInput(input);
+            if (input && typeof input.method === "string" && input.method) {
+              method = String(input.method).toUpperCase();
             }
             if (init && init.method) method = String(init.method).toUpperCase();
             watchesPlayerResponse = noteTimedtext ? noteTimedtext(url, true, { transport: "fetch", method }) : false;

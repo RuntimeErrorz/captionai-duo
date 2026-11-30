@@ -68,19 +68,21 @@ function aiFallbackPrefixItems(value) {
   return items.slice(0, Math.max(1, count));
 }
 
+const AI_MAX_OUTPUT_TOKENS = 4096;
+const AI_ERROR_SNIPPET_CHARS = 6000;
+
 function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourceLang) {
   let state = YTDS_SHARED.createAiJsonlTranslationState(items, targetLang, sourceLang);
   let recordBuffer = "";
   let pendingProgress = [];
+  let publishedCursor = 0;
   // Units ending at or after this local position are never committed by the
   // caller (its trailing runway). Once one arrives, nothing later can be
   // used either, so stop paying for output. -1 disables the stop.
   const commitGuardLocal = trace && Number.isInteger(trace.commitGuardLocal) &&
     trace.commitGuardLocal > 0 && trace.commitGuardLocal < items.length
     ? trace.commitGuardLocal : -1;
-  let publishUnitsImmediately = !!(trace &&
-    (String(trace.requestClass || "").startsWith("urgent") ||
-      String(trace.requestClass || "") === "prefetch-fast"));
+  let publishUnitsImmediately = !!(trace && String(trace.requestClass || "").startsWith("urgent"));
   const status = (stop, reason) => ({
     stop: !!stop,
     reason: String(reason || ""),
@@ -91,6 +93,7 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
     state = YTDS_SHARED.createAiJsonlTranslationState(items, targetLang, sourceLang);
     recordBuffer = "";
     pendingProgress = [];
+    publishedCursor = 0;
     openLineAccepted = 0;
   };
   const fail = (reason, line) => {
@@ -104,8 +107,10 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
   };
   const publishPending = () => {
     if (!pendingProgress.length || typeof onProgress !== "function") return;
-    try { onProgress(pendingProgress); } catch (_e) { /* stale content frame */ }
+    const batch = pendingProgress;
     pendingProgress = [];
+    publishedCursor = Math.max(publishedCursor, state.cursor);
+    try { onProgress(batch); } catch (_e) { /* stale content frame */ }
   };
   const recoverMalformedTail = (reason) => {
     if (state.cursor <= 0 || !state.translations.length) return false;
@@ -136,7 +141,8 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
         prefixAccepted = YTDS_SHARED.pushAiJsonlTranslationRecord(state, prefixRecord);
       }
       if (prefixAccepted && prefixAccepted.ok &&
-          (prefixAccepted.translations.length || prefixAccepted.type === "marker-only")) {
+          (prefixAccepted.translations.length ||
+            (prefixAccepted.type === "marker-only" && state.translations.length > 0))) {
         publishPending();
         pendingProgress = prefixAccepted.translations;
         if (trace && trace.debug) appendDebug("background", "semantic-jsonl-prefix-recovered", {
@@ -307,12 +313,10 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
   };
 }
 
-async function aiSegmentBatchFetch(
-  items, targetLang, sourceLang, contextBefore, contextAfter, config, signal, trace
-) {
+function prepareAiPromptPayload(items, contextBefore, contextAfter, config, includeCueId) {
   const current = items.map((item) => ({
     id: item.id,
-    cueId: item.cueId,
+    ...(includeCueId ? { cueId: item.cueId } : {}),
     startMs: item.startMs,
     endMs: item.endMs,
     pauseAfterMs: item.pauseAfterMs,
@@ -326,13 +330,27 @@ async function aiSegmentBatchFetch(
   );
   const past = preparedContext.past;
   const future = preparedContext.future;
-  const currentRows = YTDS_SHARED.compactAiPromptCueRows(current);
-  const pastRows = YTDS_SHARED.compactAiPromptContextRows(past);
-  const futureRows = YTDS_SHARED.compactAiPromptContextRows(future);
+  return {
+    current,
+    preparedContext,
+    past,
+    future,
+    currentRows: YTDS_SHARED.compactAiPromptCueRows(current),
+    pastRows: YTDS_SHARED.compactAiPromptContextRows(past),
+    futureRows: YTDS_SHARED.compactAiPromptContextRows(future)
+  };
+}
+
+async function aiSegmentBatchFetch(
+  items, targetLang, sourceLang, contextBefore, contextAfter, config, signal, trace
+) {
+  const {
+    preparedContext, past, future, currentRows, pastRows, futureRows
+  } = prepareAiPromptPayload(items, contextBefore, contextAfter, config, true);
   // One output budget for every request: a smaller cap does not make the
   // first byte arrive sooner, it only cuts a response short and forces a
   // continuation request for the rest of the window.
-  const maxOutputTokens = 4096;
+  const maxOutputTokens = AI_MAX_OUTPUT_TOKENS;
   if (trace && trace.debug) appendDebug("background", "prompt-context-budget", {
     requestId: trace.requestId || "",
     currentChars: preparedContext.currentChars,
@@ -346,9 +364,20 @@ async function aiSegmentBatchFetch(
   const streamObserver = createAiJsonlStreamObserver(
     items, targetLang, trace && trace.onProgress, trace, sourceLang
   );
+  const promoters = new Set([() => streamObserver.promote()]);
+  let promoted = false;
+  const runPromoters = () => {
+    promoted = true;
+    for (const fn of promoters) fn();
+  };
   if (trace && typeof trace.onRegisterPromote === "function") {
-    trace.onRegisterPromote(() => streamObserver.promote());
+    trace.onRegisterPromote(runPromoters);
   }
+  const registerPromote = (fn) => {
+    if (typeof fn !== "function") return;
+    promoters.add(fn);
+    if (promoted) fn();
+  };
   let completion;
   try {
     completion = await aiRawCompletion(config, [
@@ -363,6 +392,7 @@ async function aiSegmentBatchFetch(
     ], signal, maxOutputTokens, 0.1, {
       ...(trace || {}),
       jsonLines: true,
+      onRegisterPromote: registerPromote,
       onAttemptStart: () => streamObserver.onAttemptStart(),
       onTextDelta: (delta, flush) => streamObserver.onTextDelta(delta, flush),
       hasStreamProgress: () => streamObserver.hasProgress()
@@ -391,7 +421,7 @@ async function aiSegmentBatchFetch(
     trace, "semantic-jsonl-raw-response", "jsonl", completion.raw
   );
   const diagnostics = {};
-  let translations = streamObserver.result(false) || streamObserver.result(true);
+  let translations = streamObserver.result(true);
   if (!translations) {
     translations = YTDS_SHARED.alignedTranslationsFromJsonText(
       completion.raw, items, targetLang, diagnostics, sourceLang
@@ -423,7 +453,7 @@ async function aiSegmentBatchFetch(
     err.segmentInvalid = true;
     err.errorCode = "AI_SEMANTIC_INVALID";
     err.segmentReason = diagnostics.reason || "unknown reason";
-    err.segmentResponse = String(completion.raw || "").slice(0, 6000);
+    err.segmentResponse = String(completion.raw || "").slice(0, AI_ERROR_SNIPPET_CHARS);
     err.httpDiagnostics = completion.diagnostics || { attempts: [] };
     throw err;
   }
@@ -439,24 +469,9 @@ async function aiSegmentBatchFetch(
 async function aiTranslateSemanticFallback(
   items, targetLang, sourceLang, contextBefore, contextAfter, config, debug, signal, trace
 ) {
-  const current = items.map((item) => ({
-    id: item.id,
-    startMs: item.startMs,
-    endMs: item.endMs,
-    pauseAfterMs: item.pauseAfterMs,
-    softAfter: !!item.softAfter,
-    hardAfter: !!item.hardAfter,
-    text: item.text
-  }));
-  const preparedContext = YTDS_SHARED.preparePromptContexts(
-    contextBefore, contextAfter, config.contextPast, config.contextFuture,
-    current, MAX_PROMPT_SOURCE_CHARS
-  );
-  const past = preparedContext.past;
-  const future = preparedContext.future;
-  const currentRows = YTDS_SHARED.compactAiPromptCueRows(current);
-  const pastRows = YTDS_SHARED.compactAiPromptContextRows(past);
-  const futureRows = YTDS_SHARED.compactAiPromptContextRows(future);
+  const {
+    current, past, future, currentRows, pastRows, futureRows
+  } = prepareAiPromptPayload(items, contextBefore, contextAfter, config, false);
   if (debug) appendDebug("background", "semantic-simple-fallback-request", {
     items: current,
     contextBefore: past,
@@ -480,7 +495,7 @@ Translate every segment completely into the requested target language, preservin
       role: "user",
       content: `Source language code: ${sourceLang || "unknown"}\nTarget language code: ${targetLang}\nTranslate every segment of CURRENT_CUES into ${targetLang}. Never copy source text verbatim.\nPAST_CONTEXT:\n${JSON.stringify(pastRows)}\nCURRENT_CUES:\n${JSON.stringify(currentRows)}\nFUTURE_CONTEXT:\n${JSON.stringify(futureRows)}\nReturn JSON only.`
     }
-  ], signal, 4096, 0, trace);
+  ], signal, AI_MAX_OUTPUT_TOKENS, 0, trace);
   appendRawCompletionDebug(
     trace, "semantic-fallback-raw-response", "json", completion.raw
   );
@@ -492,7 +507,7 @@ Translate every segment completely into the requested target language, preservin
     const err = new Error(`AI service returned an invalid simple semantic fallback: ${diagnostics.reason || "unknown reason"}`);
     err.segmentInvalid = true;
     err.errorCode = "AI_SEMANTIC_FALLBACK_INVALID";
-    err.segmentResponse = String(completion.raw || "").slice(0, 6000);
+    err.segmentResponse = String(completion.raw || "").slice(0, AI_ERROR_SNIPPET_CHARS);
     err.httpDiagnostics = completion.diagnostics || { attempts: [] };
     throw err;
   }
@@ -510,12 +525,64 @@ Translate every segment completely into the requested target language, preservin
   return translations;
 }
 
+function makeBatchCancelledError() {
+  if (typeof aiRequestCancelledError === "function") return aiRequestCancelledError();
+  const error = new Error("AI request cancelled");
+  error.name = "AbortError";
+  error.cancelled = true;
+  error.errorCode = "AI_CANCELLED";
+  return error;
+}
+
+function joinInflightBatch(entry, subscriber) {
+  if (subscriber.signal && subscriber.signal.aborted) {
+    return Promise.reject(makeBatchCancelledError());
+  }
+  entry.subscribers.add(subscriber);
+  if (subscriber.urgent) entry.promote();
+  if (typeof subscriber.onRegisterPromote === "function") {
+    subscriber.onRegisterPromote(() => entry.promote());
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let onAbort = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      entry.subscribers.delete(subscriber);
+      if (subscriber.signal && onAbort && typeof subscriber.signal.removeEventListener === "function") {
+        subscriber.signal.removeEventListener("abort", onAbort);
+      }
+      fn(value);
+    };
+    onAbort = () => {
+      finish(reject, makeBatchCancelledError());
+      if (!entry.subscribers.size && entry.controller) entry.controller.abort();
+    };
+    if (subscriber.signal && typeof subscriber.signal.addEventListener === "function") {
+      subscriber.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    entry.promise.then(
+      (result) => finish(resolve, result),
+      (err) => finish(reject, err)
+    );
+  });
+}
+
 async function aiTranslateBatch(
   items, targetLang, sourceLang, contextBefore, contextAfter, debug, scope, signal, requestMeta
 ) {
   const config = await getAiConfig();
-  const priority = requestMeta && requestMeta.urgent
-    ? "urgent" : requestMeta && requestMeta.fastPath ? "prefetch-fast" : "prefetch";
+  const urgent = !!(requestMeta && requestMeta.urgent);
+  const priority = urgent ? "urgent" : "prefetch";
+  const subscriber = {
+    signal,
+    urgent,
+    onProgress: requestMeta && typeof requestMeta.onProgress === "function" ? requestMeta.onProgress : null,
+    onRegisterPromote: requestMeta && typeof requestMeta.onRegisterPromote === "function"
+      ? requestMeta.onRegisterPromote : null
+  };
+  if (signal && signal.aborted) throw makeBatchCancelledError();
   const responseCacheId = aiResponseCacheId(
     config, items, targetLang, sourceLang, contextBefore, contextAfter
   );
@@ -526,17 +593,45 @@ async function aiTranslateBatch(
   const key = `${AI_PROMPT_CACHE_VERSION}|scope:${scope}|` +
     `cache:${bypassCache ? "bypass" : "normal"}|${responseCacheId}`;
   const existingInflight = AI_BATCH_INFLIGHT.get(key);
-  if (existingInflight && (!existingInflight.signal || !existingInflight.signal.aborted)) {
-    return existingInflight.promise;
+  if (existingInflight && !existingInflight.aborted) {
+    return joinInflightBatch(existingInflight, subscriber);
   }
-  let inflightEntry = null;
-  const clearInflight = () => {
-    if (inflightEntry && AI_BATCH_INFLIGHT.get(key) === inflightEntry) AI_BATCH_INFLIGHT.delete(key);
+  const sharedController = typeof AbortController === "function"
+    ? new AbortController()
+    : { signal, abort() {} };
+  const sharedSignal = sharedController.signal;
+  const entry = {
+    controller: sharedController,
+    aborted: false,
+    subscribers: new Set(),
+    promoters: new Set(),
+    promoted: urgent,
+    promote() {
+      this.promoted = true;
+      for (const fn of this.promoters) fn();
+    },
+    promise: null
   };
-  if (signal && typeof signal.addEventListener === "function") {
-    signal.addEventListener("abort", clearInflight, { once: true });
+  const clearInflight = () => {
+    entry.aborted = true;
+    if (AI_BATCH_INFLIGHT.get(key) === entry) AI_BATCH_INFLIGHT.delete(key);
+  };
+  if (sharedSignal && typeof sharedSignal.addEventListener === "function") {
+    sharedSignal.addEventListener("abort", clearInflight, { once: true });
   }
-  const pending = (async () => {
+  const fanOutProgress = (translations) => {
+    for (const sub of entry.subscribers) {
+      if (sub.onProgress && (!sub.signal || !sub.signal.aborted)) {
+        try { sub.onProgress(translations); } catch (_e) { /* stale content frame */ }
+      }
+    }
+  };
+  const registerEntryPromote = (fn) => {
+    if (typeof fn !== "function") return;
+    entry.promoters.add(fn);
+    if (entry.promoted) fn();
+  };
+  entry.promise = (async () => {
     const started = Date.now();
     const cached = bypassCache ? null : await readAiResponseCache(responseCacheId);
     if (cached) {
@@ -567,17 +662,17 @@ async function aiTranslateBatch(
     let result;
     try {
       result = await aiSegmentBatchFetch(
-        items, targetLang, sourceLang, contextBefore, contextAfter, config, signal, {
+        items, targetLang, sourceLang, contextBefore, contextAfter, config, sharedSignal, {
           debug,
+          urgent,
           requestId: requestMeta && requestMeta.requestId || "",
           requestClass: priority,
-          onProgress: requestMeta && requestMeta.onProgress,
-          onRegisterPromote: requestMeta && requestMeta.onRegisterPromote,
+          onProgress: fanOutProgress,
+          onRegisterPromote: registerEntryPromote,
           commitGuardLocal: requestMeta && Number.isInteger(requestMeta.commitGuardLocal)
             ? requestMeta.commitGuardLocal : -1
         }
       );
-      Object.defineProperty(result, "failures", { value: [] });
       if (debug) appendDebug("background", "semantic-batch-response", {
         durationMs: Date.now() - started,
         deferredIds: result.deferredIds || [],
@@ -600,11 +695,14 @@ async function aiTranslateBatch(
         response: err.segmentResponse || ""
       });
       const fallbackItems = aiFallbackPrefixItems(items);
+      const baseRequestId = String(requestMeta && requestMeta.requestId || "");
       result = await aiTranslateSemanticFallback(
-        fallbackItems, targetLang, sourceLang, contextBefore, contextAfter, config, debug, signal, {
+        fallbackItems, targetLang, sourceLang, contextBefore, contextAfter, config, debug, sharedSignal, {
           debug,
-          requestId: requestMeta && requestMeta.requestId || "",
-          requestClass: `${priority}-fallback`
+          urgent,
+          requestId: baseRequestId ? `${baseRequestId}:fallback` : "",
+          requestClass: `${priority}-fallback`,
+          onRegisterPromote: registerEntryPromote
         }
       );
       const fallbackDeferred = Array.isArray(result.deferredIds) ? result.deferredIds : [];
@@ -616,12 +714,12 @@ async function aiTranslateBatch(
           streamPartial: { value: true, configurable: true }
         });
       }
-      Object.defineProperty(result, "failures", { value: [] });
     }
     if (!result.streamPartial) await writeAiResponseCache(responseCacheId, result);
     return result;
   })().finally(clearInflight);
-  inflightEntry = { promise: pending, signal };
-  if (!signal || !signal.aborted) AI_BATCH_INFLIGHT.set(key, inflightEntry);
-  return pending;
+  // Suppress unhandled rejections on the shared promise if all subscribers detach.
+  entry.promise.catch(() => {});
+  AI_BATCH_INFLIGHT.set(key, entry);
+  return joinInflightBatch(entry, subscriber);
 }

@@ -11,30 +11,38 @@ function teardownAll(reason) {
   stopCueLoop();
   resetCaptionSessionState(reason || "teardown");
   removeOverlay();
-  captionSession.cueList = null;
-  captionSession.cueVideoId = "";
-  captionSession.activeCueIdx = -1;
-  captionSession.sentGroups = null;
-  captionSession.cueToGroup = null;
-  captionSession.cueToGroups = null;
-  captionSession.semanticBatchWindows = [];
-  captionSession.semanticGroupToBatch = [];
-  captionSession.cueTrackKind = "";
-  captionSession.cueSourceLang = "";
-  captionSession.cueTrackId = "";
-  captionSession.cueTrackSignature = "";
+  if (typeof clearCaptionTrackState === "function") {
+    clearCaptionTrackState();
+  } else {
+    captionSession.cueList = null;
+    captionSession.cueVideoId = "";
+    captionSession.activeCueIdx = -1;
+    captionSession.sentGroups = null;
+    captionSession.cueToGroup = null;
+    captionSession.cueToGroups = null;
+    captionSession.semanticBatchWindows = [];
+    captionSession.semanticGroupToBatch = [];
+    captionSession.cueTrackKind = "";
+    captionSession.cueSourceLang = "";
+    captionSession.cueTrackId = "";
+    captionSession.cueTrackSignature = "";
+    captionSession.duplicateCueEvents = 0;
+    captionSession.lastDebugCueIdx = -1;
+  }
   captionSession.availableCaptionTracks = [];
   captionSession.preferredCaptionTrackId = "";
   captionSession.selectedCaptionTrackId = "auto";
   captionSession.selectedTranslationTrackId = "ai";
-  captionSession.translationCueList = null;
-  captionSession.translationCueVideoId = "";
-  captionSession.translationCueTrackKind = "";
-  captionSession.translationCueSourceLang = "";
-  captionSession.translationCueTrackId = "";
-  captionSession.translationCueSignature = "";
-  captionSession.duplicateCueEvents = 0;
-  captionSession.lastDebugCueIdx = -1;
+  if (typeof clearManualTranslationCues === "function") {
+    clearManualTranslationCues(false);
+  } else {
+    captionSession.translationCueList = null;
+    captionSession.translationCueVideoId = "";
+    captionSession.translationCueTrackKind = "";
+    captionSession.translationCueSourceLang = "";
+    captionSession.translationCueTrackId = "";
+    captionSession.translationCueSignature = "";
+  }
   stopCueRecovery();
 }
 
@@ -85,19 +93,21 @@ function onNav() {
   }
 }
 
-// single listener instances (added once; never accumulate)
-window.addEventListener("yt-navigate-finish", onNav, true);
-window.addEventListener("message", onInjectMessage, false);
 // Recover identity when restored tabs delay yt-navigate-finish. A hidden tab
 // cannot show captions, so the poll pauses there and re-checks on return;
 // yt-navigate-finish still drives real navigations in the background.
+function isContextInvalidated() {
+  return typeof extensionContextAlive === "function" && !extensionContextAlive();
+}
+
 function checkNavigationIdentity() {
+  if (isContextInvalidated()) { stopForInvalidatedExtensionContext(); return; }
   const nextVideoId = videoIdFromLocation();
   if (nextVideoId !== captionSession.currentVideoId) onNav();
 }
 
 function startNavigationPoll() {
-  if (captionSession.navigationPollTimer || typeof setInterval !== "function") return;
+  if (isContextInvalidated() || captionSession.navigationPollTimer || typeof setInterval !== "function") return;
   captionSession.navigationPollTimer = setInterval(checkNavigationIdentity, 500);
 }
 
@@ -107,19 +117,46 @@ function stopNavigationPoll() {
   captionSession.navigationPollTimer = null;
 }
 
-document.addEventListener("visibilitychange", () => {
+const onVisibilityChange = () => {
+  if (isContextInvalidated()) { stopForInvalidatedExtensionContext(); return; }
   if (document.hidden) { stopNavigationPoll(); return; }
   checkNavigationIdentity();
   startNavigationPoll();
-}, false);
-if (!document.hidden) startNavigationPoll();
-document.addEventListener("fullscreenchange", () => {
+};
+const onFullscreenChange = () => {
+  if (isContextInvalidated()) { stopForInvalidatedExtensionContext(); return; }
   if (overlay) styleOverlay();
   scheduleAiDisplayReflow(true);
-}, false);
-window.addEventListener("resize", () => scheduleAiDisplayReflow(true), false);
+};
+const onWindowResize = () => {
+  if (isContextInvalidated()) { stopForInvalidatedExtensionContext(); return; }
+  scheduleAiDisplayReflow(true);
+};
+const onFontsLoaded = () => {
+  if (isContextInvalidated()) { stopForInvalidatedExtensionContext(); return; }
+  scheduleAiDisplayReflow(true);
+};
+
+function detachLifecycleListeners() {
+  window.removeEventListener("yt-navigate-finish", onNav, true);
+  window.removeEventListener("message", onInjectMessage, false);
+  document.removeEventListener("visibilitychange", onVisibilityChange, false);
+  document.removeEventListener("fullscreenchange", onFullscreenChange, false);
+  window.removeEventListener("resize", onWindowResize, false);
+  if (document.fonts && typeof document.fonts.removeEventListener === "function") {
+    document.fonts.removeEventListener("loadingdone", onFontsLoaded);
+  }
+}
+
+// single listener instances (added once; never accumulate)
+window.addEventListener("yt-navigate-finish", onNav, true);
+window.addEventListener("message", onInjectMessage, false);
+document.addEventListener("visibilitychange", onVisibilityChange, false);
+if (!document.hidden) startNavigationPoll();
+document.addEventListener("fullscreenchange", onFullscreenChange, false);
+window.addEventListener("resize", onWindowResize, false);
 if (document.fonts && typeof document.fonts.addEventListener === "function") {
-  document.fonts.addEventListener("loadingdone", () => scheduleAiDisplayReflow(true));
+  document.fonts.addEventListener("loadingdone", onFontsLoaded);
 }
 
 // ---- boot ----------------------------------------------------------------

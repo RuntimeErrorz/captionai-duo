@@ -3,8 +3,10 @@
   "use strict";
   if (globalThis.YTDS_SHARED) return;
   const internal = globalThis["__captionAiDuoSharedModulesV1__"];
-  if (!internal) throw new Error("CaptionAI shared modules loaded out of order");
-  const compactJsonlCoordinate = internal.compactJsonlCoordinate;
+  if (!internal || !internal.__jsonlProtocol) {
+    throw new Error("CaptionAI shared modules loaded out of order");
+  }
+  const { compactJsonlCoordinate, extractLeadingSegmentObjects } = internal.__jsonlProtocol;
   const isSameLanguage = internal.isSameLanguage;
 
   function normalizeTranslatedText(value) {
@@ -79,20 +81,24 @@
     if (comparableTranslationText(source) !== comparableTranslationText(translation)) return false;
     if (/^(?:https?:\/\/|www\.|[\w.+-]+@[\w.-]+\.)/i.test(source)) return false;
 
-    const words = source.match(/[A-Za-z]+/g) || [];
+    const words = source.match(/\p{L}+/gu) || [];
     if (!words.length) return false;
+    if (!/[A-Za-z\u00C0-\u024F]/.test(source)) {
+      const letterChars = words.join("").length;
+      return words.length >= 3 || letterChars >= 4;
+    }
     if (!/\s/.test(source) && words.length === 1) {
-      return words[0].length >= 6 && !/^[A-Z][a-z]+$/.test(words[0]);
+      return words[0].length >= 6 && !/^\p{Lu}\p{Ll}+$/u.test(words[0]);
     }
     if (words.filter((word) => word.length >= 2).length < 2) return false;
 
     const titleLike = words.every((word) =>
-      /^[A-Z][a-z]+$/.test(word) || /^[A-Z0-9][A-Z0-9_-]*$/.test(word)
+      /^\p{Lu}\p{Ll}+$/u.test(word) || /^[\p{Lu}0-9][\p{Lu}0-9_-]*$/u.test(word)
     );
     const hasLowercaseWord = words.some((word) =>
-      /[a-z]/.test(word) && !/^[A-Z][a-z]+$/.test(word)
+      /\p{Ll}/u.test(word) && !/^\p{Lu}\p{Ll}+$/u.test(word)
     );
-    const hasSentencePunctuation = /[.!?;:]/.test(source);
+    const hasSentencePunctuation = /[.!?…。！？;:]/.test(source);
     const language = String(sourceLang).trim().toLowerCase().split("-")[0];
     const functionWords = TRANSLATION_FUNCTION_WORDS[language];
     const hasFunctionWord = !!(functionWords && words.some((word) =>
@@ -174,8 +180,8 @@
     }
     let segments = parsed && parsed.segments;
     if ((!Array.isArray(segments) || !segments.length) && allowPartial &&
-        typeof internal.extractLeadingSegmentObjects === "function") {
-      const recovered = internal.extractLeadingSegmentObjects(value);
+        typeof extractLeadingSegmentObjects === "function") {
+      const recovered = extractLeadingSegmentObjects(value);
       if (recovered.length && !containsLegacyAlignmentIds(recovered)) segments = recovered;
     }
     if (!Array.isArray(segments) || !segments.length || !Array.isArray(items) || !items.length) {
@@ -200,11 +206,6 @@
         if (res === "break") break;
         return res;
       }
-      let badId = "";
-      for (let i = 0; i < ids.length; i++) {
-        if (ids[i] !== expected[cursor + i]) { badId = `unexpected cue id ${ids[i]} at offset ${cursor + i}`; break; }
-      }
-      if (badId) { const res = stopOrReject(badId); if (res === "break") break; return res; }
       // A model-selected segment may not cross a locally established hard
       // timing boundary (the flag belongs to the item before the boundary).
       let crossedHard = "";
@@ -458,13 +459,12 @@
   // "，这有点烦人。") the comma only moved across the chunk edge, which is
   // harmless (real Gemini replay), so it is not a misalignment.
   const CONTINUATION_START = /^\s*[，,、；;：:]/u;
-  const SOURCE_SENTENCE_CLOSE = /[.?!…。！？](?:["'”’」』)\]]*)$/u;
   function aiJsonlChunkContinuesPrevious(chunkValue, itemsValue, offsetValue) {
     if (!Array.isArray(chunkValue) || typeof chunkValue[2] !== "string" ||
         !CONTINUATION_START.test(chunkValue[2])) return false;
     const items = Array.isArray(itemsValue) ? itemsValue : [];
     const previous = items[Math.floor(Number(offsetValue)) - 1];
-    return SOURCE_SENTENCE_CLOSE.test(String(previous && previous.text || "").trim());
+    return SENTENCE_CLOSE.test(String(previous && previous.text || "").trim());
   }
 
   function aiJsonlChunkStartOffset(chunkValue) {
@@ -514,22 +514,21 @@
     let hasVisibleTranslation = false;
     for (const chunk of chunks) {
       let chunkOffset = chunkBaseOffset + ids.length;
-      let effectiveChunk = chunk;
-      let chunkResult = aiJsonlChunkIds(state, effectiveChunk, chunkOffset);
+      let chunkResult = aiJsonlChunkIds(state, chunk, chunkOffset);
       if (chunkResult.error) {
         const omittedIds = aiJsonlSafeOmittedMarkerIds(state, chunk && chunk[0], chunkOffset);
         if (omittedIds && omittedIds.length) {
           alignedChunks.push({ ids: omittedIds, translation: "" });
           ids.push(...omittedIds);
           chunkOffset += omittedIds.length;
-          chunkResult = aiJsonlChunkIds(state, effectiveChunk, chunkOffset);
+          chunkResult = aiJsonlChunkIds(state, chunk, chunkOffset);
         }
       }
-      if (!chunkResult.error && chunkOffset > 0 && aiJsonlChunkContinuesPrevious(effectiveChunk, state.items, chunkOffset)) {
+      if (!chunkResult.error && chunkOffset > 0 && aiJsonlChunkContinuesPrevious(chunk, state.items, chunkOffset)) {
         return reject(`JSONL chunk at offset ${chunkOffset} continues the previous chunk`);
       }
       const chunkIds = chunkResult.ids;
-      const translation = aiJsonlChunkTranslation(effectiveChunk);
+      const translation = aiJsonlChunkTranslation(chunk);
       const markerOnly = !translation && aiJsonlChunkMayBeEmpty(
         state, chunkIds, chunkOffset
       );
@@ -542,17 +541,11 @@
           `invalid JSONL chunk at offset ${state.cursor + ids.length}`);
       }
       if (translation) hasVisibleTranslation = true;
-      for (const id of chunkIds) {
-        const expectedId = state.expected[chunkBaseOffset + ids.length];
-        if (id !== expectedId) {
-          return reject(`unexpected JSONL id ${id} at offset ${chunkBaseOffset + ids.length}`);
-        }
-        ids.push(id);
-      }
+      ids.push(...chunkIds);
       alignedChunks.push({
         ids: chunkIds,
         translation,
-        ...(aiJsonlChunkHasSentenceBoundary(effectiveChunk) ? { sentenceBoundaryAfter: true } : {})
+        ...(aiJsonlChunkHasSentenceBoundary(chunk) ? { sentenceBoundaryAfter: true } : {})
       });
     }
     if (!ids.length) return reject(`empty JSONL unit at offset ${state.cursor}`);
@@ -615,8 +608,7 @@
     };
   }
 
-  const SOURCE_SENTENCE_END = /[.?!…](?:["'”’)\]]*)$/;
-  const TARGET_SENTENCE_END = /[。！？!?…](?:["'”’」』）)\]]*)(?:\s|>>)*$/;
+  const TARGET_SENTENCE_END = /[。！？!?…](?:["'”’」』》】）)\]]*)(?:\s|>>)*$/u;
 
   // A source period alone may be an abbreviation (Mr., U.S.); trust it only
   // when the translation does not continue the clause.
@@ -625,7 +617,7 @@
     if (!translated) return false;
     const lastSource = String(lastItem && lastItem.text || "").trim();
     return TARGET_SENTENCE_END.test(translated) ||
-      (SOURCE_SENTENCE_END.test(lastSource) && !/[，,、;；:：—–-]\s*$/.test(translated));
+      (SENTENCE_CLOSE.test(lastSource) && !/[，,、;；:：—–-]\s*$/.test(translated));
   }
 
   // How many leading chunks of a still-streaming line end with a closed
@@ -694,7 +686,6 @@
     let offset = state.cursor + pendingMarkerIds.length;
     let stopped = false;
     for (const chunk of recordChunks) {
-      let effectiveChunk = chunk;
       // A chunk that starts inside the previous one, or whose text continues
       // it, shows the model lost count: the previous chunk's translation does
       // not match its range either, so the safe prefix ends before it.
@@ -705,17 +696,17 @@
         stopped = true;
         break;
       }
-      let chunkResult = aiJsonlChunkIds(state, effectiveChunk, offset);
+      let chunkResult = aiJsonlChunkIds(state, chunk, offset);
       if (chunkResult.error) {
         const omittedIds = aiJsonlSafeOmittedMarkerIds(state, chunk && chunk[0], offset);
         if (omittedIds && omittedIds.length) {
           chunks.push([offset, offset + omittedIds.length - 1, ""]);
           offset += omittedIds.length;
-          chunkResult = aiJsonlChunkIds(state, effectiveChunk, offset);
+          chunkResult = aiJsonlChunkIds(state, chunk, offset);
         }
       }
       const ids = chunkResult.ids;
-      const translation = aiJsonlChunkTranslation(effectiveChunk);
+      const translation = aiJsonlChunkTranslation(chunk);
       const markerOnly = !translation && aiJsonlChunkMayBeEmpty(state, ids, offset);
       const untranslated = translation && untranslatedRangeReason(
         state.items, offset, ids.length, translation,
@@ -726,16 +717,6 @@
         break;
       }
       let valid = true;
-      for (let index = 0; index < ids.length; index++) {
-        if (ids[index] !== state.expected[offset + index]) {
-          valid = false;
-          break;
-        }
-      }
-      if (!valid) {
-        stopped = true;
-        break;
-      }
       for (let index = offset; index < offset + ids.length - 1; index++) {
         if (state.items[index] && state.items[index].hardAfter) {
           valid = false;
@@ -761,11 +742,18 @@
         !Array.isArray(state.expected) || !state.translations.length || state.cursor <= 0) {
       return null;
     }
-    const firstChunk = Array.isArray(record.chunks) ? record.chunks[0] : null;
+    const { chunks: adjustedChunks } = aiJsonlAdjustUnitChunks(state, record.chunks);
+    const firstChunk = adjustedChunks[0] || null;
     const firstStart = aiJsonlChunkStartOffset(firstChunk);
+    const pendingMarkerCount = Array.isArray(state.pendingMarkerChunks)
+      ? state.pendingMarkerChunks.reduce((sum, chunk) =>
+        sum + (Array.isArray(chunk && chunk.ids) ? chunk.ids.length : 0), 0)
+      : 0;
+    const expectedStart = state.cursor + pendingMarkerCount;
     // A record that starts inside the last unit, or continues its text, makes
     // that unit suspect; it is still provisional, so take it back.
-    const continues = firstStart === state.cursor && aiJsonlChunkContinuesPrevious(firstChunk, state.items, state.cursor);
+    const continues = firstStart === expectedStart &&
+      aiJsonlChunkContinuesPrevious(firstChunk, state.items, expectedStart);
     const overlapStart = continues ? state.cursor - 1 : firstStart;
     if (overlapStart < 0 || overlapStart >= state.cursor) return null;
 
@@ -782,6 +770,7 @@
     const previousCursor = state.cursor;
     state.translations.splice(unitStart);
     state.cursor = unitStart;
+    state.pendingMarkerChunks = [];
     state.pendingTrimmedCount = 0;
     return { unitId, previousCursor, nextCursor: unitStart };
   }
@@ -793,7 +782,7 @@
     const hasPendingMarkers = Array.isArray(state.pendingMarkerChunks) &&
       state.pendingMarkerChunks.length > 0;
     const partial = (!state.done && !coverageComplete) || hasPendingMarkers || !!state.error;
-    if (partial && (!allowPartial || (!state.translations.length && !hasPendingMarkers))) return null;
+    if (partial && (!allowPartial || !state.translations.length)) return null;
     const deferredIds = state.expected.slice(state.cursor);
     const out = state.translations.slice();
     Object.defineProperties(out, {
@@ -834,12 +823,6 @@
     }
     return out.trim();
   }
-
-  // A provider can occasionally wrap many otherwise useful aligned chunks in
-  // one giant semantic unit. If that unit reaches the caller's maximum rolling
-  // window, the trailing commit guard cannot release any prefix. Preserve the
-  // model's own linguistic boundaries by promoting its chunks to units; never
-  // invent a boundary from words, punctuation, player cues or timestamps.
 
   // Protocol helpers shared with shared/alignment.js only; "__" keys are
   // dropped when shared.js assembles the public API.

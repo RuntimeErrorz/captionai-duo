@@ -9,11 +9,11 @@ const {
   MAIN_FILES,
   POPUP_FILES,
   readSourceFiles,
-  loadSharedGlobal
+  loadShared
 } = require("./helpers");
 
 const root = path.resolve(__dirname, "..");
-const shared = loadSharedGlobal();
+const shared = loadShared();
 const readRoot = (file) => fs.readFileSync(path.join(root, file), "utf8");
 const manifest = JSON.parse(readRoot("manifest.json"));
 const popupHtml = readRoot("popup.html");
@@ -294,16 +294,16 @@ test("aligned display pages keep each source sentence with its translation", () 
   assert.match(dwell.sourcePages[1].text, /dwell too much on the money/i);
   assert.match(dwell.translationPages[1].text, /纠结于钱/);
 
-  assert.deepEqual(shared.displayPageAssignments(
+  assert.deepEqual(Array.from(shared.displayPageAssignments(
     [{ start: 0, end: 108 }, { start: 109, end: 140 }],
     [{ start: 0, end: 100 }, { start: 84, end: 140 }]
-  ), [0, 1]);
+  )), [0, 1]);
 });
 
 // ---- extension package contracts -------------------------------------------
 
 test("manifest metadata, permissions and icons", () => {
-  assert.equal(manifest.minimum_chrome_version, "111");
+  assert.equal(manifest.minimum_chrome_version, "112");
   assert.equal(manifest.version, "1.6.0");
   assert.equal(manifest.action.default_title, "__MSG_extName__");
   assert.deepEqual(manifest.permissions, ["storage", "webRequest"]);

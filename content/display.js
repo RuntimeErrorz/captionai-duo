@@ -1,6 +1,16 @@
 // Cue timing normalization and semantic display cache.
 "use strict";
 
+// Mirrors content.css overlay layout (`width: 98%`, `padding: 2px 10px`).
+const SEMANTIC_DISPLAY_MIN_WIDTH_PX = 260;
+const SEMANTIC_DISPLAY_HORIZONTAL_PADDING_PX = 20;
+const SEMANTIC_DISPLAY_FALLBACK_WIDTH_PX = 1280;
+const SEMANTIC_DISPLAY_WIDTH_RATIO = 0.98;
+const SEMANTIC_TWO_LINE_WIDTH_FACTOR = 1.68;
+
+// Compute an effective end for each (already start-sorted) cue. Handles
+// zero/near-zero-duration cues (extend to the next cue's start, or a floor
+// for the final cue) so they are not treated as a permanent gap.
 function computeCueEnds(list) {
   for (let i = 0; i < list.length; i++) {
     const c = list[i];
@@ -22,11 +32,17 @@ function mergeCueTexts(cues) {
 
 function semanticDisplayWidth() {
   if (overlay && overlay.isConnected && overlay.clientWidth > 0) {
-    return Math.max(260, Math.round(overlay.clientWidth) - 20);
+    return Math.max(
+      SEMANTIC_DISPLAY_MIN_WIDTH_PX,
+      Math.round(overlay.clientWidth) - SEMANTIC_DISPLAY_HORIZONTAL_PADDING_PX
+    );
   }
   const player = getPlayer();
-  const width = player && player.clientWidth || window.innerWidth || 1280;
-  return Math.max(260, Math.round(width * 0.98) - 20);
+  const width = player && player.clientWidth || window.innerWidth || SEMANTIC_DISPLAY_FALLBACK_WIDTH_PX;
+  return Math.max(
+    SEMANTIC_DISPLAY_MIN_WIDTH_PX,
+    Math.round(width * SEMANTIC_DISPLAY_WIDTH_RATIO) - SEMANTIC_DISPLAY_HORIZONTAL_PADDING_PX
+  );
 }
 
 function measureDisplayText(text, original) {
@@ -46,12 +62,54 @@ function semanticDisplayPageCount(source, translation, memberCount) {
   if (memberCount < 2) return 1;
   // Leave headroom for proportional-font wrapping and the line padding. Each
   // page targets at most two rendered rows per language.
-  const twoLineCapacity = semanticDisplayWidth() * 1.68;
+  const twoLineCapacity = semanticDisplayWidth() * SEMANTIC_TWO_LINE_WIDTH_FACTOR;
   const sourcePages = settings.showOriginal
     ? Math.ceil(measureDisplayText(source, true) / twoLineCapacity) : 1;
   const translationPages = settings.showTranslation
     ? Math.ceil(measureDisplayText(translation, false) / twoLineCapacity) : 1;
   return Math.max(1, Math.min(memberCount, Math.max(sourcePages, translationPages)));
+}
+
+function buildAlignedChunkDisplayPlan(unitIds, members) {
+  const alignedChunks = unitIds.flatMap((unitId) =>
+    captionSession.semanticAlignedChunksCache.get(unitId) || []);
+  if (!Array.isArray(alignedChunks) || !alignedChunks.length) return null;
+  const expectedIds = members.map(String);
+  const displayChunks = [];
+  const coveredIds = [];
+  for (const chunk of alignedChunks) {
+    const ids = Array.isArray(chunk && chunk.ids) ? chunk.ids.map(String) : [];
+    const numericIds = ids.map(Number);
+    const cues = numericIds.map((id) => captionSession.sentGroups[id]).filter(Boolean);
+    if (!ids.length || cues.length !== ids.length || !chunk.translation) continue;
+    coveredIds.push(...ids);
+    displayChunks.push({
+      ids,
+      cues,
+      translation: String(chunk.translation),
+      sentenceBoundaryAfter: chunk.sentenceBoundaryAfter === true
+    });
+  }
+  const exactCoverage = coveredIds.length === expectedIds.length &&
+    coveredIds.every((id, index) => id === expectedIds[index]);
+  if (!exactCoverage || !displayChunks.length) return null;
+  const twoLineCapacity = semanticDisplayWidth() * SEMANTIC_TWO_LINE_WIDTH_FACTOR;
+  const alignedPlan = YTDS_SHARED.alignedChunkDisplayPlan(
+    displayChunks,
+    settings.showOriginal ? twoLineCapacity : Number.MAX_SAFE_INTEGER,
+    settings.showTranslation ? twoLineCapacity : Number.MAX_SAFE_INTEGER,
+    (text) => measureDisplayText(text, true),
+    (text) => measureDisplayText(text, false),
+    settings.targetLang,
+    captionSession.cueSourceLang
+  );
+  if (!alignedPlan.pages.length || alignedPlan.overflow) return null;
+  return {
+    alignedBySentence: false,
+    sourcePages: alignedPlan.pages.map((page) => ({ text: page.source })),
+    translationPages: alignedPlan.pages.map((page) => ({ text: page.translation })),
+    assignments: members.map((id) => alignedPlan.memberPages[String(id)] || 0)
+  };
 }
 
 function cacheSemanticDisplayCluster(unitsValue, logPages) {
@@ -77,51 +135,8 @@ function cacheSemanticDisplayCluster(unitsValue, logPages) {
   );
   if (!source || !translation) return;
   const unitIds = units.map((unit) => unit.unitId).filter(Boolean);
-  const alignedChunks = unitIds.flatMap((unitId) =>
-    captionSession.semanticAlignedChunksCache.get(unitId) || []);
-  let displayPlan = null;
-  let alignedByChunks = false;
-  if (Array.isArray(alignedChunks) && alignedChunks.length) {
-    const expectedIds = members.map(String);
-    const displayChunks = [];
-    const coveredIds = [];
-    for (const chunk of alignedChunks) {
-      const ids = Array.isArray(chunk && chunk.ids) ? chunk.ids.map(String) : [];
-      const numericIds = ids.map(Number);
-      const cues = numericIds.map((id) => captionSession.sentGroups[id]).filter(Boolean);
-      if (!ids.length || cues.length !== ids.length || !chunk.translation) continue;
-      coveredIds.push(...ids);
-      displayChunks.push({
-        ids,
-        cues,
-        translation: String(chunk.translation),
-        sentenceBoundaryAfter: chunk.sentenceBoundaryAfter === true
-      });
-    }
-    const exactCoverage = coveredIds.length === expectedIds.length &&
-      coveredIds.every((id, index) => id === expectedIds[index]);
-    if (exactCoverage && displayChunks.length) {
-      const twoLineCapacity = semanticDisplayWidth() * 1.68;
-      const alignedPlan = YTDS_SHARED.alignedChunkDisplayPlan(
-        displayChunks,
-        settings.showOriginal ? twoLineCapacity : Number.MAX_SAFE_INTEGER,
-        settings.showTranslation ? twoLineCapacity : Number.MAX_SAFE_INTEGER,
-        (text) => measureDisplayText(text, true),
-        (text) => measureDisplayText(text, false),
-        settings.targetLang,
-        captionSession.cueSourceLang
-      );
-      if (alignedPlan.pages.length && !alignedPlan.overflow) {
-        displayPlan = {
-          alignedBySentence: false,
-          sourcePages: alignedPlan.pages.map((page) => ({ text: page.source })),
-          translationPages: alignedPlan.pages.map((page) => ({ text: page.translation })),
-          assignments: members.map((id) => alignedPlan.memberPages[String(id)] || 0)
-        };
-        alignedByChunks = true;
-      }
-    }
-  }
+  let displayPlan = buildAlignedChunkDisplayPlan(unitIds, members);
+  const alignedByChunks = !!displayPlan;
   if (!displayPlan) {
     // Whole-unit safety path for responses without usable aligned chunks and
     // the rare oversized chunk that cannot be locally paginated by its ids.
@@ -179,10 +194,27 @@ function cacheSemanticDisplayCluster(unitsValue, logPages) {
   }
 }
 
-function aiSemanticDisplayUnits() {
-  if (!captionSession.sentGroups) return [];
+function aiSemanticDisplayUnits(fromId, toId) {
+  const groups = captionSession.sentGroups;
+  if (!groups || !groups.length) return [];
+  let start = Number.isInteger(fromId) ? Math.max(0, fromId) : 0;
+  let end = Number.isInteger(toId) ? Math.min(groups.length - 1, toId) : groups.length - 1;
+  // Expand the slice to include complete boundary units so local clustering
+  // never sees a partial unit at either edge.
+  if (start > 0) {
+    const edgeUnit = captionSession.semanticUnitCache.get(groupKey(start));
+    while (edgeUnit && start > 0 && captionSession.semanticUnitCache.get(groupKey(start - 1)) === edgeUnit) {
+      start--;
+    }
+  }
+  if (end < groups.length - 1) {
+    const edgeUnit = captionSession.semanticUnitCache.get(groupKey(end));
+    while (edgeUnit && end < groups.length - 1 && captionSession.semanticUnitCache.get(groupKey(end + 1)) === edgeUnit) {
+      end++;
+    }
+  }
   const units = new Map();
-  for (let id = 0; id < captionSession.sentGroups.length; id++) {
+  for (let id = start; id <= end; id++) {
     const unitId = captionSession.semanticUnitCache.get(groupKey(id));
     if (!unitId) continue;
     const unit = units.get(unitId) || { unitId, members: [] };
@@ -192,9 +224,10 @@ function aiSemanticDisplayUnits() {
   return Array.from(units.values());
 }
 
-function aiSemanticDisplayClusters() {
+function aiSemanticDisplayClusters(units) {
   return YTDS_SHARED.semanticDisplayClusters(
-    aiSemanticDisplayUnits(), captionSession.sentGroups, SEMANTIC_MIN_DISPLAY_UNIT_MS
+    Array.isArray(units) ? units : aiSemanticDisplayUnits(),
+    captionSession.sentGroups, SEMANTIC_MIN_DISPLAY_UNIT_MS
   );
 }
 
@@ -259,14 +292,23 @@ function aiDisplayErrorFor(groupIndex) {
   return covers ? visible : null;
 }
 
+const DISPLAY_NEIGHBORHOOD_MARGIN_ATOMS = 64;
+
 function cacheAiDisplayNeighborhood(changedMembers, logPages) {
-  const changed = new Set((Array.isArray(changedMembers) ? changedMembers : []).map(Number));
-  const cueIndexes = new Set(Array.from(changed).map((id) =>
-    Number(captionSession.sentGroups && captionSession.sentGroups[id] && captionSession.sentGroups[id].startIdx)).filter(Number.isInteger));
-  const unitById = new Map(aiSemanticDisplayUnits().map((unit) => [unit.unitId, unit]));
-  for (const cluster of aiSemanticDisplayClusters()) {
+  const groups = captionSession.sentGroups;
+  const ids = (Array.isArray(changedMembers) ? changedMembers : [])
+    .map(Number).filter(Number.isInteger);
+  if (!groups || !ids.length) return;
+  const changed = new Set(ids);
+  const minId = Math.max(0, Math.min(...ids) - DISPLAY_NEIGHBORHOOD_MARGIN_ATOMS);
+  const maxId = Math.min(groups.length - 1, Math.max(...ids) + DISPLAY_NEIGHBORHOOD_MARGIN_ATOMS);
+  const cueIndexes = new Set(ids.map((id) =>
+    Number(groups[id] && groups[id].startIdx)).filter(Number.isInteger));
+  const localUnits = aiSemanticDisplayUnits(minId, maxId);
+  const unitById = new Map(localUnits.map((unit) => [unit.unitId, unit]));
+  for (const cluster of aiSemanticDisplayClusters(localUnits)) {
     const relevant = cluster.members.some((id) => changed.has(id) ||
-      cueIndexes.has(Number(captionSession.sentGroups && captionSession.sentGroups[id] && captionSession.sentGroups[id].startIdx)));
+      cueIndexes.has(Number(groups[id] && groups[id].startIdx)));
     if (!relevant) continue;
     const units = cluster.unitIds.map((unitId) => unitById.get(unitId)).filter(Boolean);
     cacheSemanticDisplayCluster(units, logPages);
@@ -304,8 +346,9 @@ function rebuildAiDisplayCache(repaint) {
   captionSession.semanticDisplayCache.clear();
   captionSession.semanticLayoutWidth = semanticDisplayWidth();
   if (!captionSession.sentGroups) return;
-  const unitById = new Map(aiSemanticDisplayUnits().map((unit) => [unit.unitId, unit]));
-  for (const cluster of aiSemanticDisplayClusters()) {
+  const allUnits = aiSemanticDisplayUnits();
+  const unitById = new Map(allUnits.map((unit) => [unit.unitId, unit]));
+  for (const cluster of aiSemanticDisplayClusters(allUnits)) {
     const units = cluster.unitIds.map((unitId) => unitById.get(unitId)).filter(Boolean);
     cacheSemanticDisplayCluster(units, false);
   }

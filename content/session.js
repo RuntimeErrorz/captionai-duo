@@ -4,6 +4,9 @@
 function createCaptionSessionState(initialVideoId) {
   const state = {
     revision: 0,
+    ledgerGeneration: 0,
+    ledger: null,
+    ledgerWriteChain: Promise.resolve(),
     token: null,
     cueList: null,
     cueVideoId: "",
@@ -65,6 +68,7 @@ function createCaptionSessionState(initialVideoId) {
     configNonce: 0,
     nonceFallback: 0,
     cueRecoveryTimer: null,
+    captionEnableTimer: null,
     cueRecoveryAttempt: 0,
     navigationPollTimer: null,
     lastDebugCueIdx: -1,
@@ -114,6 +118,16 @@ function isCaptionSessionCurrent(token) {
   return !!token && token === captionSession.token;
 }
 
+// Track-scoped ledger generation: survives cue-loop startup and in-video seeks,
+// and rotates only when resetCaptionSessionState clears the translation cache.
+function captureLedgerGeneration() {
+  return captionSession.ledgerGeneration;
+}
+
+function isLedgerGenerationCurrent(generation) {
+  return Number.isInteger(generation) && generation === captionSession.ledgerGeneration;
+}
+
 // Rotate one opaque identity for every event that revokes asynchronous repaint
 // authority. Serialized fields remain transport identity and diagnostics only.
 function invalidateCaptionSession(reason) {
@@ -144,6 +158,8 @@ function resetCaptionSessionState(reason, options) {
   const previousVideoId = String(
     captionSession.cueVideoId || captionSession.currentVideoId || ""
   );
+  captionSession.ledgerGeneration++;
+  if (typeof resetAiTranslationLedger === "function") resetAiTranslationLedger();
   const token = invalidateCaptionSession(reason);
 
   if (opts.cancelRemote !== false && previousVideoId && extensionContextAlive()) {
@@ -155,13 +171,21 @@ function resetCaptionSessionState(reason, options) {
   captionSession.semanticSourceCache.clear();
   captionSession.semanticAlignedChunksCache.clear();
   captionSession.semanticDisplayCache.clear();
-  captionSession.semanticRequestMeta.clear();
-  captionSession.transInflight.clear();
-  if (captionSession.semanticRequestHolds) captionSession.semanticRequestHolds.clear();
+  if (typeof revokeAiRequestKeys === "function") {
+    revokeAiRequestKeys(() => true);
+  } else {
+    captionSession.semanticRequestMeta.clear();
+    captionSession.transInflight.clear();
+    if (captionSession.semanticRequestHolds) captionSession.semanticRequestHolds.clear();
+  }
   captionSession.semanticRetryCounts.clear();
   captionSession.semanticExhaustedRegions.clear();
   captionSession.semanticVisibleErrors.clear();
   if (typeof resetSemanticCommitTimeline === "function") resetSemanticCommitTimeline();
+  if (captionSession.captionEnableTimer) {
+    clearTimeout(captionSession.captionEnableTimer);
+    captionSession.captionEnableTimer = null;
+  }
   clearAiSeekSettle();
   clearPendingTimer();
   captionSession.semanticFocusedBatchIndex = -1;

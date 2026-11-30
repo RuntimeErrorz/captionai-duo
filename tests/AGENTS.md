@@ -14,8 +14,14 @@
 - Use deterministic randomized/property-style loops for timeline invariants and
   include the failing seed if a generated case finds a regression.
 - Lifecycle ordering tests must cover timers and callbacks on both sides of
-  navigation, seek, track, and configuration invalidation. Prefer a fixed-seed
-  event model over source assertions for session ownership.
+  navigation, seek, track, and configuration invalidation. Do not mock away
+  session-token rotations when testing cross-module lifecycles (such as ledger
+  hydration across `startCueLoop` and seeks), and verify negative assertions can
+  actually fail rather than passing on uninitialized state or dead fields.
+- Avoid tight wall-clock timer margins in unit tests (use fake/virtual clocks or
+  generous margins) and clear any long-lived background timers so Node exits
+  promptly. Remember that `Object.defineProperties` diagnostic fields (`error`,
+  `errorCode`, `deferredIds`) are non-enumerable and dropped by object spread.
 - `npm run check` is the handoff gate for runtime or behavioral changes. For a
   CSS-only change, run the architecture check and the focused popup smoke check.
   Do not weaken an assertion simply to make a new implementation pass; update

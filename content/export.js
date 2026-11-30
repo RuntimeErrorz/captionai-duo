@@ -118,11 +118,9 @@ function srtFilename(variant) {
   return title + (vid ? " [" + vid + "]" : "") + "." + tag + ".srt";
 }
 
-function triggerDownload(text, filename) {
+function triggerBlobDownload(content, mimeType, filename) {
   try {
-    // Prepend a BOM so editors/players detect UTF-8 (matters for CJK text).
-    const blob = new Blob(["\ufeff" + text], { type: "application/x-subrip;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(new Blob([content], { type: mimeType }));
     const a = document.createElement("a");
     a.href = url;
     a.download = filename;
@@ -136,30 +134,40 @@ function triggerDownload(text, filename) {
   }
 }
 
+function triggerDownload(text, filename) {
+  // Prepend a BOM so editors/players detect UTF-8 (matters for CJK text).
+  return triggerBlobDownload("\ufeff" + text, "application/x-subrip;charset=utf-8", filename);
+}
+
 function fullyCachedAiCues() {
-  if (!captionSession.cueList || !captionSession.cueToGroup ||
-      captionSession.cueToGroup.length !== captionSession.cueList.length) return null;
+  const groups = captionSession.sentGroups;
+  if (!Array.isArray(groups) || !groups.length) return null;
   const out = [];
   let current = null;
-  for (let i = 0; i < captionSession.cueList.length; i++) {
-    const group = captionSession.cueToGroup[i];
-    const key = Number.isInteger(group) ? groupKey(group) : "";
-    const translation = key ? captionSession.transCache.get(key) : "";
-    const unitId = key ? captionSession.semanticUnitCache.get(key) : "";
+  for (let g = 0; g < groups.length; g++) {
+    const atom = groups[g];
+    const key = groupKey(g);
+    const translation = captionSession.transCache.get(key) || "";
+    const unitId = captionSession.semanticUnitCache.get(key) || "";
     if (!translation || !unitId) return null;
+    const atomStart = Math.max(0, Number(atom && atom.start) || 0);
+    const atomEnd = Math.max(atomStart, Number(atom && atom.end) || atomStart);
     if (!current || current.unitId !== unitId) {
+      const cachedSource = captionSession.semanticSourceCache &&
+        captionSession.semanticSourceCache.get(key) || "";
       current = {
         unitId,
-        start: captionSession.cueList[i].start,
-        end: captionSession.cueList[i].end,
-        dur: Math.max(0, captionSession.cueList[i].end - captionSession.cueList[i].start),
-        parts: [captionSession.cueList[i]],
+        start: atomStart,
+        end: atomEnd,
+        dur: Math.max(0, atomEnd - atomStart),
+        parts: [atom],
+        source: cachedSource,
         trans: translation
       };
       out.push(current);
     } else {
-      current.parts.push(captionSession.cueList[i]);
-      current.end = Math.max(current.end, captionSession.cueList[i].end);
+      current.parts.push(atom);
+      current.end = Math.max(current.end, atomEnd);
       current.dur = Math.max(0, current.end - current.start);
     }
   }
@@ -167,7 +175,7 @@ function fullyCachedAiCues() {
     start: unit.start,
     end: unit.end,
     dur: unit.dur,
-    text: mergeCueTexts(unit.parts),
+    text: unit.source || mergeCueTexts(unit.parts),
     trans: unit.trans
   }));
 }
@@ -195,19 +203,7 @@ function buildTimedJson3(cues) {
 }
 
 function triggerJsonDownload(text, filename) {
-  try {
-    const url = URL.createObjectURL(new Blob([text], { type: "application/json;charset=utf-8" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.style.display = "none";
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => { try { URL.revokeObjectURL(url); a.remove(); } catch (_e) { /* ignore */ } }, 2000);
-    return true;
-  } catch (_e) {
-    return false;
-  }
+  return triggerBlobDownload(text, "application/json;charset=utf-8", filename);
 }
 
 // Main export entry. Returns a serializable result for the popup:
@@ -235,10 +231,9 @@ async function handleExport(variant) {
   }
 
   // TRANSLATION / BILINGUAL.
+  if (!captionSession.cueList || !captionSession.cueList.length) return { ok: false, reason: "nocues" };
   const cues = fullyCachedAiCues();
-
-  if (!cues || !cues.length) return { ok: false, reason: "nocues" };
-  if (!cues.some((c) => c.trans)) return { ok: false, reason: "notrans" };
+  if (!cues || !cues.length) return { ok: false, reason: "notrans" };
 
   const built = buildSrt(cues, v);
   if (!built.count) return { ok: false, reason: "notrans" };

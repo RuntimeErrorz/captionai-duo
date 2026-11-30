@@ -107,6 +107,10 @@ function aiPlanRegionSpan(regionIndex, requestStart, budgetValue) {
         captionSession.transInflight.has(`dsb:${next}`) ||
         aiCoveredRequestRanges(next).length || aiSpanningRequestFor(next, region.start)) break;
     const end = Math.min(region.end, requestStart + budget - 1);
+    const spanItems = end - region.start + 1;
+    // A truncated trailing span no longer than the uncommitted runway cannot
+    // commit any unit; leave that region for its own full window instead.
+    if (end < region.end && spanItems <= SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS) break;
     spans.push({ regionIndex: next, start: region.start, end, regionEnd: region.end });
     requestEnd = end;
     if (end < region.end) break;
@@ -140,6 +144,7 @@ function aiSpanningRequestFor(regionIndex, cursor) {
 function distributeAiSpanResponse(request, resp) {
   if (!request || !Array.isArray(request.spanRegions) || !request.spanRegions.length ||
       !resp || !resp.ok || !Array.isArray(resp.translations)) return;
+  const sessionToken = captureCaptionSession();
   for (const span of request.spanRegions) {
     const state = semanticCommitState(span.regionIndex);
     if (!state || state.cursor !== span.start) continue;
@@ -148,14 +153,21 @@ function distributeAiSpanResponse(request, resp) {
       return id >= span.start && id <= span.end;
     });
     if (!translations.length) continue;
+    const spanItems = span.end - span.start + 1;
+    const spanGuard = YTDS_SHARED.semanticEffectiveGuardItems(spanItems, SEMANTIC_COMMIT_GUARD_ITEMS);
     storeAiPrefetchCandidate(state, {
       ...request,
       prefetch: true, urgent: false, spanRegions: [],
       regionIndex: span.regionIndex,
       requestStart: span.start, requestEnd: span.end,
+      itemCount: spanItems, targetAwareItems: spanItems,
+      effectiveGuardItems: spanGuard,
       commitFloor: span.start, limitEnd: span.regionEnd,
       progressTranslations: [], progressRecoveryTranslations: []
     }, { ...resp, translations });
-    queueMicrotask(() => pumpAiCommitRegion(span.regionIndex, false));
+    const targetRegion = span.regionIndex;
+    queueMicrotask(() => {
+      if (isCaptionSessionCurrent(sessionToken)) pumpAiCommitRegion(targetRegion, false);
+    });
   }
 }

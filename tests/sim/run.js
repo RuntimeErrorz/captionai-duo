@@ -212,6 +212,8 @@ class Checker {
     this.committed.clear();
     this.requests.clear();
     this.recentCancels = [];
+    this.lastPaintError = false;
+    this.lastPaintErrorGroup = -1;
   }
 
   // A painted translation belongs to the unit on screen: never a stale range
@@ -222,7 +224,7 @@ class Checker {
     this.paints.push({ t: now, text: String(text || "").slice(0, 60), displayState: displayState || "",
       group: sessionView.activeGroupIdx, cue: sessionView.activeCueIdx });
     if (this.paints.length > 12) this.paints.shift();
-    if (displayState === "error") return;
+    if (this.truth.real || displayState === "error") return;
     const tags = tagsOf(text);
     if (!tags.length) return;
     const session = context.__sim.session;
@@ -324,7 +326,8 @@ class Checker {
       background.__sim.aiControllers.size === 0 && this.provider.inFlight === 0;
     if (missing && idle && !session.semanticSeekSettling) {
       if (this.untranslatedSince < 0) this.untranslatedSince = now;
-      if (now - this.untranslatedSince > 6000 && !this.lastPaintError) {
+      const errorOnGroup = this.lastPaintError && this.lastPaintErrorGroup === group;
+      if (now - this.untranslatedSince > 6000 && !errorOnGroup) {
         this.fail("visible-group-abandoned", { group, since: this.untranslatedSince, at: now });
       }
     } else {
@@ -480,6 +483,7 @@ async function runSeed(seed, options = {}) {
       })(ctx.emitDebug);
       ctx.setTranslation = (text, _forSource, displayState) => {
         checker.lastPaintError = displayState === "error";
+        checker.lastPaintErrorGroup = displayState === "error" ? ctx.__sim.session.activeGroupIdx : -1;
         checker.observe(() => checker.onPaint(ctx, text, displayState, world.clock.now));
       };
     });

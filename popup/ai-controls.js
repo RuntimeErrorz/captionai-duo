@@ -111,11 +111,16 @@ function wireAiConnectionControls() {
   $("aiBaseUrl").addEventListener("change", async (e) => {
     const value = e.target.value.trim();
     const normalized = YTDS_SHARED.normalizeAiBaseUrl(value);
+    if (!normalized) {
+      const el = $("aiStatus");
+      if (el) showEngineWarning(el, t("aiBaseMissing", "请输入有效的 API Base URL 和模型名。"), false);
+      return;
+    }
     // Start the prompt before the slower saves, while the change gesture is fresh.
-    const permissionRequest = normalized && !await hasAiHostPermission(normalized)
+    const permissionRequest = !await hasAiHostPermission(normalized)
       ? requestAiHostPermission(normalized) : Promise.resolve(true);
     await flushAiExtraBodySave();
-    setKey("aiBaseUrl", normalized || value);
+    setKey("aiBaseUrl", normalized);
     e.target.value = state.aiBaseUrl;
     const [apiKey, extraBody] = await Promise.all([
       loadCurrentAiApiKey(), loadCurrentAiExtraBody()
@@ -131,8 +136,15 @@ function wireAiConnectionControls() {
     refreshEngineStatus();
   });
   $("aiModel").addEventListener("change", async (e) => {
+    const model = e.target.value.trim().slice(0, 160);
+    if (!model) {
+      const el = $("aiStatus");
+      if (el) showEngineWarning(el, t("aiBaseMissing", "请输入有效的 API Base URL 和模型名。"), false);
+      return;
+    }
     await flushAiExtraBodySave();
-    setKey("aiModel", e.target.value.trim());
+    setKey("aiModel", model);
+    e.target.value = state.aiModel;
     const extraBody = await loadCurrentAiExtraBody();
     await updateActiveAiConfigProfile({ model: state.aiModel, extraBody });
     refreshEngineStatus();

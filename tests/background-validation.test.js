@@ -12,53 +12,7 @@ const translationSource = fs.readFileSync(
   path.resolve(__dirname, "../background/translation.js"), "utf8"
 );
 
-function loadCleanBatchItems() {
-  const storage = {
-    get: async () => ({}),
-    set: async () => {},
-    remove: async () => {}
-  };
-  const context = {
-    Array,
-    Date,
-    Map,
-    Math,
-    Number,
-    Object,
-    Promise,
-    Set,
-    String,
-    URL,
-    URLSearchParams,
-    YTDS_SHARED: loadShared(),
-    chrome: {
-      runtime: { getManifest: () => ({ version: "test" }) },
-      storage: {
-        session: storage,
-        local: storage,
-        onChanged: { addListener: () => {} }
-      }
-    }
-  };
-  vm.createContext(context);
-  vm.runInContext(stateSource, context, { filename: "background/state.js" });
-  return vm.runInContext("cleanBatchItems", context);
-}
-
-function batchItems(count) {
-  return Array.from({ length: count }, (_value, id) => ({
-    id: String(id),
-    cueId: String(id),
-    text: `source ${id}`,
-    startMs: id * 400,
-    endMs: id * 400 + 350,
-    pauseAfterMs: 0,
-    softAfter: false,
-    hardAfter: id === count - 1
-  }));
-}
-
-function loadConcurrencyHarness() {
+function loadBackgroundStateContext() {
   const storage = {
     get: async () => ({}),
     set: async () => {},
@@ -91,14 +45,27 @@ function loadConcurrencyHarness() {
   return context;
 }
 
+function batchItems(count) {
+  return Array.from({ length: count }, (_value, id) => ({
+    id: String(id),
+    cueId: String(id),
+    text: `source ${id}`,
+    startMs: id * 400,
+    endMs: id * 400 + 350,
+    pauseAfterMs: 0,
+    softAfter: false,
+    hardAfter: id === count - 1
+  }));
+}
+
 test("background validation admits the accelerated 320-item runway", () => {
-  const clean = loadCleanBatchItems();
+  const clean = vm.runInContext("cleanBatchItems", loadBackgroundStateContext());
   assert.equal(clean(batchItems(320)).length, 320);
   assert.equal(clean(batchItems(321)), null);
 });
 
 test("the profile's concurrency setting caps speculative requests per tab", () => {
-  const context = loadConcurrencyHarness();
+  const context = loadBackgroundStateContext();
   const sender = { tab: { id: 17 } };
   for (const limit of [12, 4]) {
     const releases = [];

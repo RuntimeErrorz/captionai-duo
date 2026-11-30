@@ -51,6 +51,7 @@ function loadBackground(response) {
   vm.createContext(context);
   vm.runInContext(read("background/state.js"), context, { filename: "background/state.js" });
   vm.runInContext(read("background/network.js"), context, { filename: "background/network.js" });
+  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
   vm.runInContext(read("background/http.js"), context, { filename: "background/http.js" });
   return context;
 }

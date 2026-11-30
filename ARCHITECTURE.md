@@ -101,8 +101,9 @@ in `manifest.json` in order, and the service worker loads its modules through
   stopping at them. At most 60 videos / ~4 MB are kept, least recently
   written first out.
 - `background/` contains service-worker state, Chromium network diagnostics,
-  HTTP transport, translation, and message routing. `background.js` only
-  declares their deterministic order. Network diagnostics observe only
+  adaptive latency/RPM rate limiting and tab cancellation (`rate-limit.js`),
+  HTTP transport (`http.js`), translation, and message routing. `background.js`
+  only declares their deterministic order. Network diagnostics observe only
   extension-initiated requests (`tabId: -1`).
 - `inject/caption-tracks.js` catalogs the current video's YouTube caption
   tracks in the MAIN world while keeping proof-bearing URLs private.

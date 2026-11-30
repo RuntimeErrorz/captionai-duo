@@ -293,20 +293,19 @@
       if (available.length < pagesLeft - 1) break;
       const target = Math.max(1, measure(text.slice(start)) / pagesLeft);
       let best = null;
+      let fallbackBest = null;
       for (let i = 0; i < available.length; i++) {
         const candidate = available[i];
         const afterCount = available.length - i - 1;
         if (afterCount < pagesLeft - 2) continue;
         const width = measure(text.slice(start, candidate.at).trim());
         const ratio = width / target;
-        if (ratio < 0.32 || ratio > 1.75) continue;
         const score = Math.abs(1 - ratio) + candidate.penalty;
+        if (!fallbackBest || score < fallbackBest.score) fallbackBest = { ...candidate, score };
+        if (ratio < 0.32 || ratio > 1.75) continue;
         if (!best || score < best.score) best = { ...candidate, score };
       }
-      if (!best) {
-        const index = Math.max(0, available.length - (pagesLeft - 1));
-        best = available[index];
-      }
+      if (!best) best = fallbackBest || available[Math.max(0, available.length - (pagesLeft - 1))];
       let end = best.at;
       while (end > start && /\s/.test(text[end - 1])) end--;
       if (end <= start) break;
@@ -451,11 +450,32 @@
     return assignments;
   }
 
-  function sourceRangeForDisplayMember(sourceValue, memberText, ordinal, memberCount) {
+  function findDisplayNeedleFrom(lowerSource, lowerNeedle, searchFrom) {
+    const startAt = Math.max(0, Math.min(lowerSource.length, Number(searchFrom) || 0));
+    let pos = lowerSource.indexOf(lowerNeedle, startAt);
+    if (pos < 0) return -1;
+    const wordLike = /^[\p{L}\p{N}]/u.test(lowerNeedle) && /[\p{L}\p{N}]$/u.test(lowerNeedle);
+    if (!wordLike) return pos;
+    const firstMatch = pos;
+    while (pos >= 0) {
+      const before = pos > 0 ? lowerSource[pos - 1] : "";
+      const after = pos + lowerNeedle.length < lowerSource.length
+        ? lowerSource[pos + lowerNeedle.length] : "";
+      if ((!before || !/[\p{L}\p{N}]/u.test(before)) && (!after || !/[\p{L}\p{N}]/u.test(after))) {
+        return pos;
+      }
+      pos = lowerSource.indexOf(lowerNeedle, pos + 1);
+    }
+    return firstMatch;
+  }
+
+  function sourceRangeForDisplayMember(sourceValue, memberText, ordinal, memberCount, searchFrom) {
     const source = String(sourceValue || "").replace(/\s+/g, " ").trim();
     const needle = String(memberText || "").replace(/\s+/g, " ").trim();
     if (needle) {
-      const at = source.toLocaleLowerCase().indexOf(needle.toLocaleLowerCase());
+      const at = findDisplayNeedleFrom(
+        source.toLocaleLowerCase(), needle.toLocaleLowerCase(), searchFrom
+      );
       if (at >= 0) return { start: at, end: at + needle.length };
     }
     const count = Math.max(1, Number(memberCount) || 1);
@@ -484,8 +504,12 @@
       : splitTextForDisplay(source, requested, measureSource, sourceLocale);
     const translationPages = aligned ? aligned.translationPages
       : splitTextForDisplay(translation, requested, measureTranslation, targetLocale);
-    const ranges = members.map((text, ordinal) =>
-      sourceRangeForDisplayMember(source, text, ordinal, members.length));
+    let searchFrom = 0;
+    const ranges = members.map((text, ordinal) => {
+      const range = sourceRangeForDisplayMember(source, text, ordinal, members.length, searchFrom);
+      if (range.end > searchFrom) searchFrom = range.end;
+      return range;
+    });
     const assignments = displayPageAssignments(sourcePages, ranges);
     return {
       alignedBySentence: !!aligned,
@@ -580,6 +604,7 @@
             durationFor(next.members) < minimum)) {
         previous.unitIds.push(...next.unitIds);
         previous.members.push(...next.members);
+        previous.cueIndex = sameRawCue ? previous.cueIndex : null;
       } else {
         clusters.push(next);
       }

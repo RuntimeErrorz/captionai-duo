@@ -88,9 +88,6 @@
       return "";
     }
   }
-  // Auto mode deliberately follows the source/original track even when
-  // YouTube carries an old auto-translation parameter across navigation.
-  function selectedTrackUrl(url) { return sourceTrackUrl(url); }
   function normalizeCaptionTrackSelection(value) {
     const text = String(value || "").trim().slice(0, 160);
     if (!text || text === "auto") return "auto";
@@ -125,18 +122,13 @@
   // Track identity ignoring the params that rotate or that WE vary. "pot" (the
   // proof-of-origin token) is rotated by the player periodically for the SAME
   // track — if we kept it in the key, each rotation would look like a brand-new
-  // source and re-trigger produceCues, causing the overlay to flicker. The
-  // Track identity ignores "tlang" because it is never part of a selected
-  // source-track identity.
+  // source and re-trigger produceCues, causing the overlay to flicker. Track
+  // identity also ignores "tlang" because it is never part of a source-track ID.
   function normKey(url) {
-    try {
-      const u = new URL(url, location.href);
-      for (const key of ["fmt", "pot", "potc", "c", "cver", "cplayer", "cbr", "cbrver", "cos", "cosver", "cplatform", "tlang", "expire", "sig", "signature", "sparams"])
-        u.searchParams.delete(key);
-      return u.toString();
-    } catch (_e) {
-      return url;
+    if (trackCatalog && typeof trackCatalog.sourceKey === "function") {
+      return trackCatalog.sourceKey(url) || url;
     }
+    return url;
   }
 
   // ---- bridge to content.js ------------------------------------------------
@@ -169,11 +161,19 @@
       ? trackCatalog.trackIdForUrl(url, availableCaptionTracks, captionTrackSourceKeys) : "";
   }
 
-  function sourceTrackIdForUrl(url) { return captionTrackIdForUrl(selectedTrackUrl(url)); }
+  function sourceTrackIdForUrl(url) { return captionTrackIdForUrl(sourceTrackUrl(url)); }
   function sourceIdentityMatches(url) {
     const incomingTrackId = sourceTrackIdForUrl(url);
     if (sourceTrackId && incomingTrackId) return sourceTrackId === incomingTrackId;
-    return selectedTrackUrl(url) === sourceUrl || normKey(url) === sourceKey;
+    return sourceTrackUrl(url) === sourceUrl || normKey(url) === sourceKey;
+  }
+  function mergeTrackSource(sourcesMap, id, incomingSource) {
+    const existing = sourcesMap.get(id);
+    if (existing && hasSessionParams(existing) && !hasSessionParams(incomingSource) &&
+        normKey(existing) === normKey(incomingSource)) {
+      return;
+    }
+    sourcesMap.set(id, incomingSource);
   }
   function publishCaptionTracks(reason) {
     post("caption-tracks", {
@@ -220,7 +220,7 @@
       if (selectedCaptionTrackId !== "auto" && previousSelected &&
           !nextTracks.some((track) => track.id === selectedCaptionTrackId)) {
         const replacement = nextTracks.filter((track) =>
-          track.languageCode === previousSelected.languageCode &&
+          track.languageCode.toLowerCase() === previousSelected.languageCode.toLowerCase() &&
           track.kind === previousSelected.kind
         );
         if (replacement.length === 1) selectedCaptionTrackId = replacement[0].id;
@@ -228,20 +228,26 @@
       if (selectedTranslationTrackId !== "ai" && previousTranslation &&
           !nextTracks.some((track) => track.id === selectedTranslationTrackId)) {
         const replacement = nextTracks.filter((track) =>
-          track.languageCode === previousTranslation.languageCode &&
+          track.languageCode.toLowerCase() === previousTranslation.languageCode.toLowerCase() &&
           track.kind === previousTranslation.kind
         );
         if (replacement.length === 1) selectedTranslationTrackId = replacement[0].id;
       }
+      const mergedSources = new Map();
+      for (const [id, source] of catalogSources) {
+        const existing = captionTrackSources.get(id);
+        if (existing) mergedSources.set(id, existing);
+        mergeTrackSource(mergedSources, id, source);
+      }
       availableCaptionTracks = nextTracks;
       catalogPreferredCaptionTrackId = nextCatalogPreferred;
       preferredCaptionTrackId = nextPreferred;
-      captionTrackSources = catalogSources;
+      captionTrackSources = mergedSources;
       captionTrackSourceKeys = catalogSourceKeys;
       captionTrackFingerprint = String(catalog.fingerprint || "");
       publishCaptionTracks();
     } else {
-      for (const [id, source] of catalogSources) captionTrackSources.set(id, source);
+      for (const [id, source] of catalogSources) mergeTrackSource(captionTrackSources, id, source);
       for (const [key, id] of catalogSourceKeys) captionTrackSourceKeys.set(key, id);
     }
     if (skipSourceSelection || selectedCaptionTrackId === "auto") {
@@ -304,10 +310,8 @@
       }
       return { originalUrl, matchedId, candidate: originalUrl, watches: !hasTlang(url), trackId: matchedId || preferredId };
     }
-    const candidate = matchedId === selectedCaptionTrackId
-      ? originalUrl : captionTrackSources.get(selectedCaptionTrackId) || "";
-    return { originalUrl, matchedId, candidate,
-      watches: !!candidate && matchedId === selectedCaptionTrackId, trackId: matchedId };
+    const candidate = matchedId === selectedCaptionTrackId ? originalUrl : "";
+    return { originalUrl, matchedId, candidate, watches: !!candidate, trackId: matchedId };
   }
   function activeCaptionTrackId(url) {
     return selectedCaptionTrackId === "auto"
@@ -342,15 +346,21 @@
     pendingTranslationTrackId = trackId;
     if (!trackCatalog.requestPlayerTrack(track)) pendingTranslationTrackId = "";
   }
-  async function fetchManualTranslationCues(sourceOverride) {
+  function fetchManualTranslationCues(sourceOverride) {
     const trackId = selectedTranslationTrackId;
-    const revision = sourceOverride ? translationFetchRevision : ++translationFetchRevision; if (!sourceOverride) pendingTranslationTrackId = "";
+    const revision = sourceOverride ? translationFetchRevision : ++translationFetchRevision;
+    if (!sourceOverride) pendingTranslationTrackId = "";
     if (trackId === "ai") {
       post("translation-cleared", { captionTrackId: "ai" });
       return;
     }
     const url = String(sourceOverride || captionTrackSources.get(trackId) || "");
-    if (!url || !translationTrack) { postDiagnostic("translation-fetch-error", { captionTrackId: trackId, detail: "source-unavailable" }); post("translation-nocues", { captionTrackId: trackId, reason: "source-unavailable" }); requestFreshTranslationTrack(trackId); return; }
+    if (!url || !translationTrack) {
+      postDiagnostic("translation-fetch-error", { captionTrackId: trackId, detail: "source-unavailable" });
+      post("translation-nocues", { captionTrackId: trackId, reason: "source-unavailable" });
+      requestFreshTranslationTrack(trackId);
+      return;
+    }
     const videoId = currentVideoId;
     postDiagnostic("translation-fetch-start", { captionTrackId: trackId, sourceLang: sourceLanguageOf(url), sourceUrlKind: trackKindOf(url) });
     translationTrack.fetchTrack({
@@ -358,13 +368,20 @@
       donorUrl: sessionDonorUrl && vidOfUrl(sessionDonorUrl) === currentVideoId ? sessionDonorUrl : "",
       markInternal: rememberInternalTimedtext,
       isCurrent: () => videoId === currentVideoId && revision === translationFetchRevision && trackId === selectedTranslationTrackId,
-      onCues: (cues) => (postDiagnostic("translation-fetch-success", { captionTrackId: trackId, cueCount: Array.isArray(cues) ? cues.length : 0 }), post("translation-cues", { cues, trackKind: trackKindOf(url), sourceLang: sourceLanguageOf(url), captionTrackId: trackId })),
-      onNocues: (reason) => (postDiagnostic("translation-fetch-error", { captionTrackId: trackId, detail: reason }), post("translation-nocues", { captionTrackId: trackId, reason }), !sourceOverride && requestFreshTranslationTrack(trackId))
+      onCues: (cues) => {
+        postDiagnostic("translation-fetch-success", { captionTrackId: trackId, cueCount: Array.isArray(cues) ? cues.length : 0 });
+        post("translation-cues", { cues, trackKind: trackKindOf(url), sourceLang: sourceLanguageOf(url), captionTrackId: trackId });
+      },
+      onNocues: (reason) => {
+        postDiagnostic("translation-fetch-error", { captionTrackId: trackId, detail: reason });
+        post("translation-nocues", { captionTrackId: trackId, reason });
+        if (!sourceOverride) requestFreshTranslationTrack(trackId);
+      }
     });
   }
   function publishCues(cues, url, revision, origin) {
     if (!Array.isArray(cues) || !cues.length || !sourceStillCurrent(url, revision)) return;
-    const candidateUrl = selectedTrackUrl(url);
+    const candidateUrl = sourceTrackUrl(url);
     const activeTrackId = activeCaptionTrackId(candidateUrl);
     capturedPlayerCues = cues;
     capturedPlayerCuesUrl = candidateUrl;
@@ -394,7 +411,7 @@
   }
   function rejectCurrentSource(url, revision, reason, detail, requestFreshSource) {
     if (!sourceStillCurrent(url, revision)) return;
-    const candidateUrl = selectedTrackUrl(url);
+    const candidateUrl = sourceTrackUrl(url);
     quarantinedSourceUrl = candidateUrl;
     producedForUrl = "";
     capturedPlayerCues = null;
@@ -448,6 +465,17 @@
       if (capturedPlayerCuesUrl !== url) awaitPlayerResponse(url, revision);
       return;
     }
+    if (status < 200 || status >= 300) {
+      const detail = `player timedtext http ${status}`;
+      postDiagnostic("cue-fetch-error", {
+        fetchNonce: reqNonce,
+        sourceRevision: revision,
+        detail,
+        responseOrigin: "player"
+      });
+      rejectCurrentSource(url, revision, "fetch-error", detail, true);
+      return;
+    }
     if (!body) {
       postDiagnostic("cue-fetch-error", {
         fetchNonce: reqNonce,
@@ -460,25 +488,19 @@
       );
       return;
     }
-    try {
-      const cues = trackTransport.parseCaptionResponse(body);
-      if (cues.length) {
-        publishCues(cues, url, revision, "player");
-        return;
-      }
-      // A valid JSON caption response with no text is authoritative. Repeating
-      // it with the same proof token cannot create cues.
-      postDiagnostic("cue-fetch-empty", {
-        fetchNonce: reqNonce,
-        sourceRevision: revision,
-        responseOrigin: "player"
-      });
-      rejectCurrentSource(url, revision, "empty-track", "player timedtext contained no cues");
-    } catch (_e) {
-      // The player may request XML/VTT. Its non-empty response proves the URL
-      // is live, so a single json3 conversion fetch is safe and necessary.
-      produceCues(true);
+    const cues = trackTransport.parseCaptionResponse(body);
+    if (cues.length) {
+      publishCues(cues, url, revision, "player");
+      return;
     }
+    // A valid caption response with no text is authoritative. Repeating it
+    // with the same proof token cannot create cues.
+    postDiagnostic("cue-fetch-empty", {
+      fetchNonce: reqNonce,
+      sourceRevision: revision,
+      responseOrigin: "player"
+    });
+    rejectCurrentSource(url, revision, "empty-track", "player timedtext contained no cues");
   }
   function playerResponseUnavailable(url, revision) {
     if (!sourceStillCurrent(url, revision)) return;
@@ -522,11 +544,9 @@
     const vid = currentVideoId;
     const mySourceUrl = sourceUrl;
     const mySourceRevision = sourceRevision;
-    // Capture the nonce NOW, at produce start. post() must stamp the reply with
-    // THIS nonce, not the live global reqNonce at send-time: otherwise two
-    // produces running concurrently (e.g. boot + yt-navigate-finish both send
-    // config) would both be stamped with the latest nonce and both accepted by
-    // content.js -> double cue-loop restart -> startup flicker.
+    // Record the config nonce at fetch start for start/error diagnostics.
+    // publishCues stamps the live reqNonce (with URL+nonce deduplication) so
+    // an in-flight refetch still satisfies a replayed config for the same track.
     const myNonce = reqNonce;
     const kind = trackKindOf(mySourceUrl);
     const sourceLang = sourceLanguageOf(mySourceUrl);
@@ -620,6 +640,8 @@
   function noteTimedtext(url, playerTransport, captureMeta) {
     try {
       if (!isTimedtext(url) || isInternalTimedtext(url)) return false;
+      const urlVid = trackTransport.vidOfUrl(url, "");
+      if (currentVideoId && urlVid && urlVid !== currentVideoId) return false;
       const donor = sourceTrackUrl(url);
       if (donor && vidOfUrl(donor) === currentVideoId && hasSessionParams(donor)) sessionDonorUrl = donor;
       postCaptionTracks(false, true);
@@ -734,7 +756,6 @@
         // contamination window — produceCues will only run for a sourceUrl
         // captured for the now-current video.
         checkVideoChange();
-        currentVideoId = videoIdFromLocation();
         const nextTrackId = normalizeCaptionTrackSelection(d.captionTrackId);
         const nextTranslationTrackId = translationTrack.normalizeSelection(d.translationTrackId);
         if (!nextTrackId || !nextTranslationTrackId) return;
@@ -748,7 +769,7 @@
         };
         // Adopt the content-supplied nonce so our posts correlate to THIS
         // sendConfig(); content.js drops any reply with an older nonce.
-        if (typeof d.nonce === "number") reqNonce = d.nonce;
+        reqNonce = d.nonce;
         postDiagnostic("bridge-config-received", {
           hasCapturedSource: !!sourceUrl,
           sourceVideoMatches: !!sourceUrl && sourceVid === currentVideoId,
@@ -782,7 +803,7 @@
           // The player's response is still authoritative; arm the timeout now
           // if the request was observed before this config message arrived.
           awaitPlayerResponse(sourceUrl, sourceRevision);
-        } else if (quarantinedSourceUrl === sourceUrl) {
+        } else if (sourceUrl && quarantinedSourceUrl === sourceUrl) {
           if (pendingFreshSourceRequest) {
             rejectCurrentSource(
               sourceUrl, sourceRevision, "fetch-error",

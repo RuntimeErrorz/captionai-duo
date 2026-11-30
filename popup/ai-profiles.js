@@ -213,6 +213,12 @@ function scheduleAiExtraBodySave(value, delay = 360) {
   aiExtraBodySaveTimer = setTimeout(flushAiExtraBodySave, delay);
 }
 
+function cancelPendingAiExtraBodySave() {
+  if (aiExtraBodySaveTimer) clearTimeout(aiExtraBodySaveTimer);
+  aiExtraBodySaveTimer = null;
+  aiExtraBodyQueuedValue = null;
+}
+
 function flushAiExtraBodySave() {
   if (aiExtraBodySaveTimer) clearTimeout(aiExtraBodySaveTimer);
   aiExtraBodySaveTimer = null;
@@ -256,9 +262,10 @@ function setAiProfileMenuOpen(open, focusSelected = false) {
   const trigger = $("aiProfileSelectButton");
   const menu = $("aiProfileMenu");
   aiProfileMenuOpen = Boolean(open);
-  trigger.setAttribute("aria-expanded", String(aiProfileMenuOpen));
-  menu.hidden = !aiProfileMenuOpen;
-  if (aiProfileMenuOpen && focusSelected) {
+  if (!aiProfileMenuOpen) cancelAiProfileDrag();
+  if (trigger) trigger.setAttribute("aria-expanded", String(aiProfileMenuOpen));
+  if (menu) menu.hidden = !aiProfileMenuOpen;
+  if (aiProfileMenuOpen && focusSelected && menu) {
     const selected = Array.from(menu.children).find(
       (option) => option.dataset.profileId === aiConfigProfileStore.activeId
     );
@@ -292,6 +299,13 @@ function cancelAiProfileDragTimer() {
   if (aiProfileDrag) aiProfileDrag.timer = null;
 }
 
+function cancelAiProfileDrag() {
+  cancelAiProfileDragTimer();
+  if (aiProfileDrag && aiProfileDrag.item) aiProfileDrag.item.classList.remove("dragging");
+  aiProfileDrag = null;
+  aiProfileSuppressClick = false;
+}
+
 function finishAiProfileDrag(event) {
   if (!aiProfileDrag || event.pointerId !== aiProfileDrag.pointerId) return;
   cancelAiProfileDragTimer();
@@ -321,10 +335,17 @@ function wireAiProfileDrag(menu) {
     };
     aiProfileDrag.timer = setTimeout(() => {
       if (!aiProfileDrag || aiProfileDrag.item !== item) return;
+      if (item.setPointerCapture) {
+        try {
+          item.setPointerCapture(event.pointerId);
+        } catch (_e) {
+          cancelAiProfileDrag();
+          return;
+        }
+      }
       aiProfileDrag.active = true;
       aiProfileSuppressClick = true;
       item.classList.add("dragging");
-      if (item.setPointerCapture) item.setPointerCapture(event.pointerId);
     }, 350);
   });
   menu.addEventListener("pointermove", (event) => {
@@ -350,8 +371,10 @@ function wireAiProfileDrag(menu) {
       if (option) menu.appendChild(option);
     }
   });
-  menu.addEventListener("pointerup", finishAiProfileDrag);
-  menu.addEventListener("pointercancel", finishAiProfileDrag);
+  const releaseTarget = typeof window !== "undefined" && typeof window.addEventListener === "function"
+    ? window : menu;
+  releaseTarget.addEventListener("pointerup", finishAiProfileDrag);
+  releaseTarget.addEventListener("pointercancel", finishAiProfileDrag);
 }
 
 async function materializeAiConfigProfile(profile, forceRevision) {
@@ -420,7 +443,7 @@ async function initializeAiConfigProfiles(localValue) {
     const credentialScope = YTDS_SHARED.aiCredentialScope(state.aiBaseUrl);
     const requestScope = YTDS_SHARED.aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
     profiles.push(normalizeAiConfigProfile({
-      name: aiConfigProfileFallbackName(state, 0),
+      name: "",
       targetLang: state.targetLang,
       baseUrl: state.aiBaseUrl,
       model: state.aiModel,

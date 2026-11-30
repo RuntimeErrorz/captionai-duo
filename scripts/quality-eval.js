@@ -53,24 +53,21 @@ const targetLang = committed.targetLang || "zh-CN";
 // ---- provenance from the extension's own debug log ------------------------------
 function provenance(entries) {
   const classes = [];
-  for (const entry of entries || []) {
-    if (entry.event === "batch-start") {
-      const d = entry.data || {};
-      classes.push({ start: d.requestStart, end: d.requestEnd, requestClass: d.requestClass || "", items: d.itemCount });
-    }
-  }
   const byUnit = new Map();
   for (const entry of entries || []) {
-    if (entry.event !== "semantic-prefix-committed") continue;
-    const d = entry.data || {};
-    const request = classes.findLast((c) => c.start <= d.requestStart && d.requestStart <= c.end) || {};
-    for (const unit of d.units || []) {
-      const last = Math.max(...unit.members);
-      byUnit.set(unit.unitId, {
-        requestClass: request.requestClass || "unknown",
-        windowItems: request.items || null,
-        itemsBeforeGuard: Number.isFinite(d.guardStart) ? d.guardStart - last - 1 : null
-      });
+    const d = entry && entry.data || {};
+    if (entry.event === "batch-start") {
+      classes.push({ start: d.requestStart, end: d.requestEnd, requestClass: d.requestClass || "", items: d.itemCount });
+    } else if (entry.event === "semantic-prefix-committed") {
+      const request = classes.findLast((c) => c.start <= d.requestStart && d.requestStart <= c.end) || {};
+      for (const unit of d.units || []) {
+        const last = Math.max(...unit.members);
+        byUnit.set(unit.unitId, {
+          requestClass: request.requestClass || "unknown",
+          windowItems: request.items || null,
+          itemsBeforeGuard: Number.isFinite(d.guardStart) ? d.guardStart - last - 1 : null
+        });
+      }
     }
   }
   return byUnit;
@@ -105,9 +102,17 @@ async function chat(model, system, user) {
     }
     try {
       const content = JSON.parse(text).choices[0].message.content;
-      return JSON.parse(content.slice(content.indexOf("["), content.lastIndexOf("]") + 1));
+      const start = content.indexOf("[");
+      const end = content.lastIndexOf("]");
+      if (start < 0 || end <= start) throw new Error("missing array bounds");
+      const parsed = JSON.parse(content.slice(start, end + 1));
+      if (!Array.isArray(parsed) || !parsed.length ||
+          parsed.some((row) => !row || typeof row !== "object" || row.id == null)) {
+        throw new Error("invalid array rows");
+      }
+      return parsed;
     } catch (_e) {
-      lastError = new Error("the model's answer was not a JSON array");
+      lastError = new Error("the model's answer was not a valid JSON array");
     }
   }
   throw lastError;

@@ -35,10 +35,17 @@ order or moving code across execution worlds.
 - API keys and complete connection profiles stay in `chrome.storage.local` and
   must never enter sync storage, logs, thrown errors, fixtures, or screenshots.
 - Treat network/model output as untrusted. Validate structure at boundaries and
-  preserve the underlying Chromium/network error in diagnostics.
+  preserve the underlying Chromium/network error in diagnostics. Guard JavaScript
+  coercion edges at every boundary: never pass `null`, `""`, or booleans through
+  bare `Number(v)` (which coerces to `0`), never rely on `Array.prototype.slice(-0)`
+  (which returns the whole array), and validate URLs against the allowed
+  scheme/origin contract before credentialed fetches or sync persistence.
 - Do not add speculative old/new protocol compatibility. Add compatibility only
   for a documented, currently supported provider contract and cover it with a
   fixture.
+- When retiring a subsystem or changing a manifest/policy contract, remove dead
+  call sites, unused state fields, obsolete tests, and stale docs in the same
+  change so no contradictory instructions or half-retired paths linger.
 - A change is not complete solely because unit tests pass. UI, extension
   lifecycle, permission, or first-load changes also require the relevant manual
   Chrome smoke checks in [docs/VERIFIED_DEVELOPMENT.md](docs/VERIFIED_DEVELOPMENT.md).

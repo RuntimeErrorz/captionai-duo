@@ -124,13 +124,20 @@ function stopForInvalidatedExtensionContext() {
   if (extensionContextInvalidated) return;
   extensionContextInvalidated = true;
   settings.enabled = false;
-  invalidateCaptionSession("extension-context-invalid");
   stopCueLoop();
   stopCueRecovery();
-  clearPendingTimer();
-  captionSession.semanticRequestMeta.clear();
-  captionSession.transInflight.clear();
-  if (captionSession.semanticRequestHolds) captionSession.semanticRequestHolds.clear();
+  if (typeof stopNavigationPoll === "function") stopNavigationPoll();
+  if (typeof detachLifecycleListeners === "function") detachLifecycleListeners();
+  if (typeof resetCaptionSessionState === "function") {
+    resetCaptionSessionState("extension-context-invalid", { cancelRemote: false });
+  } else {
+    invalidateCaptionSession("extension-context-invalid");
+    clearPendingTimer();
+    captionSession.semanticRequestMeta.clear();
+    captionSession.transInflight.clear();
+    if (captionSession.semanticRequestHolds) captionSession.semanticRequestHolds.clear();
+  }
+  captionSession.sentGroups = null;
   document.documentElement.classList.remove("ytds-active");
   stopPlayerToggle();
   removeOverlay();
@@ -183,10 +190,10 @@ function loadSettings() {
   });
 }
 
-// A language change alters the requested translation but can reuse the cues.
-const RECUE_KEYS = new Set(["targetLang"]);
+// Language, provider/model, or context changes invalidate cached translations
+// while reusing the loaded YouTube cue timeline.
 const AI_RETRANSLATE_KEYS = new Set([
-  "aiBaseUrl", "aiModel", "aiExtraBodyRevision",
+  "targetLang", "aiBaseUrl", "aiModel", "aiExtraBodyRevision",
   "aiContextPast", "aiContextFuture"
 ]);
 const LIVE_STYLE_KEYS = new Set([
@@ -203,8 +210,7 @@ const AI_REFLOW_KEYS = new Set([
 ]);
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "sync") return;
-  let needRecue = false;
+  if (area !== "sync" || !extensionContextAlive()) return;
   let needRetranslate = false;
   let needDisplayReflow = false;
   // Scheduling settings never invalidate in-flight work: its translations stay
@@ -214,8 +220,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
   for (const k of Object.keys(changes)) {
     if (k in settings) {
       const oldV = settings[k];
-      settings[k] = changes[k].newValue;
+      settings[k] = changes[k].newValue === undefined ? DEFAULTS[k] : changes[k].newValue;
       if (k === "targetLang") settings.targetLang = YTDS_SHARED.normalizeTargetLang(settings.targetLang);
+      if (k === "aiContextPast") {
+        settings.aiContextPast = YTDS_SHARED.normalizeAiContextCount(settings.aiContextPast, 1);
+      }
+      if (k === "aiContextFuture") {
+        settings.aiContextFuture = YTDS_SHARED.normalizeAiContextCount(settings.aiContextFuture, 1);
+      }
       if (k === "aiPrefetchBatches") {
         settings.aiPrefetchBatches =
           YTDS_SHARED.normalizeAiPrefetchBatches(settings.aiPrefetchBatches);
@@ -237,9 +249,6 @@ chrome.storage.onChanged.addListener((changes, area) => {
           YTDS_SHARED.normalizeAiMaxConcurrency(settings.aiMaxConcurrency, 4);
         prefetchChanged = prefetchChanged || oldV !== settings.aiMaxConcurrency;
       }
-      if (RECUE_KEYS.has(k) && oldV !== settings[k]) {
-        needRecue = true;
-      }
       if (AI_RETRANSLATE_KEYS.has(k) && oldV !== settings[k]) {
         needRetranslate = true;
       }
@@ -254,27 +263,24 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (overlay) styleOverlay();   // position/fonts/colors/bg/stroke/sizes apply live
   if (needDisplayReflow) scheduleAiDisplayReflow(true);
   if (enabledChanged) syncCaptions();   // master switch flipped from popup
-  if (prefetchChanged) {
+  if (needRetranslate && settings.enabled) {
+    resetCaptionSessionState("settings-change");
+    if (captionSession.sentGroups && captionSession.sentGroups.length) {
+      buildSemanticCommitRegions();
+      if (typeof loadAiTranslationLedger === "function") loadAiTranslationLedger();
+    }
+    if (captionSession.cueTimer) {
+      setTranslation("", "");
+    }
+    if (captionSession.cueList) cueTick();
+  } else if (prefetchChanged) {
     if (lookaheadShrank) cancelAiPrefetchRequests();
     if (settings.enabled && captionSession.activeGroupIdx >= 0) {
       aiRequestBatch(captionSession.activeGroupIdx, true, true);
       prefetchAiBatches(captionSession.activeGroupIdx, false);
     }
   }
-  if ((needRecue || needRetranslate) && settings.enabled) {
-    resetCaptionSessionState("settings-change");
-    if (captionSession.sentGroups && captionSession.sentGroups.length) {
-      buildSemanticCommitRegions();
-      if (!needRecue && typeof loadAiTranslationLedger === "function") loadAiTranslationLedger();
-    }
-    if (captionSession.cueTimer) {
-      setTranslation("", "");
-    }
-    // A language change refreshes configuration; model/context changes reuse cues.
-    if (needRecue) sendConfig("settings-recue");
-    else if (captionSession.cueList) cueTick();
-  }
-  if (enabledChanged && settings.enabled && !needRecue) {
+  if (enabledChanged && settings.enabled && !captionSession.cueList) {
     sendConfig("enabled");
     scheduleCueRecovery(INITIAL_CUE_RECOVERY_MS);
   }
@@ -590,9 +596,6 @@ function sanitizeCueList(value) {
     }
     const lastOff = Number(raw && raw.lastOff);
     if (Number.isFinite(lastOff)) cue.lastOff = Math.max(start, Math.min(MAX_TRACK_TIME_MS, lastOff));
-    if (typeof (raw && raw.trans) === "string") {
-      cue.trans = raw.trans.trim().slice(0, MAX_CUE_TEXT_CHARS * 2);
-    }
     out.push(cue);
   }
   return out;
@@ -641,21 +644,41 @@ function captionReadinessDebugState(reason) {
   };
 }
 
+const MAX_NO_TRACK_RECOVERY_ATTEMPTS = 8;
+
+function stopCaptionEnableRetries() {
+  if (captionSession.captionEnableTimer) {
+    clearTimeout(captionSession.captionEnableTimer);
+    captionSession.captionEnableTimer = null;
+  }
+}
+
 function ensureCaptionsOn(retries, reason) {
-  if (!settings.enabled) return;
+  stopCaptionEnableRetries();
+  if (!settings.enabled || !captionSession.currentVideoId || captionSession.cueList) return;
+  const sessionToken = typeof captureCaptionSession === "function" ? captureCaptionSession() : null;
+  const videoId = captionSession.currentVideoId;
+  const scheduleRetry = () => {
+    if (retries <= 0) return;
+    captionSession.captionEnableTimer = setTimeout(() => {
+      captionSession.captionEnableTimer = null;
+      if (typeof extensionContextAlive === "function" && !extensionContextAlive()) return;
+      if (sessionToken && typeof isCaptionSessionCurrent === "function" && !isCaptionSessionCurrent(sessionToken)) return;
+      if (!settings.enabled || captionSession.currentVideoId !== videoId || captionSession.cueList) return;
+      ensureCaptionsOn(retries - 1, reason);
+    }, 600);
+  };
   const cc = document.querySelector(".ytp-subtitles-button");
   if (!cc || cc.getAttribute("aria-pressed") === null) {
-    if (retries > 0) setTimeout(() => ensureCaptionsOn(retries - 1, reason), 600);
+    scheduleRetry();
     return;                                   // button / state not ready yet
   }
   if (cc.getAttribute("aria-disabled") === "true") {
     // Disabled is often TRANSIENT: on a cold page load YouTube keeps the CC
     // button disabled until the video's track list arrives, several seconds
-    // after the button exists. Treating that as "no captions on this video"
-    // made auto-enable give up on cold loads (SPA navs were fast enough to
-    // never hit it). Keep retrying within the window; a video with genuinely
-    // no track just lets the retries lapse — clicking never happens either way.
-    if (retries > 0) setTimeout(() => ensureCaptionsOn(retries - 1, reason), 600);
+    // after the button exists. Keep retrying within the window; a video with
+    // genuinely no track lets the retries lapse without clicking.
+    scheduleRetry();
     return;
   }
   if (cc.getAttribute("aria-pressed") !== "true") {
@@ -666,6 +689,7 @@ function ensureCaptionsOn(retries, reason) {
 }
 
 function restoreCaptionsIfWeEnabled() {
+  stopCaptionEnableRetries();
   if (!captionSession.weEnabledCC) return;
   captionSession.weEnabledCC = false;
   const cc = document.querySelector(".ytp-subtitles-button");
@@ -690,6 +714,11 @@ function captionButtonDebugState() {
 }
 
 function stopCueRecovery() {
+  if (typeof stopCaptionEnableRetries === "function") stopCaptionEnableRetries();
+  else if (captionSession.captionEnableTimer) {
+    clearTimeout(captionSession.captionEnableTimer);
+    captionSession.captionEnableTimer = null;
+  }
   if (captionSession.cueRecoveryTimer) { clearTimeout(captionSession.cueRecoveryTimer); captionSession.cueRecoveryTimer = null; }
   captionSession.cueRecoveryAttempt = 0;
 }
@@ -709,7 +738,10 @@ function forceCaptionReload(reason) {
     if (!active || active.getAttribute("aria-pressed") !== "true") return;
     try { active.click(); } catch (_e) { return; }
     setTimeout(() => {
-      if (!isCaptionSessionCurrent(sessionToken) ||
+      // Once we clicked CC off, always restore it for this video even if an
+      // incidental session rotation occurred during the 300 ms toggle window.
+      if ((typeof extensionContextAlive === "function" && !extensionContextAlive()) ||
+          (typeof settings === "object" && settings && !settings.enabled) ||
           captionSession.currentVideoId !== videoId || captionSession.cueList) return;
       const fresh = document.querySelector(".ytp-subtitles-button");
       if (fresh && fresh.getAttribute("aria-pressed") !== "true" &&
@@ -742,6 +774,13 @@ function forceCaptionReload(reason) {
 
 function scheduleCueRecovery(delayOverride) {
   if (captionSession.cueRecoveryTimer || !settings.enabled || captionSession.cueList || !captionSession.currentVideoId) return;
+  const btn = captionButtonDebugState();
+  const hasTracks = Array.isArray(captionSession.availableCaptionTracks) &&
+    captionSession.availableCaptionTracks.length > 0;
+  if (!hasTracks && btn.present && btn.disabled === "true" &&
+      captionSession.cueRecoveryAttempt >= MAX_NO_TRACK_RECOVERY_ATTEMPTS) {
+    return;
+  }
   const requestedDelay = Number(delayOverride);
   const delay = Number.isFinite(requestedDelay) && requestedDelay > 0
     ? Math.round(requestedDelay)
@@ -749,7 +788,7 @@ function scheduleCueRecovery(delayOverride) {
   emitDebug("cue-recovery-scheduled", {
     attempt: captionSession.cueRecoveryAttempt + 1,
     delayMs: delay,
-    captionButton: captionButtonDebugState()
+    captionButton: btn
   });
   captionSession.cueRecoveryTimer = setTimeout(() => {
     captionSession.cueRecoveryTimer = null;

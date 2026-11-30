@@ -5,35 +5,36 @@
 // CUE MODE
 // =========================================================================
 
-// binary search: greatest index whose start <= t. -1 if none.
-function findCueIdx(t) {
-  if (!captionSession.cueList || !captionSession.cueList.length) return -1;
-  let lo = 0, hi = captionSession.cueList.length - 1, ans = -1;
+// binary search: greatest index in a start-sorted cue list whose start <= t.
+function findCueIdxInList(list, t) {
+  if (!Array.isArray(list) || !list.length) return -1;
+  let lo = 0, hi = list.length - 1, ans = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (captionSession.cueList[mid].start <= t) { ans = mid; lo = mid + 1; }
+    if (list[mid].start <= t) { ans = mid; lo = mid + 1; }
     else { hi = mid - 1; }
   }
   return ans;
 }
 
-// Find the cue active at time t, tolerant of overlapping/zero-dur cues.
-// findCueIdx gives the greatest-start candidate; if t is past that cue's
-// effective end we walk back to catch an earlier, longer cue still covering t
-// before declaring a gap. Returns the cue index or -1.
-function activeCueIdxAt(t) {
-  let idx = findCueIdx(t);
+function findCueIdx(t) {
+  return findCueIdxInList(captionSession.cueList, t);
+}
+
+// Find the cue active at time t in a start-sorted list, tolerant of overlapping
+// or zero-duration cues. Walks back over a bounded window to catch an earlier,
+// longer cue still covering t before declaring a gap.
+function activeCueIdxInList(list, t) {
+  const idx = findCueIdxInList(list, t);
   if (idx < 0) return -1;
-  // Walk back over earlier cues whose (sorted) start <= t in case a longer
-  // earlier cue still covers t. Bounded scan keeps this cheap.
-  for (let i = idx; i >= 0; i--) {
-    const c = captionSession.cueList[i];
-    if (t < c.end) return i;       // c covers t (end is the effective end)
-    // If even the latest-starting candidate (i === idx) has ended, an
-    // earlier cue might still be open (overlap); keep walking a small window.
-    if (idx - i > 8) break;        // safety bound; cues rarely overlap deeply
+  for (let i = idx; i >= 0 && idx - i <= 8; i--) {
+    if (t < list[i].end) return i;
   }
-  return -1;                        // genuine gap
+  return -1;
+}
+
+function activeCueIdxAt(t) {
+  return activeCueIdxInList(captionSession.cueList, t);
 }
 
 // YouTube can leave a short hole between two timed cues even when the semantic
@@ -83,6 +84,7 @@ function startCueLoop() {
     const onFrame = () => {
       if (!captionSession.cueTimer || captionSession.cueLoopVideo !== video) return;
       cueTick();
+      if (!captionSession.cueTimer || captionSession.cueLoopVideo !== video) return;
       captionSession.cueFrameId = video.requestVideoFrameCallback(onFrame);
     };
     captionSession.cueFrameId = video.requestVideoFrameCallback(onFrame);
@@ -142,18 +144,13 @@ function focusAiAfterSeek(timeMs) {
   captionSession.semanticFocusedBatchIndex = batchIndex;
   captionSession.semanticFocusGeneration++;
   invalidateCaptionSession("seek-focus");
-  revokeAiRequestKeys((key) => typeof key === "string" &&
-    (key.startsWith("dsb:") || key.startsWith("dsp:") || key.startsWith("dsr:")));
+  revokeAiRequestKeys((key) => typeof key === "string" && key.startsWith("dsb:"));
   adoptAiRequestsAfterSeek(kept);
   for (const state of captionSession.semanticCommitStateByRegion.values()) {
     // Demand belongs to the focus that created it. The post-seek scheduler
     // rebuilds it from the new position; stale targets would otherwise make
     // the lookahead restart, urgently, the very work this seek cancelled.
     YTDS_SHARED.commitStateDropDemand(state);
-    if (Array.isArray(state.prefetchQueue)) state.prefetchQueue.length = 0;
-    if (state.prefetchQueued && typeof state.prefetchQueued.clear === "function") {
-      state.prefetchQueued.clear();
-    }
     if (state.prefetchResponses && typeof state.prefetchResponses.clear === "function") {
       state.prefetchResponses.clear();
     }
@@ -213,6 +210,13 @@ function cueTick(event) {
   if (!settings.enabled || !captionSession.cueList) return;
   const video = getVideo();
   if (!video) return;
+  // If startCueLoop fell back to setInterval before <video> mounted, upgrade
+  // now so seeking/seeked/ratechange listeners are attached.
+  if (captionSession.cueTimer && !captionSession.cueLoopVideo &&
+      typeof video.requestVideoFrameCallback === "function") {
+    startCueLoop();
+    return;
+  }
   const t = video.currentTime * 1000;
   const manualTranslation = manualTranslationSelected();
   const eventType = event && event.type || "";
@@ -233,8 +237,13 @@ function cueTick(event) {
       captionSession.activeCueIdx = -1;
       captionSession.activeGroupIdx = -1;              // no cue ⟹ no group (explicit invariant)
       captionSession.lastDebugCueIdx = -1;
+      if (typeof clearPendingTimer === "function") clearPendingTimer();
       setOriginal("");
-      setTranslation("", "");
+      if (!manualTranslation) setTranslation("", "");
+    }
+    if (manualTranslation) {
+      const manualText = typeof manualTranslationTextAt === "function" ? manualTranslationTextAt(t) : "";
+      setTranslation(manualText, "");
     }
     return;
   }
@@ -271,7 +280,8 @@ function cueTick(event) {
       // group can remain active while its request stalls; without re-entering
       // the request state machine here, playback-lag detection only runs at a
       // group boundary and cannot rebuild the stalled urgent writer in time.
-      if (seekJustSettled || playbackRateChanged) {
+      if ((seekJustSettled || playbackRateChanged) &&
+          !(typeof aiDisplayErrorFor === "function" && aiDisplayErrorFor(activeGroup))) {
         armPendingTranslationIndicator(activeGroup, true);
       }
       // This path includes the current urgent request and replenishes the
@@ -336,14 +346,8 @@ function aiGroupForCueAt(cueIdx, timeMs) {
   return selected;
 }
 
-function renderTranslationForCue(idx, cue, displayedSource, immediatePending) {
+function renderTranslationForCue(_idx, cue, displayedSource, immediatePending) {
   const origText = displayedSource || cue.text;
-
-  if (manualTranslationSelected()) {
-    const video = getVideo();
-    setTranslation(manualTranslationTextAt(video ? video.currentTime * 1000 : cue.start), origText);
-    return;
-  }
 
   if (YTDS_SHARED.isSameLanguage(captionSession.cueSourceLang, settings.targetLang)) {
     clearPendingTimer();
@@ -366,7 +370,6 @@ function renderTranslationForCue(idx, cue, displayedSource, immediatePending) {
       return;
     }
     armPendingTranslationIndicator(captionSession.activeGroupIdx, immediatePending);
-    aiRequestBatch(captionSession.activeGroupIdx, true, true);
     return;
   }
   setTranslation("", origText);
@@ -390,16 +393,14 @@ function aiPrefetchBatchCount() {
     AI_MAX_PREFETCH_BATCHES,
     Math.max(0, Math.floor(Number(settings.aiPrefetchBatches) || 0))
   );
-  return Math.min(AI_MAX_PREFETCH_BATCHES, Math.max(configured, aiPlaybackLookaheadFloor()));
-}
-
-// Lookahead the playback speed itself requires: round(rate + 1) batches or
-// lanes (2 at 1x, 3 at 2x, 4 at 3x). One continuous rule replaces the old
-// 1.75x/2.5x tiers and beat them in simulation at every speed.
-function aiPlaybackLookaheadFloor() {
-  const video = getVideo();
-  const rate = Number(video && video.playbackRate);
-  return Math.round((Number.isFinite(rate) && rate > 0 ? rate : 1) + 1);
+  const floor = typeof aiPlaybackLookaheadFloor === "function"
+    ? aiPlaybackLookaheadFloor()
+    : (() => {
+        const video = getVideo();
+        const rate = Number(video && video.playbackRate);
+        return Math.round((Number.isFinite(rate) && rate > 0 ? rate : 1) + 1);
+      })();
+  return Math.min(AI_MAX_PREFETCH_BATCHES, Math.max(configured, floor));
 }
 
 function prefetchAiBatches(gIdx, includeCurrent, currentUrgent = false) {
@@ -423,7 +424,3 @@ function prefetchAiAtTime(timeMs) {
   const group = aiGroupForCueAt(idx, timeMs);
   if (Number.isInteger(group)) prefetchAiBatches(group, true);
 }
-
-// Compute an effective end for each (already start-sorted) cue. Handles
-// zero/near-zero-duration cues (extend to the next cue's start, or a floor
-// for the final cue) so they are not treated as a permanent gap.

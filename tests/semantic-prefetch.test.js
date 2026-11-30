@@ -2,9 +2,6 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { loadShared } = require("./helpers");
-
-const shared = loadShared();
 
 test("aiPrefetchBatchCount is the configured minimum raised by playback speed", () => {
   const fs = require("node:fs");

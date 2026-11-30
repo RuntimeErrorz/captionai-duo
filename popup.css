@@ -48,16 +48,11 @@ button {
 body::-webkit-scrollbar { width: 7px; }
 body::-webkit-scrollbar-thumb { background: var(--line); border-radius: 8px; }
 body::-webkit-scrollbar-track { background: transparent; }
-body[data-workspace="tools"] {
-  max-height: none;
-  overflow-y: hidden;
-}
 
 button:focus-visible,
 select:focus-visible,
 input:focus-visible,
-textarea:focus-visible,
-summary:focus-visible {
+textarea:focus-visible {
   outline: 2px solid var(--signal);
   outline-offset: 2px;
 }
@@ -310,14 +305,6 @@ input:disabled {
 .seg button + button { border-left: 1px solid var(--line); }
 .seg button:hover { color: var(--text); }
 .seg button.on { color: var(--signal-strong); background: var(--signal-soft); }
-.seg button small {
-  margin-left: 3px;
-  padding: 1px 3px;
-  color: var(--signal-strong);
-  background: var(--signal-soft);
-  border-radius: 3px;
-  font-size: 12px;
-}
 
 .engine-hint { margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.48; }
 .engine-hint.warn { color: var(--danger); }
@@ -326,25 +313,6 @@ input:disabled {
 .engine-msg.warn { color: var(--amber); }
 .engine-msg.ok { color: var(--signal-strong); }
 .grant-btn { justify-self: start; }
-.grant-btn[hidden] { display: none; }
-.settings-help {
-  padding-top: 7px;
-  border-top: 1px solid var(--line);
-  color: var(--muted);
-}
-.settings-help summary {
-  width: fit-content;
-  color: var(--muted);
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 500;
-  user-select: none;
-}
-.settings-help summary:hover,
-.settings-help[open] summary { color: var(--signal-strong); }
-.settings-help[open] summary { margin-bottom: 7px; }
-.settings-help .engine-hint + .engine-hint { margin-top: 6px; }
-.ai-advanced-settings .field { gap: 6px; }
 .ai-profile-switch-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto auto;
@@ -405,7 +373,6 @@ input:disabled {
   border-radius: 7px;
   box-shadow: 0 8px 24px rgba(24, 43, 56, .14);
 }
-.ai-profile-menu[hidden] { display: none; }
 .ai-profile-switch-row .ai-profile-option {
   display: flex;
   width: 100%;

@@ -20,37 +20,39 @@ const AI_CONNECT_TIMEOUT_PREFETCH_MS = 12000;
 const AI_STREAM_COMPLETION_GRACE_MS = 750;
 const AI_MAX_ATTEMPTS = 3;
 const MAX_TRANSLATE_CHARS = 4000;
-// Accelerated playback needs a longer semantic runway than ordinary playback.
-// Keep the normal planner cap at 160, while accepting the larger urgent window
-// that content uses at >=1.75x. The source-character and model-token bounds
-// remain independent safety limits.
-const MAX_BATCH_ITEMS = 320; // equals YTDS_SHARED.aiRequestItemsLimit()
+const MAX_BATCH_ITEMS = YTDS_SHARED.aiRequestItemsLimit();
 const MAX_PROMPT_SOURCE_CHARS = 28000;
 const AI_PROMPT_CACHE_VERSION = YTDS_SHARED.AI_PROMPT_CACHE_VERSION;
 const AI_RESPONSE_CACHE_KEY = "ytdsAiResponseCacheV1";
 const AI_RESPONSE_CACHE_MAX_ENTRIES = 96;
 const AI_RESPONSE_CACHE_MAX_CHARS = 2000000;
 const AI_TOKEN_USAGE_KEY = "ytdsAiTokenUsageV1";
+const AI_RETRY_AFTER_ATTEMPT_MAX_MS = 10000;
+const AI_RETRY_AFTER_FINAL_MAX_MS = 60000;
+const AI_RETRY_BACKOFF_BASE_MS = 600;
+const AI_RETRY_BACKOFF_MAX_MS = 5000;
+const AI_RETRY_JITTER_MS = 250;
+const DEBUG_FLUSH_DEBOUNCE_MS = 500;
 
-// chrome.storage.session needs Chromium >= 102 (manifest sets that minimum,
-// but Chromium forks may lag) — degrade to in-memory state without it.
+// chrome.storage.session has a 10 MB quota in Chromium >= 112 (manifest sets
+// that minimum, though forks may omit it) — degrade to in-memory state.
 const sessionStore = (chrome.storage && chrome.storage.session) || null;
 const debugStore = sessionStore || (chrome.storage && chrome.storage.local) || null;
 // Keep enough headroom for a 30-minute reproduction at the current event
-// rate. Detailed request/response/display payloads are retained below, while
-// the age window has an extra 15-minute margin.
+// rate. Detailed request/response/display payloads are retained in memory
+// below, while session persistence is bounded well below Chrome's 10 MB quota
+// so it never starves response cache, token usage, or status storage.
 const DEBUG_MIN_RETENTION_MS = 30 * 60 * 1000;
 const DEBUG_RETENTION_MS = DEBUG_MIN_RETENTION_MS + 15 * 60 * 1000;
-// Detailed request/response text is intentionally retained for local testing.
-// Keep the age window above the requested 30-minute reproduction while giving
-// raw semantic responses enough room to remain useful in the exported bundle.
 const DEBUG_MAX = 50000;
 const DEBUG_MAX_CHARS = 24000000;
+const DEBUG_PERSIST_MAX_CHARS = 3500000;
 const DEBUG_MAX_ENTRY_CHARS = 120000;
 const DEBUG_BUNDLE_SCHEMA_VERSION = 1;
 let debugLogs = [];
 let debugChars = 0;
 let debugPending = [];
+const debugSeenSecrets = new Set();
 let debugKnownSecrets = [];
 let debugReady = false;
 let debugFlushTimer = null;
@@ -97,17 +99,23 @@ function debugSecretsFromLocalStorage(stored) {
   return Array.from(secrets).sort((a, b) => b.length - a.length);
 }
 
+function rememberDebugSecrets(values) {
+  for (const secret of Array.isArray(values) ? values : []) {
+    const text = String(secret || "").trim();
+    if (text.length >= 4) debugSeenSecrets.add(text);
+  }
+  debugKnownSecrets = Array.from(debugSeenSecrets).sort((a, b) => b.length - a.length);
+}
+
 async function refreshDebugKnownSecrets() {
   const localStore = chrome.storage && chrome.storage.local;
-  if (!localStore) { debugKnownSecrets = []; return; }
+  if (!localStore) return;
   try {
     const stored = await localStore.get({
       aiApiKeys: {}, aiConfigProfileStoreV1: null
     });
-    debugKnownSecrets = debugSecretsFromLocalStorage(stored);
-  } catch (_e) {
-    debugKnownSecrets = [];
-  }
+    rememberDebugSecrets(debugSecretsFromLocalStorage(stored));
+  } catch (_e) { /* keep previously remembered secrets */ }
 }
 
 function sanitizeDebugValue(value) {
@@ -151,6 +159,25 @@ const debugHydrated = refreshDebugKnownSecrets().then(async () => {
   trimDebugLogs();
 });
 
+function persistedDebugLogsSlice() {
+  const maxEntries = Math.min(debugLogs.length, DEBUG_MAX);
+  const out = [];
+  let chars = 0;
+  for (let i = debugLogs.length - 1; i >= debugLogs.length - maxEntries; i--) {
+    const entry = debugLogs[i];
+    const size = JSON.stringify(entry).length + 2;
+    if (out.length && chars + size > DEBUG_PERSIST_MAX_CHARS) break;
+    out.push(entry);
+    chars += size;
+  }
+  return out.reverse();
+}
+
+function persistDebugLogs() {
+  if (!debugStore || !debugReady) return;
+  debugStore.set({ ytdsDebugLogs: persistedDebugLogsSlice() }).catch(() => {});
+}
+
 if (chrome.storage && chrome.storage.onChanged &&
     typeof chrome.storage.onChanged.addListener === "function") {
   chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -160,24 +187,23 @@ if (chrome.storage && chrome.storage.onChanged &&
     if (areaName !== "local" || !Object.keys(changes || {}).some(
       (key) => credentialKeys.has(key)
     )) return;
-    const changedCredentials = {};
+    const oldCredentials = {};
+    const newCredentials = {};
     for (const key of credentialKeys) {
-      if (changes[key]) changedCredentials[key] = changes[key].newValue;
+      if (changes[key]) {
+        oldCredentials[key] = changes[key].oldValue;
+        newCredentials[key] = changes[key].newValue;
+      }
     }
-    debugKnownSecrets = Array.from(new Set([
-      ...debugKnownSecrets, ...debugSecretsFromLocalStorage(changedCredentials)
-    ])).sort((a, b) => b.length - a.length);
-    debugLogs = debugLogs.map(sanitizeDebugEntry);
-    if (debugStore) {
-      debugStore.set({ ytdsDebugLogs: debugLogs.slice(-DEBUG_MAX) }).catch(() => {});
-    }
-    refreshDebugKnownSecrets().then(() => {
+    rememberDebugSecrets([
+      ...debugSecretsFromLocalStorage(oldCredentials),
+      ...debugSecretsFromLocalStorage(newCredentials)
+    ]);
+    Promise.all([debugHydrated, refreshDebugKnownSecrets()]).then(() => {
       debugLogs = debugLogs.map(sanitizeDebugEntry);
       debugChars = debugLogs.reduce((n, entry) => n + JSON.stringify(entry).length, 0);
       trimDebugLogs();
-      if (debugStore) {
-        debugStore.set({ ytdsDebugLogs: debugLogs.slice(-DEBUG_MAX) }).catch(() => {});
-      }
+      persistDebugLogs();
     });
   });
 }
@@ -305,7 +331,6 @@ function cloneCachedTranslations(value, cacheHit) {
   Object.defineProperty(translations, "deferredIds", {
     value: Array.isArray(value && value.deferredIds) ? value.deferredIds.slice() : []
   });
-  Object.defineProperty(translations, "failures", { value: [] });
   Object.defineProperty(translations, "httpDiagnostics", {
     value: { attempts: [], cacheHit: !!cacheHit }
   });
@@ -370,8 +395,8 @@ function appendDebug(scope, event, data) {
   if (!debugStore || debugFlushTimer) return;
   debugFlushTimer = setTimeout(() => {
     debugFlushTimer = null;
-    debugStore.set({ ytdsDebugLogs: debugLogs.slice(-DEBUG_MAX) }).catch(() => {});
-  }, 500);
+    persistDebugLogs();
+  }, DEBUG_FLUSH_DEBOUNCE_MS);
 }
 
 function trimDebugLogs() {
@@ -517,7 +542,7 @@ function acquireAiSlot(sender, urgent, maxConcurrency) {
   };
 }
 
-function persistAiStatus(kind, _message, errorCode) {
+function persistAiStatus(kind, errorCode) {
   if (!sessionStore) return;
   sessionStore.set({
     ytdsAiStatus: kind ? {
@@ -531,15 +556,28 @@ function persistAiStatus(kind, _message, errorCode) {
   }).catch(() => {});
 }
 
-function retryDelayMs(res, attempt) {
-  const retryAfter = res && Number(res.headers.get("Retry-After"));
-  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(10000, retryAfter * 1000);
-  return Math.min(5000, 600 * Math.pow(2, attempt)) + Math.round(Math.random() * 250);
+function parseRetryAfterMs(res, maxMs) {
+  const raw = res && res.headers && typeof res.headers.get === "function"
+    ? String(res.headers.get("Retry-After") || "").trim() : "";
+  if (!raw) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(maxMs, Math.ceil(seconds * 1000));
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(maxMs, Math.ceil(delta));
+  }
+  return 0;
 }
 
-// Keep the deadline alive through the complete SSE body. Network chunks are
-// arbitrary byte slices, so YTDS_SHARED.aiSseEvents buffers until a full
-// blank-line-delimited event is available before any JSON is parsed.
+function retryDelayMs(res, attempt) {
+  const retryAfterMs = parseRetryAfterMs(res, AI_RETRY_AFTER_ATTEMPT_MAX_MS);
+  if (retryAfterMs > 0) return retryAfterMs;
+  return Math.min(AI_RETRY_BACKOFF_MAX_MS, AI_RETRY_BACKOFF_BASE_MS * Math.pow(2, attempt)) +
+    Math.round(Math.random() * AI_RETRY_JITTER_MS);
+}
 
 
 // A newly granted API host is new request material: bump the shared revision

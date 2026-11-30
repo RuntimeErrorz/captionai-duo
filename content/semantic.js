@@ -93,9 +93,9 @@ function buildHybridCueGroups(list) {
   }
   buildSemanticCommitRegions();
 }
-function aiBatchEntry(gIdx, withTranslation) {
+function aiBatchEntry(gIdx) {
   const group = captionSession.sentGroups[gIdx];
-  const entry = {
+  return {
     id: String(gIdx),
     cueId: String(group.startIdx),
     text: group.text,
@@ -105,11 +105,6 @@ function aiBatchEntry(gIdx, withTranslation) {
     softAfter: !!group.softAfter,
     hardAfter: !!group.hardAfter
   };
-  if (withTranslation) {
-    const translated = captionSession.transCache.get(groupKey(gIdx));
-    if (translated) entry.translation = translated;
-  }
-  return entry;
 }
 function aiCueContextEntry(cueIdx, temporal) {
   const cue = captionSession.cueList && captionSession.cueList[cueIdx];
@@ -120,34 +115,28 @@ function aiCueContextEntry(cueIdx, temporal) {
     temporal: temporal === "future" ? "future" : "past"
   };
 }
-function cueTrackFingerprint(videoId, trackKind, sourceLang, trackId, cues) {
+function hashFnv1aParts(parts) {
   let hash = 2166136261;
-  const add = (value) => {
-    const text = String(value == null ? "" : value);
+  for (const part of parts) {
+    const text = String(part == null ? "" : part);
     for (let i = 0; i < text.length; i++) {
       hash ^= text.charCodeAt(i);
       hash = Math.imul(hash, 16777619);
     }
     hash ^= 31;
     hash = Math.imul(hash, 16777619);
-  };
-  add(videoId);
-  add(settings.targetLang);
-  add(trackKind);
-  add(sourceLang);
-  add(trackId);
-  add(cues.length);
+  }
+  return hash >>> 0;
+}
+function cueTrackFingerprint(videoId, trackKind, sourceLang, trackId, cues) {
+  const parts = [videoId, settings.targetLang, trackKind, sourceLang, trackId, cues.length];
   for (const cue of cues) {
-    add(cue.start);
-    add(cue.dur);
-    add(cue.text);
+    parts.push(cue.start, cue.dur, cue.text);
     for (const part of Array.isArray(cue.parts) ? cue.parts : []) {
-      add(part && part.offsetMs);
-      add(part && part.durationMs);
-      add(part && part.text);
+      parts.push(part && part.offsetMs, part && part.durationMs, part && part.text);
     }
   }
-  return `${cues.length}:${hash >>> 0}`;
+  return `${cues.length}:${hashFnv1aParts(parts)}`;
 }
 function aiContextsForRange(requestStart, requestEnd) {
   const startCue = Math.max(0,
@@ -176,8 +165,6 @@ function semanticCommitState(regionIndex) {
   if (!state && stateByRegion) {
     state = {
       ...YTDS_SHARED.commitStateCreate(region, aiConfiguredRequestItems()),
-      prefetchQueue: [],
-      prefetchQueued: new Set(),
       prefetchResponses: new Map()
     };
     stateByRegion.set(regionIndex, state);
@@ -186,116 +173,24 @@ function semanticCommitState(regionIndex) {
   return state;
 }
 
-function aiPrefetchAtCursor(regionIndex, cursorValue) {
-  const cursor = Math.floor(Number(cursorValue));
-  if (!Number.isInteger(cursor)) return false;
-  const state = semanticCommitState(regionIndex);
-  if (!state) return false;
-  const candidates = Array.from(captionSession.semanticRequestMeta.values())
-    .filter((request) => request && request.prefetch && request.regionIndex === regionIndex &&
-      Number.isInteger(Math.floor(Number(request.requestStart))) &&
-      Number.isInteger(Math.floor(Number(request.requestEnd))) &&
-      Math.floor(Number(request.requestStart)) <= state.cursor &&
-      Math.floor(Number(request.requestEnd)) >= state.cursor)
-    .sort((a, b) => Number(a.requestStart) - Number(b.requestStart));
-  for (const request of candidates) {
-    let consumed = false;
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const pending = (Array.isArray(request.progressTranslations)
-        ? request.progressTranslations : []).filter((item) => {
-          const id = Number(item && item.id);
-          return Number.isInteger(id) && id >= state.cursor && id <= Number(request.requestEnd);
-        });
-      if (!pending.length) {
-        if (consumed || Number(request.requestStart) >= state.cursor) break;
-        if (Number(request.requestEnd) >= state.cursor) {
-          if (!request.urgent) {
-            request.urgent = true;
-            request.promotedAt = Date.now();
-            notifyAiRequestPromoted(request);
-            emitDebug("ai-prefetch-promoted", {
-              requestId: request.requestId, regionIndex, cursor: state.cursor
-            });
-          }
-          return true;
-        }
-        if (request.requestId) sendRuntimeMessage({ type: "cancelAiTranslationRequest", videoId: captionSession.cueVideoId, requestId: request.requestId });
-        releaseAiRequestOwnerOf(request);
-        break;
-      }
-      if (typeof handleAiTranslationProgress !== "function") break;
-      const previousCursor = state.cursor;
-      handleAiTranslationProgress({
-        type: "translationBatchProgress",
-        requestId: request.requestId,
-        videoId: request.reqVid,
-        focusGeneration: request.focusGeneration,
-        translations: pending
-      });
-      if (state.cursor <= previousCursor) break;
-      consumed = true;
-    }
-    if (consumed) emitDebug("semantic-prefetch-progress-consumed", {
-      requestId: request.requestId,
-      regionIndex,
-      cursor: state.cursor
-    });
-    const bufferedAfterConsume = (Array.isArray(request.progressTranslations)
-      ? request.progressTranslations : []).filter((item) => {
-        const id = Number(item && item.id);
-        return Number.isInteger(id) && id >= state.cursor && id <= Number(request.requestEnd);
-      });
-    if (bufferedAfterConsume.length &&
-        !bufferedAfterConsume.some((item) => Number(item && item.id) === state.cursor)) {
-      if (request.requestId) sendRuntimeMessage({
-        type: "cancelAiTranslationRequest",
-        videoId: captionSession.cueVideoId,
-        requestId: request.requestId
-      });
-      releaseAiRequestOwnerOf(request);
-      emitCaptionStateTransition("semantic-request", "cancelled", {
-        requestId: request.requestId,
-        reason: "buffered-prefix-gap",
-        regionIndex,
-        cursor: state.cursor,
-        firstBufferedId: Number(bufferedAfterConsume[0].id)
-      });
-      continue;
-    }
-    // Keep one writer for this range until its remaining body settles.
-    // body instead of launching an overlapping duplicate.
-    if (state.cursor >= Number(request.requestStart) &&
-        state.cursor <= Number(request.requestEnd)) {
-      if (!request.urgent) {
-        request.urgent = true;
-        request.promotedAt = Date.now();
-        notifyAiRequestPromoted(request);
-        emitDebug("ai-prefetch-promoted", {
-          requestId: request.requestId, regionIndex, cursor: state.cursor
-        });
-      }
-      return true;
-    }
-  }
-  return false;
-}
-
-// Preserve safe aligned chunks when a future response settles or is cancelled after a
-// valid prefix), otherwise the content side would throw away work that already
-// crossed the stream boundary and start the same range again.
+// Preserve a committable streamed prefix when a response fails or disconnects
+// mid-stream. Never merge buffered progress onto an authoritative ok response
+// (which may have rewound a suspect provisional unit), and never promote an
+// uncommittable trailing guard over a real transport/provider error.
 function aiResponseWithBufferedProgress(request, response, state) {
+  if (response && response.ok && Array.isArray(response.translations)) return response;
   const buffered = Array.isArray(request && request.progressTranslations)
     ? request.progressTranslations : [];
-  const responseTranslations = response && response.ok &&
-    Array.isArray(response.translations) ? response.translations : [];
-  if (!buffered.length && !responseTranslations.length) return response;
-  const cursor = Number(state && state.cursor);
-  const requestEnd = Number(request && request.requestEnd);
+  if (!buffered.length) return response;
+  const cursor = state && Number.isInteger(Number(state.cursor))
+    ? Number(state.cursor)
+    : Number(request && request.requestStart);
+  const requestEnd = Math.min(
+    Number(request && request.requestEnd),
+    Number.isInteger(request && request.limitEnd) ? request.limitEnd : Number(request && request.requestEnd)
+  );
+  const limitEnd = Number.isInteger(request && request.limitEnd) ? request.limitEnd : requestEnd;
   const byId = new Map();
-  for (const item of responseTranslations) {
-    const id = Number(item && item.id);
-    if (Number.isInteger(id)) byId.set(id, item);
-  }
   for (const item of buffered) {
     const id = Number(item && item.id);
     if (Number.isInteger(id) && (!Number.isInteger(cursor) || id >= cursor) &&
@@ -304,11 +199,26 @@ function aiResponseWithBufferedProgress(request, response, state) {
     }
   }
   if (!byId.size) return response;
+  const translations = Array.from(byId.values()).sort((a, b) => Number(a.id) - Number(b.id));
+  if (Number.isInteger(cursor) && Number.isInteger(requestEnd) &&
+      typeof YTDS_SHARED.monotonicSemanticCommitPlan === "function") {
+    const commitFloor = state && Number.isInteger(state.commitFloor) ? state.commitFloor : cursor;
+    const guard = Number(request && request.effectiveGuardItems) || 0;
+    const plan = YTDS_SHARED.monotonicSemanticCommitPlan(
+      aiAlignedRecoveryInput(translations, cursor), cursor, requestEnd, limitEnd,
+      guard, commitFloor, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS
+    );
+    if (!plan.units.length) return response;
+  }
   return {
-    ...(response && typeof response === "object" ? response : {}), ...(response && response.error !== undefined ? { error: response.error } : {}), ...(response && response.errorCode !== undefined ? { errorCode: response.errorCode } : {}), ...(response && response.providerCode !== undefined ? { providerCode: response.providerCode } : {}), ...(response && response.streamError !== undefined ? { streamError: response.streamError } : {}),
+    ...(response && typeof response === "object" ? response : {}),
+    ...(response && response.error !== undefined ? { error: response.error } : {}),
+    ...(response && response.errorCode !== undefined ? { errorCode: response.errorCode } : {}),
+    ...(response && response.providerCode !== undefined ? { providerCode: response.providerCode } : {}),
+    ...(response && response.streamError !== undefined ? { streamError: response.streamError } : {}),
     ok: true,
-    translations: Array.from(byId.values()).sort((a, b) => Number(a.id) - Number(b.id)),
-    partial: !!(response && response.partial) || buffered.length > 0
+    translations,
+    partial: true
   };
 }
 
@@ -390,7 +300,10 @@ function canContinueAiInflight(regionIndex, state, targetGroup) {
   // still free to reseed immediately.
   if (aiRequestIsStaleForTarget(request, targetGroup)) return false;
   if (aiRequestIsPlaybackLagging(request, state, targetGroup)) return false;
-  return targetGroup >= state.cursor &&
+  const commitStart = Number.isInteger(Number(state.commitFloor))
+    ? Math.max(Number(state.cursor), Number(state.commitFloor))
+    : Number(state.cursor);
+  return targetGroup >= commitStart &&
     targetGroup <= request.requestEnd + aiUrgentTargetTailItems();
 }
 
@@ -398,9 +311,6 @@ function commitSemanticResponsePrefix(
   regionIndex, requestStart, requestEnd, commitFloor, limitEnd, translations, guardItems,
   minimumRunwayItems
 ) {
-  const regions = captionSession.semanticCommitRegions;
-  const region = regions ? regions[regionIndex] : null;
-  const state = semanticCommitState(regionIndex);
   const runwayRequirement = minimumRunwayItems == null ? 0 : minimumRunwayItems;
   if (requestEnd < limitEnd && requestEnd - requestStart + 1 <= runwayRequirement) {
     emitDebug("semantic-commit-subrunway-request", {
@@ -458,18 +368,9 @@ function commitSemanticResponsePrefix(
       captionSession.transCache.set(key, unit.translation);
       if (unitCache) unitCache.set(key, unit.unitId);
       if (sourceCache) sourceCache.set(key, unit.source);
-      if (captionSession.semanticUnitCache && captionSession.semanticUnitCache !== unitCache) {
-        captionSession.semanticUnitCache.set(key, unit.unitId);
-      }
-      if (captionSession.semanticSourceCache && captionSession.semanticSourceCache !== sourceCache) {
-        captionSession.semanticSourceCache.set(key, unit.source);
-      }
     }
-    if (unit.alignedChunks && unit.alignedChunks.length) {
-      if (chunkCache) chunkCache.set(unit.unitId, unit.alignedChunks);
-      if (captionSession.semanticAlignedChunksCache && captionSession.semanticAlignedChunksCache !== chunkCache) {
-        captionSession.semanticAlignedChunksCache.set(unit.unitId, unit.alignedChunks);
-      }
+    if (unit.alignedChunks && unit.alignedChunks.length && chunkCache) {
+      chunkCache.set(unit.unitId, unit.alignedChunks);
     }
   }
   cacheAiDisplayNeighborhood(units.flatMap((unit) => unit.members), true);
@@ -585,11 +486,10 @@ function handleAiTranslationProgress(msg) {
   // look healthy indefinitely.
   noteAiRequestProgress(request, nextCursor, true);
   YTDS_SHARED.commitStateAdvance(state, nextCursor, aiConfiguredRequestItems());
-  reconcileAiPrefetchCandidates(state, nextCursor);
+  if (typeof aiSkipCommittedBlock === "function") aiSkipCommittedBlock(request.regionIndex, state);
+  reconcileAiPrefetchCandidates(state, state.cursor);
   captionSession.semanticExhaustedRegions.delete(request.regionIndex);
-  request.progressTranslations = request.progressTranslations.filter(
-    (item) => Number(item && item.id) >= nextCursor
-  );
+  request.progressTranslations = aiAlignedRecoveryInput(request.progressTranslations, state.cursor);
   captionSession.semanticRetryCounts.delete(aiBatchRetryKey(
     request.requestStart, request.requestEnd, request.reqVid, request.reqEpoch
   ));
@@ -618,14 +518,19 @@ function aiKeepUrgentLane(requestWasUrgent, state) {
 }
 
 // Lookahead windows reach the whole runway past their start.
+const AI_PREFETCH_WINDOW_EXTRA_ITEMS = 64;
 function aiPrefetchWindowItems(targetTailItems) {
   const tailItems = Math.max(0, Math.floor(Number(targetTailItems) || 0));
   return Math.min(
     aiMaxRequestItems(),
-    tailItems + SEMANTIC_COMMIT_GUARD_ITEMS + 64
+    tailItems + SEMANTIC_COMMIT_GUARD_ITEMS + AI_PREFETCH_WINDOW_EXTRA_ITEMS
   );
 }
 function pumpAiCommitRegion(regionIndex, urgent, requestOptions) {
+  if ((typeof settings === "object" && settings && settings.enabled === false) ||
+      captionSession.semanticSeekSettling ||
+      YTDS_SHARED.isSameLanguage(captionSession.cueSourceLang, settings.targetLang) ||
+      (typeof aiLedgerBlocksRequests === "function" && aiLedgerBlocksRequests())) return;
   const regions = captionSession.semanticCommitRegions;
   const region = regions ? regions[regionIndex] : null;
   const state = semanticCommitState(regionIndex);
@@ -637,10 +542,6 @@ function pumpAiCommitRegion(regionIndex, urgent, requestOptions) {
   }
   const requestStart = state.cursor;
   if (typeof aiSpanningRequestFor === "function" && aiSpanningRequestFor(regionIndex, requestStart)) return;
-  // A live future response beginning at the cursor is already an acceptable
-  // writer. Waiting for it avoids an urgent duplicate and preserves the
-  // provider work that was started ahead of playback.
-  if (aiPrefetchAtCursor(regionIndex, requestStart)) return;
   const commitFloor = state.commitFloor;
   const limitEnd = state.limitEnd;
   const targetTailItems = aiUrgentTargetTailItems();
@@ -656,27 +557,46 @@ function pumpAiCommitRegion(regionIndex, urgent, requestOptions) {
   const requestUrgent = plan.requestUrgent;
   const inflightKey = `dsb:${regionIndex}`;
   const existingRequest = captionSession.semanticRequestMeta.get(inflightKey);
-  if (captionSession.transInflight.has(inflightKey) &&
-      (!requestUrgent || !existingRequest || existingRequest.urgent)) return;
-  const requestPlan = { targetThrough: plan.targetThrough };
+  if (captionSession.transInflight.has(inflightKey)) {
+    if (requestUrgent && existingRequest && !existingRequest.urgent) {
+      beginAiRequest(inflightKey, "commit", requestStart, existingRequest.requestEnd, true);
+    }
+    return;
+  }
   const targetAwareItems = plan.targetAwareItems;
   let requestEnd = plan.requestEnd;
-  // A window that reaches its region end carries on into the following
+  // A window that reaches its true region end carries on into the following
   // regions nobody has started yet, for every provider.
-  const spanRegions = requestEnd === limitEnd && typeof aiPlanRegionSpan === "function"
+  let spanRegions = requestEnd >= region.end && limitEnd >= region.end && typeof aiPlanRegionSpan === "function"
     ? aiPlanRegionSpan(regionIndex, requestStart, Math.max(targetAwareItems, aiConfiguredRequestItems()))
     : [];
   if (spanRegions.length) requestEnd = spanRegions[spanRegions.length - 1].end;
   const items = [];
   let currentChars = 0;
   for (let id = requestStart; id <= requestEnd; id++) {
-    const entry = aiBatchEntry(id, false);
+    const entry = aiBatchEntry(id);
     const nextChars = String(entry.text || "").length;
     if (items.length && currentChars + nextChars > AI_MAX_CURRENT_CHARS) break;
     items.push(entry);
     currentChars += nextChars;
   }
   requestEnd = requestStart + items.length - 1;
+  if (spanRegions.length) {
+    const clampedSpans = [];
+    for (const span of spanRegions) {
+      if (span.start > requestEnd) break;
+      const clampedEnd = Math.min(span.end, requestEnd);
+      const spanLen = clampedEnd - span.start + 1;
+      if (clampedEnd < span.regionEnd && spanLen <= SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS) {
+        // Trim back before an uncommittable truncated trailing span.
+        requestEnd = span.start - 1;
+        items.length = Math.max(1, requestEnd - requestStart + 1);
+        break;
+      }
+      clampedSpans.push({ ...span, end: clampedEnd });
+    }
+    spanRegions = clampedSpans;
+  }
   const effectiveGuardItems = YTDS_SHARED.semanticEffectiveGuardItems(
     items.length, SEMANTIC_COMMIT_GUARD_ITEMS
   );
@@ -722,7 +642,7 @@ function pumpAiCommitRegion(regionIndex, urgent, requestOptions) {
     targetLang: settings.targetLang,
     sourceLang: captionSession.cueSourceLang,
     coreStart: commitFloor,
-    coreEnd: Math.min(requestPlan.targetThrough, requestEnd),
+    coreEnd: Math.min(plan.targetThrough, requestEnd),
     requestStart,
     requestEnd,
     bypassCache: !!(requestOptions && requestOptions.bypassCache),

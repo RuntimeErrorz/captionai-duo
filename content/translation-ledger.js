@@ -12,24 +12,40 @@ const AI_LEDGER_MAX_TOTAL_CHARS = 4000000;
 const AI_LEDGER_WRITE_DELAY_MS = 1500;
 const AI_LEDGER_LOAD_TIMEOUT_MS = 1500;
 
-// One ledger is open at a time: the current track's. Commits of a stale
-// session are ignored; a pending write of the previous track is flushed
-// before the next one opens.
-let aiLedger = null;
-let aiLedgerWriteChain = Promise.resolve();
+// One ledger is open at a time on captionSession: the current track's.
+// Commits of a stale track generation are ignored; a pending write of the
+// previous track is flushed before the next one opens or on reset.
+function aiLedgerCurrent() {
+  return captionSession.ledger || null;
+}
+
+function aiLedgerScopeToken() {
+  return typeof captureLedgerGeneration === "function"
+    ? captureLedgerGeneration() : captureCaptionSession();
+}
+
+function isAiLedgerScopeCurrent(token) {
+  return typeof isLedgerGenerationCurrent === "function"
+    ? isLedgerGenerationCurrent(token) : isCaptionSessionCurrent(token);
+}
 
 function aiLedgerHash(parts) {
-  let hash = 2166136261;
-  for (const part of parts) {
-    const text = String(part == null ? "" : part);
-    for (let i = 0; i < text.length; i++) {
-      hash ^= text.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
-    }
-    hash ^= 31;
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(36);
+  const hash = typeof hashFnv1aParts === "function"
+    ? hashFnv1aParts(parts)
+    : (() => {
+        let value = 2166136261;
+        for (const part of parts) {
+          const text = String(part == null ? "" : part);
+          for (let i = 0; i < text.length; i++) {
+            value ^= text.charCodeAt(i);
+            value = Math.imul(value, 16777619);
+          }
+          value ^= 31;
+          value = Math.imul(value, 16777619);
+        }
+        return value >>> 0;
+      })();
+  return hash.toString(36);
 }
 
 function aiLedgerStorageKey() {
@@ -59,7 +75,8 @@ function aiLedgerGroupCached(id) {
 // True while the current track's ledger is still loading. Requests wait so a
 // provider is never asked for units the ledger is about to supply.
 function aiLedgerBlocksRequests() {
-  return !!(aiLedger && aiLedger.loading && isCaptionSessionCurrent(aiLedger.token));
+  const ledger = aiLedgerCurrent();
+  return !!(ledger && ledger.loading && isAiLedgerScopeCurrent(ledger.token));
 }
 
 // A unit as stored: [first, last, sourceHash, translation, chunks], where
@@ -89,20 +106,21 @@ function aiLedgerRecordForUnit(unit) {
 }
 
 function recordAiLedgerUnits(units) {
-  if (!aiLedger || aiLedger.loading || !isCaptionSessionCurrent(aiLedger.token)) return;
+  const ledger = aiLedgerCurrent();
+  if (!ledger || ledger.loading || !isAiLedgerScopeCurrent(ledger.token)) return;
   let changed = false;
   for (const unit of Array.isArray(units) ? units : []) {
     const record = unit && unit.translation ? aiLedgerRecordForUnit(unit) : null;
     if (!record) continue;
-    aiLedger.units.set(record[0], record);
+    ledger.units.set(record[0], record);
     changed = true;
   }
   if (changed) scheduleAiLedgerWrite();
 }
 
 function scheduleAiLedgerWrite() {
-  if (!aiLedger || aiLedger.timer) return;
-  const ledger = aiLedger;
+  const ledger = aiLedgerCurrent();
+  if (!ledger || ledger.timer) return;
   ledger.timer = setTimeout(() => {
     ledger.timer = null;
     flushAiLedger(ledger);
@@ -110,19 +128,20 @@ function scheduleAiLedgerWrite() {
 }
 
 function flushAiLedger(ledgerValue) {
-  const ledger = ledgerValue || aiLedger;
-  if (!ledger || !ledger.key || !ledger.units.size) return aiLedgerWriteChain;
+  const ledger = ledgerValue || aiLedgerCurrent();
+  const chain = captionSession.ledgerWriteChain || Promise.resolve();
+  if (!ledger || !ledger.key || !ledger.units.size) return chain;
   if (ledger.timer) {
     clearTimeout(ledger.timer);
     ledger.timer = null;
   }
   const store = aiLedgerStore();
-  if (!store) return aiLedgerWriteChain;
+  if (!store) return chain;
   const units = Array.from(ledger.units.values()).sort((a, b) => a[0] - b[0]);
   const record = { v: 1, groups: ledger.groups, units };
   const chars = JSON.stringify(record).length;
   const key = ledger.key;
-  aiLedgerWriteChain = aiLedgerWriteChain.then(async () => {
+  captionSession.ledgerWriteChain = chain.then(async () => {
     const got = await store.get({ [AI_LEDGER_INDEX_KEY]: {} });
     const index = got && got[AI_LEDGER_INDEX_KEY] && typeof got[AI_LEDGER_INDEX_KEY] === "object"
       ? got[AI_LEDGER_INDEX_KEY] : {};
@@ -141,7 +160,19 @@ function flushAiLedger(ledgerValue) {
     if (evicted.length) await store.remove(evicted);
     await store.set({ [key]: record, [AI_LEDGER_INDEX_KEY]: index });
   }).catch(() => { /* quota or a closed context; the session cache still works */ });
-  return aiLedgerWriteChain;
+  return captionSession.ledgerWriteChain;
+}
+
+function resetAiTranslationLedger() {
+  const ledger = aiLedgerCurrent();
+  if (!ledger) return;
+  if (ledger.loadTimer) {
+    clearTimeout(ledger.loadTimer);
+    ledger.loadTimer = null;
+  }
+  ledger.loading = false;
+  if (ledger.timer) flushAiLedger(ledger);
+  captionSession.ledger = null;
 }
 
 // Put stored units back into the session caches. Only whole units whose
@@ -195,14 +226,12 @@ function hydrateAiLedgerUnits(units) {
 
 // A commit lane whose cursor reaches an already committed block (from the
 // ledger or an earlier seek) continues after the block instead of stopping
-// there. The block's end is a proven unit boundary, so the next window may
-// start right after it.
+// there. Even when the cursor itself is uncached, clamp limitEnd before any
+// later cached block so a commit window never collides with it.
 function aiSkipCommittedBlock(regionIndex, state) {
   const regions = captionSession.semanticCommitRegions;
   const region = regions ? regions[regionIndex] : null;
-  if (!region || !state || state.cursor > region.end || !aiLedgerGroupCached(state.cursor)) {
-    return state;
-  }
+  if (!region || !state || state.cursor > region.end) return state;
   let cursor = state.cursor;
   while (cursor <= region.end && aiLedgerGroupCached(cursor)) cursor++;
   let limitEnd = region.end;
@@ -212,31 +241,46 @@ function aiSkipCommittedBlock(regionIndex, state) {
       break;
     }
   }
-  YTDS_SHARED.commitStateSkipCommitted(state, cursor, cursor > region.end ? region.end : limitEnd);
-  emitDebug("semantic-committed-block-skipped", {
-    regionIndex, cursor, limitEnd: state.limitEnd
-  });
+  const nextLimit = cursor > region.end ? region.end : limitEnd;
+  if (cursor === state.cursor && nextLimit === state.limitEnd) return state;
+  const skipped = cursor > state.cursor;
+  YTDS_SHARED.commitStateSkipCommitted(state, cursor, nextLimit);
+  if (skipped) {
+    emitDebug("semantic-committed-block-skipped", {
+      regionIndex, cursor, limitEnd: state.limitEnd
+    });
+  }
   return state;
 }
 
 // Open the current track's ledger. Requests wait until it has loaded (or a
 // short timeout passed), then playback continues from whatever is missing.
 function loadAiTranslationLedger() {
-  if (aiLedger && aiLedger.timer) flushAiLedger(aiLedger);
+  resetAiTranslationLedger();
   const key = aiLedgerStorageKey();
-  const token = captureCaptionSession();
+  const token = aiLedgerScopeToken();
   const groups = captionSession.sentGroups ? captionSession.sentGroups.length : 0;
   const store = aiLedgerStore();
-  aiLedger = { key, token, groups, units: new Map(), loading: !!(key && store), timer: null };
-  if (!aiLedger.loading) return Promise.resolve(0);
-  const ledger = aiLedger;
+  const ledger = {
+    key, token, groups, units: new Map(),
+    loading: !!(key && store), timer: null, loadTimer: null
+  };
+  captionSession.ledger = ledger;
+  if (!ledger.loading) return Promise.resolve(0);
   const finish = (units) => {
+    if (ledger.loadTimer) {
+      clearTimeout(ledger.loadTimer);
+      ledger.loadTimer = null;
+    }
     if (!ledger.loading) return 0;
     ledger.loading = false;
-    if (!isCaptionSessionCurrent(token) || aiLedger !== ledger) return 0;
+    if (!isAiLedgerScopeCurrent(token) || aiLedgerCurrent() !== ledger) return 0;
     const hydrated = Array.isArray(units) ? hydrateAiLedgerUnits(units) : [];
     for (const record of hydrated) ledger.units.set(record[0], record);
     emitDebug("semantic-ledger-loaded", { units: hydrated.length, stored: Array.isArray(units) ? units.length : 0 });
+    if (hydrated.length && typeof repaintActiveAiTranslation === "function") {
+      repaintActiveAiTranslation();
+    }
     // Requests were held while loading; resume them from the playhead.
     const active = captionSession.activeGroupIdx;
     if (settings.enabled && active >= 0) {
@@ -245,7 +289,12 @@ function loadAiTranslationLedger() {
     }
     return hydrated.length;
   };
-  const timeout = new Promise((resolve) => setTimeout(() => resolve(null), AI_LEDGER_LOAD_TIMEOUT_MS));
+  const timeout = new Promise((resolve) => {
+    ledger.loadTimer = setTimeout(() => {
+      ledger.loadTimer = null;
+      resolve(null);
+    }, AI_LEDGER_LOAD_TIMEOUT_MS);
+  });
   const read = Promise.resolve().then(() => store.get(key)).then((got) => {
     const record = got && got[key];
     return record && record.v === 1 && record.groups === groups && Array.isArray(record.units)

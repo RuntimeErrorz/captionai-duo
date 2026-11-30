@@ -111,17 +111,49 @@ test("background configuration loads the profile for the exact API URL and model
   assert.equal(config.extraBody.enable_thinking, false);
 });
 
-test("the popup persists local profiles and cache identity includes their canonical JSON", () => {
-  const popupHtml = fs.readFileSync(path.join(root, "popup.html"), "utf8");
-  const popupJs = ["popup/ai-profiles.js", "popup.js"].map((file) =>
-    fs.readFileSync(path.join(root, file), "utf8")).join("\n");
-  const cacheSource = fs.readFileSync(path.join(root, "background/state.js"), "utf8");
-  const contentSource = fs.readFileSync(path.join(root, "content/state-ui.js"), "utf8");
-  assert.match(popupHtml, /id="aiExtraBody"/);
-  assert.match(popupJs, /chrome\.storage\.local\.set\(\{ aiExtraBodyProfiles: profiles \}\)/);
-  assert.match(popupJs, /setKey\("aiExtraBodyRevision"/);
-  assert.match(cacheSource, /extraBody: config\.extraBodyCanonical/);
-  assert.match(contentSource, /"aiExtraBodyRevision"/);
+test("saving extra parameters stores canonical JSON locally and bumps the sync revision", async () => {
+  const local = { aiExtraBodyProfiles: {}, aiConfigProfileStoreV1: null };
+  const syncKeys = [];
+  const input = { value: "", setAttribute() {} };
+  const msg = { textContent: "", hidden: true, classList: { toggle() {} } };
+  const context = {
+    YTDS_SHARED: shared,
+    state: {
+      targetLang: "zh-CN",
+      aiBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      aiModel: "qwen-flash",
+      aiExtraBodyRevision: 2
+    },
+    $: (id) => (id === "aiExtraBody" ? input : id === "aiExtraBodyMsg" ? msg : null),
+    t: (_key, fallback) => fallback,
+    setKey: (key, value) => { context.state[key] = value; syncKeys.push([key, value]); },
+    chrome: {
+      storage: {
+        local: {
+          async get(defaults) { return { ...defaults, ...structuredClone(local) }; },
+          async set(patch) { Object.assign(local, structuredClone(patch)); }
+        }
+      }
+    },
+    URL, Date, Math
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    fs.readFileSync(path.join(root, "popup/ai-profiles.js"), "utf8"),
+    context,
+    { filename: "popup/ai-profiles.js" }
+  );
+  const ok = await vm.runInContext(
+    'persistCurrentAiExtraBody(\'{"temperature": 0.1, "enable_thinking": false}\')',
+    context
+  );
+  assert.equal(ok, true);
+  const scope = shared.aiRequestProfileScope(context.state.aiBaseUrl, context.state.aiModel);
+  assert.equal(
+    local.aiExtraBodyProfiles[scope],
+    '{"enable_thinking":false,"temperature":0.1}'
+  );
+  assert.deepEqual(syncKeys, [["aiExtraBodyRevision", 3]]);
 });
 
 test("response cache identity follows the model-visible prompt, not transport metadata", () => {

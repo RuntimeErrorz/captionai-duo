@@ -52,16 +52,21 @@ test("one session reset revokes every old callback and clears semantic owners", 
     session.semanticExhaustedRegions,
     session.semanticVisibleErrors
   ]) cache.set("old", true);
+  session.semanticRequestHolds.set("dsb:0", { key: "dsb:0", timer: null });
   session.transInflight.add("dsb:0");
   const capture = vm.runInContext("captureCaptionSession", context);
+  const captureLedger = vm.runInContext("captureLedgerGeneration", context);
+  const isLedgerCurrent = vm.runInContext("isLedgerGenerationCurrent", context);
   const isCurrent = vm.runInContext("isCaptionSessionCurrent", context);
   const reset = vm.runInContext("resetCaptionSessionState", context);
   const oldToken = capture();
+  const oldLedgerGen = captureLedger();
 
   const newToken = reset("configuration-change");
 
   assert.equal(isCurrent(oldToken), false);
   assert.equal(isCurrent(newToken), true);
+  assert.equal(isLedgerCurrent(oldLedgerGen), false);
   assert.equal(newToken.reason, "configuration-change");
   assert.equal(session.cueEpoch, 6);
   assert.equal(messages.length, 1);
@@ -72,7 +77,10 @@ test("one session reset revokes every old callback and clears semantic owners", 
     session.transCache,
     session.semanticUnitCache,
     session.semanticSourceCache,
+    session.semanticAlignedChunksCache,
+    session.semanticDisplayCache,
     session.semanticRequestMeta,
+    session.semanticRequestHolds,
     session.transInflight,
     session.semanticRetryCounts,
     session.semanticExhaustedRegions,

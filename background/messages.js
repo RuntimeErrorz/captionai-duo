@@ -27,9 +27,27 @@ function aiFailureStatusKind(err) {
   return "error";
 }
 
+const AI_CONTEXT_MAX_ITEMS = 20;
+const AI_SLOT_BUSY_RETRY_MS = 1500;
+
+function isExtensionPageSender(sender) {
+  return !(sender && sender.tab);
+}
+
 function respondAsync(promise, sendResponse, wrap) {
-  promise.then((value) => sendResponse(wrap(value)));
+  Promise.resolve(promise).then(
+    (value) => sendResponse(wrap(value)),
+    (err) => sendResponse({ ok: false, error: String(err && err.message || err || "request failed") })
+  );
   return true;
+}
+
+function respondPopupAsync(sender, sendResponse, factory, wrap) {
+  if (!isExtensionPageSender(sender)) {
+    sendResponse({ ok: false, error: "untrusted sender", errorCode: "AI_UNTRUSTED_SENDER" });
+    return false;
+  }
+  return respondAsync(factory(), sendResponse, wrap);
 }
 
 function handleDebugLog(msg, sender, sendResponse) {
@@ -97,8 +115,8 @@ function parseTranslateBatch(msg, sender) {
   const items = cleanBatchItems(msg.items);
   const targetLang = cleanTargetLang(msg.targetLang);
   const sourceLang = cleanSourceLang(msg.sourceLang);
-  const contextBefore = cleanContext(msg.contextBefore, 20, "past");
-  const contextAfter = cleanContext(msg.contextAfter, 20, "future");
+  const contextBefore = cleanContext(msg.contextBefore, AI_CONTEXT_MAX_ITEMS, "past");
+  const contextAfter = cleanContext(msg.contextAfter, AI_CONTEXT_MAX_ITEMS, "future");
   const requestId = String(msg.requestId || "");
   if (!items || !targetLang || contextBefore == null || contextAfter == null ||
       !AI_REQUEST_ID_PATTERN.test(requestId) ||
@@ -114,7 +132,6 @@ function parseTranslateBatch(msg, sender) {
     requestId,
     videoId: String(msg.videoId || ""),
     urgent: !!msg.urgent,
-    fastPath: msg.fastPath === true,
     debug: !!msg.debug,
     maxConcurrency: YTDS_SHARED.normalizeAiMaxConcurrency(msg.maxConcurrency, 4),
     commitGuardLocal: Number.isInteger(msg.commitGuardLocal) &&
@@ -133,12 +150,10 @@ function batchStartDiagnostics(msg, batch) {
     coreEnd: Number(msg.coreEnd),
     requestStart: Number(msg.requestStart),
     requestEnd: Number(msg.requestEnd),
-    repair: !!msg.repair,
     bypassCache: !!msg.bypassCache,
     urgent: batch.urgent,
-    fastPath: !!msg.fastPath,
     requestId: batch.requestId,
-    requestClass: batch.urgent ? "urgent" : msg.fastPath ? "prefetch-fast" : "prefetch",
+    requestClass: batch.urgent ? "urgent" : "prefetch",
     focusGeneration: batch.focusGeneration,
     itemCount: batch.items.length,
     sourceChars: batch.items.reduce((sum, item) => sum + String(item.text || "").length, 0),
@@ -152,7 +167,7 @@ function batchStartDiagnostics(msg, batch) {
 function slotUnavailableResponse(err, batch) {
   const errorInfo = YTDS_SHARED.aiErrorDescriptor(err);
   if (classifyAiRateLimit(err, batch.urgent).userVisible) {
-    persistAiStatus("limited", err.message, errorInfo.code);
+    persistAiStatus("limited", errorInfo.code);
   }
   return {
     ok: false,
@@ -160,13 +175,12 @@ function slotUnavailableResponse(err, batch) {
     errorCode: errorInfo.code,
     providerCode: errorInfo.providerCode,
     rateLimited: true,
-    retryAfterMs: Number(err && err.retryAfterMs) || 1500,
+    retryAfterMs: Number(err && err.retryAfterMs) || AI_SLOT_BUSY_RETRY_MS,
     limitReason: String(err && err.limitReason || "")
   };
 }
 
 function batchSuccessResponse(translations, batch, batchStarted) {
-  const failures = translations.failures || [];
   const deferredIds = translations.deferredIds || [];
   const streamPartial = !!translations.streamPartial;
   const streamError = String(translations.error || translations.streamError || "");
@@ -186,14 +200,13 @@ function batchSuccessResponse(translations, batch, batchStarted) {
     attemptCount: Array.isArray(httpDiagnostics.attempts) ? httpDiagnostics.attempts.length : 0,
     streamPartial,
     errorCode: errorInfo.code,
-    providerCode: errorInfo.providerCode,
-    failures: failures.map(String)
+    providerCode: errorInfo.providerCode
   });
-  if (!cancelled && !batch.fastPath) {
-    persistAiStatus(
-      failures.length || streamError || translations.errorCode ? "partial" : "",
-      streamError || failures[0], errorInfo.code
-    );
+  if (!cancelled) {
+    const partialError = !!(streamError || translations.errorCode);
+    if (!partialError || batch.urgent) {
+      persistAiStatus(partialError ? "partial" : "", errorInfo.code);
+    }
   }
   return {
     ok: !cancelled,
@@ -202,7 +215,7 @@ function batchSuccessResponse(translations, batch, batchStarted) {
       providerCode: errorInfo.providerCode } : {}),
     deferredIds,
     httpDiagnostics,
-    partial: !cancelled && (failures.length > 0 || streamPartial),
+    partial: !cancelled && streamPartial,
     streamPartial,
     cancelled
   };
@@ -210,9 +223,9 @@ function batchSuccessResponse(translations, batch, batchStarted) {
 
 function batchFailureResponse(err, batch, batchStarted) {
   const errorInfo = YTDS_SHARED.aiErrorDescriptor(err);
-  if (!(err && err.cancelled) && !batch.fastPath &&
+  if (!(err && err.cancelled) &&
       classifyAiRateLimit(err, batch.urgent).userVisible) {
-    persistAiStatus(aiFailureStatusKind(err), err, errorInfo.code);
+    persistAiStatus(aiFailureStatusKind(err), errorInfo.code);
   }
   const httpDiagnostics = err && err.httpDiagnostics || { attempts: [] };
   if (batch.debug) appendDebug("background", "batch-error", {
@@ -268,14 +281,14 @@ function handleTranslateBatch(msg, sender, sendResponse) {
   );
   const batchStarted = Date.now();
   if (batch.debug) appendDebug("background", "batch-start", batchStartDiagnostics(msg, batch));
-  const scope = `${sender.tab.id}:${batch.videoId.slice(0, 32)}:focus:${batch.focusGeneration}`;
+  const tabKey = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : "extension";
+  const scope = `${tabKey}:${batch.videoId.slice(0, 32)}:focus:${batch.focusGeneration}`;
   aiTranslateBatch(
     batch.items, batch.targetLang, batch.sourceLang, batch.contextBefore, batch.contextAfter,
     batch.debug, scope, controller.signal,
     {
       requestId: batch.requestId,
       urgent: batch.urgent,
-      fastPath: !!msg.fastPath,
       bypassCache: !!msg.bypassCache,
       commitGuardLocal: batch.commitGuardLocal,
       onRegisterPromote: (fn) => {
@@ -301,15 +314,15 @@ function handleTranslateBatch(msg, sender, sendResponse) {
 }
 
 const RUNTIME_MESSAGE_HANDLERS = Object.freeze({
-  getAiTokenUsage: (_msg, _sender, sendResponse) =>
-    respondAsync(currentAiTokenUsage(), sendResponse, (usage) => ({ ok: true, usage })),
-  resetAiTokenUsage: (_msg, _sender, sendResponse) =>
-    respondAsync(resetAiTokenUsage(), sendResponse, (usage) => ({ ok: true, usage })),
+  getAiTokenUsage: (_msg, sender, sendResponse) =>
+    respondPopupAsync(sender, sendResponse, () => currentAiTokenUsage(), (usage) => ({ ok: true, usage })),
+  resetAiTokenUsage: (_msg, sender, sendResponse) =>
+    respondPopupAsync(sender, sendResponse, () => resetAiTokenUsage(), (usage) => ({ ok: true, usage })),
   debugLog: handleDebugLog,
-  getDebugLogs: (_msg, _sender, sendResponse) =>
-    respondAsync(exportDebugLogs(), sendResponse, (logs) => ({ ok: true, logs })),
-  clearDebugLogs: (_msg, _sender, sendResponse) =>
-    respondAsync(clearDebugLogs(), sendResponse, () => ({ ok: true })),
+  getDebugLogs: (_msg, sender, sendResponse) =>
+    respondPopupAsync(sender, sendResponse, () => exportDebugLogs(), (logs) => ({ ok: true, logs })),
+  clearDebugLogs: (_msg, sender, sendResponse) =>
+    respondPopupAsync(sender, sendResponse, () => clearDebugLogs(), () => ({ ok: true })),
   cancelAiTranslation: handleCancelAiTranslation,
   cancelAiTranslationRequest: handleCancelAiTranslationRequest,
   promoteAiTranslationRequest: handlePromoteAiTranslationRequest,

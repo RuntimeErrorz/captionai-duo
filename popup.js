@@ -1,7 +1,8 @@
 // popup.js
-// Loads/saves settings to chrome.storage.sync; content.js applies them live.
+// Loads/saves settings to chrome.storage.sync; content modules apply them live.
+"use strict";
 
-// ---- shared settings model (MUST match content.js DEFAULTS) --------------
+// ---- shared settings model (MUST match shared/core.js DEFAULTS) ----------
 const DEFAULTS = YTDS_SHARED.DEFAULTS;
 
 const $ = (id) => document.getElementById(id);
@@ -14,6 +15,7 @@ let captionTrackRefreshSerial = 0;
 let captionTrackRefreshTimer = null;
 let captionTrackRefreshActive = false;
 let captionTrackRefreshInFlight = false;
+let lastCaptionTrackPaintKey = "";
 const CAPTION_TRACK_REFRESH_INTERVAL_MS = 350;
 
 // ---- i18n ----------------------------------------------------------------
@@ -41,10 +43,6 @@ function applyI18n() {
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     const m = t(el.dataset.i18n, "");
     if (m) el.textContent = m;
-  });
-  document.querySelectorAll("[data-i18n-html]").forEach((el) => {
-    const m = t(el.getAttribute("data-i18n-html"), "");
-    if (m) el.innerHTML = m;
   });
   document.querySelectorAll("[data-i18n-title]").forEach((el) => {
     const m = t(el.getAttribute("data-i18n-title"), "");
@@ -77,6 +75,13 @@ let pendingSyncPatch = {};
 let syncSaveTimer = null;
 let pendingLivePatch = {};
 let livePatchTimer = null;
+
+function cancelPendingSyncPatch() {
+  if (syncSaveTimer) { clearTimeout(syncSaveTimer); syncSaveTimer = null; }
+  pendingSyncPatch = {};
+  if (livePatchTimer) { clearTimeout(livePatchTimer); livePatchTimer = null; }
+  pendingLivePatch = {};
+}
 
 function flushSyncPatch() {
   if (syncSaveTimer) { clearTimeout(syncSaveTimer); syncSaveTimer = null; }
@@ -125,7 +130,7 @@ function paintSegs() {
 
 // ---- export (SRT download) -----------------------------------------------
 // The export variant is a transient choice (not persisted, so it stays out of
-// the shared DEFAULTS contract between popup.js and content.js).
+// the shared DEFAULTS contract between popup and content scripts).
 function paintExportSeg() {
   document.querySelectorAll("#exportVariant button").forEach((b) => {
     const on = b.dataset.val === exportVariant;
@@ -221,6 +226,14 @@ function paintCaptionTrackOptions(response) {
   const wanted = String(response && response.selectedTrackId || "auto");
   const preferredTrackId = String(response && response.preferredTrackId || "");
   const displayedTrackId = wanted === "auto" ? preferredTrackId : wanted;
+  const wantedTranslation = String(response && response.selectedTranslationTrackId || "ai");
+  const paintKey = JSON.stringify([
+    tracks.map((track) => [track.id, track.label]),
+    displayedTrackId,
+    wantedTranslation
+  ]);
+  if (paintKey === lastCaptionTrackPaintKey) return;
+  lastCaptionTrackPaintKey = paintKey;
   const originalOptions = [];
   const ai = document.createElement("option");
   ai.value = "ai";
@@ -249,7 +262,6 @@ function paintCaptionTrackOptions(response) {
   }
   select.disabled = originalOptions.length === 0;
   translationSelect.replaceChildren(...translationOptions);
-  const wantedTranslation = String(response && response.selectedTranslationTrackId || "ai");
   // Auto mode normally carries a preferred track. If YouTube omits its
   // default marker, keep the control usable and deterministic instead of
   // setting a non-existent select value (which renders as a blank field).
@@ -341,14 +353,7 @@ function sendRuntime(msg) {
   });
 }
 
-function showDebugMsg(text, kind) {
-  const el = $("debugMsg");
-  if (!el) return;
-  el.textContent = text || "";
-  el.classList.remove("ok", "err");
-  if (kind) el.classList.add(kind);
-  el.hidden = !text;
-}
+function showDebugMsg(text, kind) { showStatusMsg("debugMsg", text, kind); }
 
 async function copyText(text) {
   try {
@@ -624,12 +629,16 @@ function wire() {
     b.addEventListener("click", () => { setKey("order", b.dataset.val); paintSegs(); }));
 
   $("captionTrackSelect").addEventListener("change", async (e) => {
+    captionTrackRefreshSerial++;
+    lastCaptionTrackPaintKey = "";
     const tab = await getActiveTab();
     const response = tab && tab.id != null
       ? await sendToTab(tab.id, { type: "setCaptionTrack", trackId: e.target.value }) : null;
     if (!response || !response.ok) startCaptionTrackRefresh();
   });
   $("translationTrackSelect").addEventListener("change", async (e) => {
+    captionTrackRefreshSerial++;
+    lastCaptionTrackPaintKey = "";
     const tab = await getActiveTab();
     const response = tab && tab.id != null
       ? await sendToTab(tab.id, { type: "setTranslationTrack", trackId: e.target.value }) : null;
@@ -684,16 +693,22 @@ function wire() {
 
   // reset all
   $("reset").addEventListener("click", async () => {
+    cancelPendingSyncPatch();
+    cancelPendingAiExtraBodySave();
+    aiProfileRenameActive = false;
+    setAiProfileMenuOpen(false);
     const revision = Math.max(0, Number(state.aiExtraBodyRevision) || 0) + 1;
     state = { ...DEFAULTS, aiExtraBodyRevision: revision };
-    await Promise.all([
-      chrome.storage.sync.set(state),
-      chrome.storage.local.remove(["aiExtraBodyProfiles", AI_CONFIG_PROFILE_STORE_KEY])
-    ]);
+    await chrome.storage.local.remove(["aiExtraBodyProfiles", AI_CONFIG_PROFILE_STORE_KEY]);
+    await chrome.storage.sync.set(state);
     aiConfigProfileReady = false;
     await initializeAiConfigProfiles();
     bindUI();
-    await loadCurrentAiExtraBody();
+    await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
+    const apiKeyInput = $("aiApiKey");
+    if (apiKeyInput) apiKeyInput.type = "password";
+    const toggleApiKey = $("toggleApiKey");
+    if (toggleApiKey) toggleApiKey.textContent = t("showApiKey", "显示");
     refreshEngineStatus();
   });
 }

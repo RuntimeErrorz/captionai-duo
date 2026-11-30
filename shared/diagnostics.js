@@ -1,9 +1,9 @@
 // Pure diagnostic redaction shared by every extension execution world.
 (() => {
   "use strict";
-  const root = globalThis;
-  const internalKey = "__captionAiDuoSharedModulesV1__";
-  const internal = root[internalKey] || (root[internalKey] = {});
+  if (globalThis.YTDS_SHARED) return;
+  const internal = globalThis.__captionAiDuoSharedModulesV1__;
+  if (!internal) throw new Error("YTDS shared module registry missing");
   const REDACTED = "[REDACTED]";
   const SECRET_KEY_NAMES = new Set([
     "authorization", "proxyauthorization", "apikey", "xapikey", "password",
@@ -32,6 +32,22 @@
     return value.split(needle).join(replacement);
   }
 
+  function sanitizeDiagnosticUrl(rawUrl) {
+    try {
+      const url = new URL(rawUrl);
+      if (url.username) url.username = REDACTED;
+      if (url.password) url.password = REDACTED;
+      for (const key of Array.from(url.searchParams.keys())) {
+        if (isDiagnosticSecretKey(key) || compactDiagnosticKey(key) === "key") {
+          url.searchParams.set(key, REDACTED);
+        }
+      }
+      return url.toString();
+    } catch (_e) {
+      return rawUrl;
+    }
+  }
+
   function sanitizeDiagnosticString(value, secrets, maxStringChars) {
     let text = String(value || "");
     for (const secret of secrets) text = replaceAllLiteral(text, secret, REDACTED);
@@ -39,21 +55,11 @@
       .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
       .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, REDACTED)
       .replace(/\bAIza[A-Za-z0-9_-]{12,}\b/g, REDACTED)
-      .replace(/([?&](?:api[_-]?key|access[_-]?token|token|secret|password)=)[^&#\s]*/gi,
+      .replace(/([?&](?:x[_-]?api[_-]?key|api[_-]?key|access[_-]?token|token|secret|password|key)=)[^&#\s]*/gi,
         "$1[REDACTED]")
-      .replace(/(["'](?:api[_-]?key|authorization|access[_-]?token|secret|password)["']\s*:\s*["'])[^"']*/gi,
-        "$1[REDACTED]");
-    if (/^https?:\/\/\S+$/i.test(text)) {
-      try {
-        const url = new URL(text);
-        if (url.username) url.username = REDACTED;
-        if (url.password) url.password = REDACTED;
-        for (const key of Array.from(url.searchParams.keys())) {
-          if (isDiagnosticSecretKey(key)) url.searchParams.set(key, REDACTED);
-        }
-        text = url.toString();
-      } catch (_e) { /* a log message may merely start with a URL */ }
-    }
+      .replace(/(["'](?:x[_-]?api[_-]?key|api[_-]?key|authorization|access[_-]?token|secret|password)["']\s*:\s*["'])[^"']*/gi,
+        "$1[REDACTED]")
+      .replace(/https?:\/\/[^\s"'<>]+/gi, (match) => sanitizeDiagnosticUrl(match));
     if (text.length > maxStringChars) {
       return `${text.slice(0, maxStringChars)}…[TRUNCATED:${text.length}]`;
     }

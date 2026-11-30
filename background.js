@@ -13,6 +13,7 @@ importScripts(
   "shared.js",
   "background/state.js",
   "background/network.js",
+  "background/rate-limit.js",
   "background/http.js",
   "background/translation.js",
   "background/messages.js"

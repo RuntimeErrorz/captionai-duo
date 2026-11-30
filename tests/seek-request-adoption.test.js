@@ -40,7 +40,8 @@ function loadContent() {
       if (event === "state-transition") transitions.push(data);
     },
     settings: { targetLang: "zh-CN", aiRateLimitRpm: 15, aiMaxConcurrency: 4, aiPrefetchBatches: 2 },
-    AI_MAX_PREFETCH_BATCHES: 12, AI_FAST_PREFETCH_BATCHES: 3,    getVideo: () => ({ currentTime: 0, playbackRate: 3 }),
+    AI_MAX_PREFETCH_BATCHES: 12,
+    getVideo: () => ({ currentTime: 0, playbackRate: 3 }),
     repaintActiveAiTranslation: () => {},
     cacheAiDisplayNeighborhood: () => {},
     semanticDisplayWidth: () => 1000
@@ -179,6 +180,7 @@ test("the worker keeps only the named requests when cancelling an older focus", 
     aiControllers: new Map()
   };
   vm.createContext(context);
+  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
   vm.runInContext(read("background/http.js"), context, { filename: "background/http.js" });
   const register = vm.runInContext("registerAiController", context);
   const cancel = vm.runInContext("cancelAiForSender", context);

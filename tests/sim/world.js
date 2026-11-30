@@ -41,7 +41,6 @@ const CONTENT_SCRIPT = manifest.content_scripts.find((entry) => entry.world !== 
 const CONTENT_SKIP = new Set(["content/lifecycle.js"]);
 const CONTENT_FILES = CONTENT_SCRIPT.js.filter((file) => !CONTENT_SKIP.has(file));
 const SOURCES = new Map([...BACKGROUND_FILES, ...CONTENT_FILES].map((file) => [file, read(file)]));
-for (const file of CONTENT_SCRIPT.js) if (file.startsWith("shared") && !SOURCES.has(file)) SOURCES.set(file, read(file));
 const unusedSet = SIM_SET.filter((entry) => !entry.used).map((entry) => entry.name);
 if (unusedSet.length) throw new Error(`SIM_SET names no runtime constant: ${unusedSet.join(", ")}`);
 
@@ -209,7 +208,7 @@ function baseGlobals(clock, owner, random) {
     Uint8Array, Uint32Array, TextEncoder, TextDecoder, AbortController, DOMException,
     structuredClone, queueMicrotask, encodeURIComponent, decodeURIComponent, isFinite, isNaN,
     parseInt, parseFloat,
-    crypto: { getRandomValues: (array) => { for (let i = 0; i < array.length; i++) array[i] = (i * 2654435761) >>> 0; return array; } },
+    crypto: { getRandomValues: (array) => { for (let i = 0; i < array.length; i++) array[i] = ((i + 1) * 2654435761) >>> 0; return array; } },
     Date: simDateClass(clock),
     ...timerApi(clock, owner)
   };
@@ -361,9 +360,7 @@ class World {
     context.window = context;
     context.globalThis = context;
     // Shared modules first, then the content runtime in manifest order.
-    const sharedFiles = CONTENT_SCRIPT.js.filter((file) => file.startsWith("shared"));
-    for (const file of sharedFiles) if (!SOURCES.has(file)) SOURCES.set(file, read(file));
-    loadFiles(context, [...sharedFiles, ...CONTENT_FILES.filter((file) => !file.startsWith("shared"))]);
+    loadFiles(context, CONTENT_FILES);
     vm.runInContext("globalThis.__sim = { get session() { return captionSession; }, " +
       "get settings() { return settings; } };", context);
     if (hooks) hooks(context, owner);

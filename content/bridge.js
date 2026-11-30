@@ -113,11 +113,7 @@ function normalizeTranslationTrackSelection(value) {
   return /^[A-Za-z0-9._:-]+$/.test(text) ? text : "";
 }
 
-function onNoCues(data) {
-  if (!data || !captionSession.currentVideoId || data.videoId !== captionSession.currentVideoId) return;
-  if (!Number.isInteger(data.nonce) || data.nonce !== captionSession.configNonce) return;
-  stopCueLoop();
-  resetCaptionSessionState("caption-cues-unavailable");
+function clearCaptionTrackState() {
   captionSession.cueList = null;
   captionSession.cueVideoId = "";
   captionSession.activeCueIdx = -1;
@@ -130,6 +126,16 @@ function onNoCues(data) {
   captionSession.cueSourceLang = "";
   captionSession.cueTrackId = "";
   captionSession.cueTrackSignature = "";
+  captionSession.duplicateCueEvents = 0;
+  captionSession.lastDebugCueIdx = -1;
+}
+
+function onNoCues(data) {
+  if (!data || !captionSession.currentVideoId || data.videoId !== captionSession.currentVideoId) return;
+  if (!Number.isInteger(data.nonce) || data.nonce !== captionSession.configNonce) return;
+  stopCueLoop();
+  resetCaptionSessionState("caption-cues-unavailable");
+  clearCaptionTrackState();
   emitDebug("cues-unavailable", {
     reason: String(data.reason || "unknown"),
     detail: String(data.detail || "").slice(0, 240),
@@ -212,14 +218,14 @@ function captionTrackResponse() {
   };
 }
 
-function clearManualTranslationCues() {
+function clearManualTranslationCues(repaint = true) {
   captionSession.translationCueList = null;
   captionSession.translationCueVideoId = "";
   captionSession.translationCueTrackKind = "";
   captionSession.translationCueSourceLang = "";
   captionSession.translationCueTrackId = "";
   captionSession.translationCueSignature = "";
-  if (captionSession.cueList) cueTick();
+  if (repaint && captionSession.cueList) cueTick();
 }
 
 function manualTranslationSelected() {
@@ -229,16 +235,8 @@ function manualTranslationSelected() {
 function manualTranslationTextAt(timeMs) {
   const list = captionSession.translationCueList;
   if (!Array.isArray(list) || !list.length) return "";
-  let lo = 0, hi = list.length - 1, index = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (list[mid].start <= timeMs) { index = mid; lo = mid + 1; }
-    else hi = mid - 1;
-  }
-  for (let i = index; i >= 0 && index - i <= 8; i--) {
-    if (timeMs < list[i].end) return list[i].text;
-  }
-  return "";
+  const idx = typeof activeCueIdxInList === "function" ? activeCueIdxInList(list, timeMs) : -1;
+  return idx >= 0 ? list[idx].text : "";
 }
 
 function onManualTranslationCues(data) {
@@ -263,18 +261,7 @@ function clearCaptionTrackPresentation(clearTranslation = true) {
   stopCueLoop();
   stopCueRecovery();
   resetCaptionSessionState("caption-track-selection");
-  captionSession.cueList = null;
-  captionSession.cueVideoId = "";
-  captionSession.activeCueIdx = -1;
-  captionSession.sentGroups = null;
-  captionSession.cueToGroup = null;
-  captionSession.cueToGroups = null;
-  captionSession.semanticBatchWindows = [];
-  captionSession.semanticGroupToBatch = [];
-  captionSession.cueTrackKind = "";
-  captionSession.cueSourceLang = "";
-  captionSession.cueTrackId = "";
-  captionSession.cueTrackSignature = "";
+  clearCaptionTrackState();
   if (clearTranslation) clearManualTranslationCues();
   if (overlay) removeOverlay();
   if (settings.enabled) ensureOverlay();

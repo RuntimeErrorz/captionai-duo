@@ -9,6 +9,7 @@ const { loadShared } = require("./helpers");
 
 const root = path.resolve(__dirname, "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
+const rateLimitSource = fs.readFileSync(path.join(root, "background/rate-limit.js"), "utf8");
 const httpSource = fs.readFileSync(path.join(root, "background/http.js"), "utf8");
 const shared = loadShared();
 
@@ -68,6 +69,7 @@ test("a missing host permission fails before any network request", async () => {
     }
   };
   vm.createContext(context);
+  vm.runInContext(rateLimitSource, context, { filename: "background/rate-limit.js" });
   vm.runInContext(httpSource, context, { filename: "background/http.js" });
   const aiRawCompletion = vm.runInContext("aiRawCompletion", context);
   await assert.rejects(

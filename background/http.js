@@ -1,291 +1,147 @@
-// AI HTTP streaming, retry and cancellation transport.
+// AI HTTP streaming, retry, timeout, and permission transport.
 "use strict";
 
-// Provider request quotas (the profile's requests-per-minute limit) must be
-// shared across tabs, not managed by a single YouTube tab. Space starts
-// globally; larger content windows reduce the resulting latency.
-const AI_REQUEST_RATE_STATE = new Map();
-
-function aiProviderRequestIntervalMs(config) {
-  return YTDS_SHARED.aiMinRequestIntervalMs(config && config.rateLimitRpm);
+function extractCompletionUsage(payload) {
+  return payload && (payload.usage || payload.usageMetadata ||
+    payload.usage_metadata || payload.interaction && payload.interaction.usage) || null;
 }
 
-// Connect deadlines follow the provider's measured time to first byte: a
-// thinking model can legitimately take 8 s before its headers, and killing
-// it there costs a retry (and on a low-RPM plan, another quota slot).
-const AI_FIRST_BYTE_HISTORY = new Map();
-const AI_FIRST_BYTE_HISTORY_SIZE = 8;
-const AI_MAX_CONNECT_TIMEOUT_MS = 30000;
-// Until a provider's latency is known, wait as for a slow one: a premature
-// connect timeout wastes a request (simulated: a 20 s cold deadline, tightened
-// after four first-byte samples, beat both fixed 8/12 s and fixed 20 s).
-const AI_COLD_CONNECT_TIMEOUT_MS = 20000;
-const AI_FIRST_BYTE_SAMPLES_FOR_DEADLINE = 4;
-
-function aiFirstByteHistoryKey(config) {
-  return `${config && config.endpoint || ""}\n${config && config.model || ""}`;
+function extractFinishReason(payload) {
+  const choice = payload && Array.isArray(payload.choices) ? payload.choices[0] : null;
+  return choice && typeof choice.finish_reason === "string" && choice.finish_reason
+    ? choice.finish_reason.slice(0, 64) : "";
 }
 
-function recordAiFirstByte(config, firstByteMs) {
-  const value = Number(firstByteMs);
-  if (!Number.isFinite(value) || value <= 0) return;
-  const key = aiFirstByteHistoryKey(config);
-  const history = AI_FIRST_BYTE_HISTORY.get(key) || [];
-  history.push(value);
-  if (history.length > AI_FIRST_BYTE_HISTORY_SIZE) history.shift();
-  AI_FIRST_BYTE_HISTORY.set(key, history);
-}
-
-// The whole-request deadline follows the same measured-latency rule as the
-// content scheduler: a request is stuck after three times the longest
-// recent complete response. The fixed 30 s (90 s with thinking enabled) is
-// the prior and the floor; a provider that measurably needs longer, such as
-// a reasoning model without a thinking flag, is no longer cut off and
-// retried. Early-stopped responses are shorter by design and not sampled.
-const AI_TOTAL_HISTORY = new Map();
-const AI_TOTAL_SAMPLES_FOR_DEADLINE = 4;
-const AI_TOTAL_OVERDUE_FACTOR = 3;
-const AI_MAX_TOTAL_TIMEOUT_MS = 180000;
-
-function recordAiCompleteResponse(config, totalMs) {
-  const value = Number(totalMs);
-  if (!Number.isFinite(value) || value <= 0) return;
-  const key = aiFirstByteHistoryKey(config);
-  const history = AI_TOTAL_HISTORY.get(key) || [];
-  history.push(value);
-  if (history.length > AI_FIRST_BYTE_HISTORY_SIZE) history.shift();
-  AI_TOTAL_HISTORY.set(key, history);
-}
-
-function aiTotalTimeoutMs(config) {
-  const prior = YTDS_SHARED.aiExtraBodyUsesThinking(config && config.extraBody)
-    ? AI_TIMEOUT_THINKING_MS : AI_TIMEOUT_FAST_MS;
-  const history = AI_TOTAL_HISTORY.get(aiFirstByteHistoryKey(config)) || [];
-  if (history.length < AI_TOTAL_SAMPLES_FOR_DEADLINE) return prior;
-  return Math.min(AI_MAX_TOTAL_TIMEOUT_MS,
-    Math.max(prior, Math.ceil(AI_TOTAL_OVERDUE_FACTOR * Math.max(...history))));
-}
-
-function aiConnectTimeoutMs(config, urgent) {
-  const history = AI_FIRST_BYTE_HISTORY.get(aiFirstByteHistoryKey(config)) || [];
-  if (history.length < AI_FIRST_BYTE_SAMPLES_FOR_DEADLINE) return AI_COLD_CONNECT_TIMEOUT_MS;
-  const floor = urgent ? AI_CONNECT_TIMEOUT_URGENT_MS : AI_CONNECT_TIMEOUT_PREFETCH_MS;
-  return Math.min(AI_MAX_CONNECT_TIMEOUT_MS, Math.max(floor, Math.ceil(Math.max(...history) * 1.5)));
-}
-
-function aiRequestCancelledError() {
-  const error = new Error("AI request cancelled");
-  error.name = "AbortError";
-  error.cancelled = true;
-  error.errorCode = "AI_CANCELLED";
-  return error;
-}
-
-function aiRequestPreemptedError() {
-  const error = new Error("AI request preempted by urgent request");
-  error.name = "AbortError";
-  error.cancelled = true;
-  error.preempted = true;
-  error.errorCode = "AI_CANCELLED";
-  return error;
-}
-
-function waitForAiRateDelay(delayValue, signal) {
-  const delay = Math.max(0, Math.ceil(Number(delayValue) || 0));
-  if (!delay) {
-    if (signal && signal.aborted) return Promise.reject(aiRequestCancelledError());
-    return Promise.resolve();
+async function readNonSseResponse(response, firstByteMs, started, onTextDelta) {
+  const payloadText = await response.text();
+  let payload;
+  try { payload = JSON.parse(payloadText); }
+  catch (_e) {
+    const error = new Error("AI service returned invalid completion JSON");
+    error.errorCode = "AI_RESPONSE_INVALID_JSON";
+    throw error;
   }
-  return new Promise((resolve, reject) => {
-    let timer = null;
-    let onAbort = null;
-    const cleanup = () => {
-      if (timer != null) clearTimeout(timer);
-      timer = null;
-      if (signal && onAbort && typeof signal.removeEventListener === "function") {
-        signal.removeEventListener("abort", onAbort);
-      }
-    };
-    const done = () => { cleanup(); resolve(); };
-    onAbort = () => { cleanup(); reject(aiRequestCancelledError()); };
-    if (signal && typeof signal.addEventListener === "function") {
-      if (signal.aborted) { onAbort(); return; }
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-    timer = setTimeout(done, delay);
-  });
-}
-
-// Requests per minute are a budget over any 60 s window (plus a 5% margin),
-// the way providers count them, not a fixed spacing: a burst may start at
-// once. Simulated at 10-30 RPM this removed most rate-limit waiting. A
-// reserve of the budget for visible requests was measured too (8-60 RPM) and
-// changed nothing: visible requests already go first in the queue.
-const AI_RATE_WINDOW_MS = 63000;
-const AI_RATE_MIN_SPACING_MS = 250;
-
-function aiRateWaitMs(state, rpm, now) {
-  state.starts = state.starts.filter((t) => now - t < AI_RATE_WINDOW_MS);
-  const budget = rpm;
-  let wait = 0;
-  if (state.starts.length >= budget) wait = state.starts[state.starts.length - budget] + AI_RATE_WINDOW_MS - now;
-  if (Number.isFinite(state.lastStartedAt)) wait = Math.max(wait, state.lastStartedAt + AI_RATE_MIN_SPACING_MS - now);
-  return Math.max(0, wait);
-}
-
-function recordAiRateStart(state, now) {
-  state.lastStartedAt = now;
-  state.starts.push(now);
-}
-
-function aiRequestRateKey(config) {
-  return `${String(config && config.baseUrl || config && config.endpoint || "")}\n` +
-    `${String(config && config.model || "")}`;
-}
-
-function getOrCreateAiRateState(key) {
-  let state = AI_REQUEST_RATE_STATE.get(key);
-  if (!state) {
-    state = {
-      lastStartedAt: null,
-      starts: [],
-      active: null,
-      queue: [],
-      cleanupTimer: null
-    };
-    AI_REQUEST_RATE_STATE.set(key, state);
-  }
-  if (state.cleanupTimer != null) {
-    clearTimeout(state.cleanupTimer);
-    state.cleanupTimer = null;
-  }
-  return state;
-}
-
-function pumpAiRateQueue(key, state, intervalMs, rpm) {
-  if (state.active) {
-    if (!state.active.isUrgent && state.queue.some((item) => item.isUrgent)) {
-      const preempted = state.active;
-      state.active = null;
-      if (preempted.timer != null) clearTimeout(preempted.timer);
-      if (preempted.cleanupSignal) preempted.cleanupSignal();
-      preempted.reject(aiRequestPreemptedError());
-    } else {
-      return;
-    }
-  }
-
-  if (state.queue.length === 0) {
-    if (state.cleanupTimer == null && Number.isFinite(state.lastStartedAt)) {
-      // Keep the start history until it can no longer count against the window.
-      state.cleanupTimer = setTimeout(() => {
-        state.cleanupTimer = null;
-        if (state.active == null && state.queue.length === 0 &&
-            Date.now() - state.lastStartedAt >= AI_RATE_WINDOW_MS) {
-          AI_REQUEST_RATE_STATE.delete(key);
-        }
-      }, AI_RATE_WINDOW_MS);
-    }
-    return;
-  }
-
-  const urgentIndex = state.queue.findIndex((item) => item.isUrgent);
-  const nextIndex = urgentIndex >= 0 ? urgentIndex : 0;
-  const next = state.queue.splice(nextIndex, 1)[0];
-  if (next.cleanupSignal) next.cleanupSignal();
-
-  if (next.signal && next.signal.aborted) {
-    next.reject(aiRequestCancelledError());
-    pumpAiRateQueue(key, state, intervalMs, rpm);
-    return;
-  }
-
-  const waitMs = aiRateWaitMs(state, rpm, Date.now());
-
-  if (waitMs <= 0) {
-    recordAiRateStart(state, Date.now());
-    next.resolve(0);
-    pumpAiRateQueue(key, state, intervalMs, rpm);
-    return;
-  }
-
-  const active = {
-    isUrgent: next.isUrgent,
-    timer: null,
-    cleanupSignal: null,
-    reject: next.reject
+  const text = YTDS_SHARED.aiCompletionText(payload);
+  if (typeof onTextDelta === "function") onTextDelta(text, true);
+  return {
+    response,
+    text,
+    usage: extractCompletionUsage(payload),
+    finishReason: extractFinishReason(payload),
+    streamed: false,
+    firstByteMs,
+    totalMs: Date.now() - started
   };
-  state.active = active;
+}
 
-  const onAbort = () => {
-    if (state.active === active) {
-      state.active = null;
-      if (active.timer != null) clearTimeout(active.timer);
-      if (active.cleanupSignal) active.cleanupSignal();
-      next.reject(aiRequestCancelledError());
-      pumpAiRateQueue(key, state, intervalMs, rpm);
+async function readSseResponse(response, firstByteMs, started, onTextDelta, markStopped) {
+  if (!response.body || typeof response.body.getReader !== "function") {
+    const error = new Error("AI streaming response has no readable body");
+    error.errorCode = "AI_STREAM_BODY_UNREADABLE";
+    throw error;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let content = "";
+  let usage = null;
+  let finishReason = "";
+  let done = false;
+  let stopDeadline = 0;
+  let earlyStopped = false;
+  let earlyStopReason = "";
+  const applyStreamControl = (control) => {
+    if (!control || typeof control !== "object") return false;
+    if ((control.coverageComplete || control.protocolDone) && !stopDeadline) {
+      stopDeadline = Date.now() + AI_STREAM_COMPLETION_GRACE_MS;
+    }
+    if (control.stop) {
+      earlyStopped = true;
+      earlyStopReason = String(control.reason || "observer-stop");
+      return true;
+    }
+    return false;
+  };
+  const readNextPart = async () => {
+    if (!stopDeadline) return reader.read();
+    const remainingMs = stopDeadline - Date.now();
+    if (remainingMs <= 0) return { ytdsGraceExpired: true };
+    let graceTimer = null;
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise((resolve) => {
+          graceTimer = setTimeout(
+            () => resolve({ ytdsGraceExpired: true }), remainingMs
+          );
+        })
+      ]);
+    } finally {
+      if (graceTimer) clearTimeout(graceTimer);
     }
   };
-
-  if (next.signal && typeof next.signal.addEventListener === "function") {
-    if (next.signal.aborted) {
-      onAbort();
-      return;
+  while (!done) {
+    const part = await readNextPart();
+    if (part && part.ytdsGraceExpired) {
+      earlyStopped = true;
+      earlyStopReason = "completion-grace-expired";
+      markStopped(earlyStopReason);
+      try { await reader.cancel(earlyStopReason); } catch (_e) { /* already closed */ }
+      break;
     }
-    next.signal.addEventListener("abort", onAbort, { once: true });
-    active.cleanupSignal = () => {
-      if (typeof next.signal.removeEventListener === "function") {
-        next.signal.removeEventListener("abort", onAbort);
+    buffer += decoder.decode(part.value || new Uint8Array(), { stream: !part.done });
+    const parsed = YTDS_SHARED.aiSseEvents(buffer, !!part.done);
+    buffer = parsed.rest;
+    let observerStopped = false;
+    for (const event of parsed.events) {
+      if (event === "[DONE]") {
+        done = true;
+        break;
       }
-    };
+      let chunk;
+      try { chunk = JSON.parse(event); }
+      catch (_e) {
+        const error = new Error("AI service returned invalid SSE JSON");
+        error.errorCode = "AI_SSE_INVALID_JSON";
+        throw error;
+      }
+      const chunkUsage = extractCompletionUsage(chunk);
+      if (chunkUsage) usage = chunkUsage;
+      const reason = extractFinishReason(chunk);
+      if (reason) finishReason = reason;
+      const delta = YTDS_SHARED.aiCompletionText(chunk);
+      content += delta;
+      if (delta && typeof onTextDelta === "function" &&
+          applyStreamControl(onTextDelta(delta, false))) {
+        observerStopped = true;
+        break;
+      }
+    }
+    if (observerStopped) {
+      markStopped(earlyStopReason);
+      try { await reader.cancel(earlyStopReason); } catch (_e) { /* already closed */ }
+      break;
+    }
+    if (part.done) break;
   }
-
-  active.timer = setTimeout(() => {
-    if (state.active === active) {
-      state.active = null;
-      if (active.cleanupSignal) active.cleanupSignal();
-      recordAiRateStart(state, Date.now());
-      next.resolve(waitMs);
-      pumpAiRateQueue(key, state, intervalMs, rpm);
-    }
-  }, waitMs);
-}
-
-function waitForAiRequestSlot(config, signal, isUrgent = false) {
-  const intervalMs = aiProviderRequestIntervalMs(config);
-  if (intervalMs <= 0) return Promise.resolve(0);
-  if (signal && signal.aborted) return Promise.reject(aiRequestCancelledError());
-
-  const key = aiRequestRateKey(config);
-  const state = getOrCreateAiRateState(key);
-
-  return new Promise((resolve, reject) => {
-    const item = {
-      isUrgent: !!isUrgent,
-      signal,
-      resolve,
-      reject,
-      cleanupSignal: null
-    };
-    if (signal && typeof signal.addEventListener === "function") {
-      const onAbort = () => {
-        const idx = state.queue.indexOf(item);
-        if (idx >= 0) {
-          state.queue.splice(idx, 1);
-          if (item.cleanupSignal) item.cleanupSignal();
-          item.reject(aiRequestCancelledError());
-        }
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      item.cleanupSignal = () => {
-        if (typeof signal.removeEventListener === "function") {
-          signal.removeEventListener("abort", onAbort);
-        }
-      };
-    }
-    state.queue.push(item);
-    pumpAiRateQueue(key, state, intervalMs, YTDS_SHARED.normalizeAiRateLimitRpm(config && config.rateLimitRpm, 0));
-  });
+  // Some compatible servers close a valid SSE body without a final [DONE].
+  if (!done && !content) {
+    const error = new Error("AI SSE stream ended without content");
+    error.errorCode = "AI_SSE_EMPTY";
+    throw error;
+  }
+  if (!earlyStopped && typeof onTextDelta === "function") onTextDelta("", true);
+  return {
+    response,
+    text: content,
+    usage,
+    streamed: true,
+    finishReason,
+    earlyStopped,
+    earlyStopReason,
+    firstByteMs,
+    totalMs: Date.now() - started
+  };
 }
 
 async function fetchAiStreamWithTimeout(
@@ -307,10 +163,12 @@ async function fetchAiStreamWithTimeout(
   }
   const timer = setTimeout(() => {
     timedOut = true;
+    markStopped("timeout");
     controller.abort();
   }, timeoutMs);
   const connectTimer = setTimeout(() => {
     connectTimedOut = true;
+    markStopped("connect-timeout");
     controller.abort();
   }, Math.min(timeoutMs, Math.max(50, Number(connectTimeoutMs) || timeoutMs)));
   try {
@@ -324,141 +182,9 @@ async function fetchAiStreamWithTimeout(
     }
     const contentType = String(response.headers.get("Content-Type") || "").toLowerCase();
     if (!contentType.includes("text/event-stream")) {
-      const payloadText = await response.text();
-      let payload;
-      try { payload = JSON.parse(payloadText); }
-      catch (_e) {
-        const error = new Error("AI service returned invalid completion JSON");
-        error.errorCode = "AI_RESPONSE_INVALID_JSON";
-        throw error;
-      }
-      const text = YTDS_SHARED.aiCompletionText(payload);
-      if (typeof onTextDelta === "function") {
-        onTextDelta(text, true);
-      }
-      return {
-        response,
-        text,
-        usage: payload && (payload.usage || payload.usageMetadata ||
-          payload.usage_metadata || payload.interaction && payload.interaction.usage) || null,
-        streamed: false,
-        firstByteMs,
-        totalMs: Date.now() - started
-      };
+      return await readNonSseResponse(response, firstByteMs, started, onTextDelta);
     }
-    if (!response.body || typeof response.body.getReader !== "function") {
-      const error = new Error("AI streaming response has no readable body");
-      error.errorCode = "AI_STREAM_BODY_UNREADABLE";
-      throw error;
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let content = "";
-    let usage = null;
-    let finishReason = "";
-    let done = false;
-    let stopDeadline = 0;
-    let earlyStopped = false;
-    let earlyStopReason = "";
-    const applyStreamControl = (control) => {
-      if (!control || typeof control !== "object") return false;
-      if ((control.coverageComplete || control.protocolDone) && !stopDeadline) {
-        stopDeadline = Date.now() + AI_STREAM_COMPLETION_GRACE_MS;
-      }
-      if (control.stop) {
-        earlyStopped = true;
-        earlyStopReason = String(control.reason || "observer-stop");
-        return true;
-      }
-      return false;
-    };
-    const readNextPart = async () => {
-      if (!stopDeadline) return reader.read();
-      const remainingMs = stopDeadline - Date.now();
-      if (remainingMs <= 0) return { ytdsGraceExpired: true };
-      let graceTimer = null;
-      try {
-        return await Promise.race([
-          reader.read(),
-          new Promise((resolve) => {
-            graceTimer = setTimeout(
-              () => resolve({ ytdsGraceExpired: true }), remainingMs
-            );
-          })
-        ]);
-      } finally {
-        if (graceTimer) clearTimeout(graceTimer);
-      }
-    };
-    while (!done) {
-      const part = await readNextPart();
-      if (part && part.ytdsGraceExpired) {
-        earlyStopped = true;
-        earlyStopReason = "completion-grace-expired";
-        markStopped(earlyStopReason);
-        try { await reader.cancel(earlyStopReason); } catch (_e) { /* already closed */ }
-        break;
-      }
-      buffer += decoder.decode(part.value || new Uint8Array(), { stream: !part.done });
-      const parsed = YTDS_SHARED.aiSseEvents(buffer, !!part.done);
-      buffer = parsed.rest;
-      let observerStopped = false;
-      for (const event of parsed.events) {
-        if (event === "[DONE]") {
-          done = true;
-          break;
-        }
-        let chunk;
-        try { chunk = JSON.parse(event); }
-        catch (_e) {
-          const error = new Error("AI service returned invalid SSE JSON");
-          error.errorCode = "AI_SSE_INVALID_JSON";
-          throw error;
-        }
-        const chunkUsage = chunk && (chunk.usage || chunk.usageMetadata ||
-          chunk.usage_metadata || chunk.interaction && chunk.interaction.usage);
-        if (chunkUsage) usage = chunkUsage;
-        // The provider's own reason for ending the output ("stop", "length",
-        // a safety or recitation filter): a body that ends mid-sentence is
-        // otherwise indistinguishable from a model that chose to stop.
-        const choice = chunk && Array.isArray(chunk.choices) ? chunk.choices[0] : null;
-        if (choice && typeof choice.finish_reason === "string" && choice.finish_reason) {
-          finishReason = choice.finish_reason.slice(0, 64);
-        }
-        const delta = YTDS_SHARED.aiCompletionText(chunk);
-        content += delta;
-        if (delta && typeof onTextDelta === "function" &&
-            applyStreamControl(onTextDelta(delta, false))) {
-          observerStopped = true;
-          break;
-        }
-      }
-      if (observerStopped) {
-        markStopped(earlyStopReason);
-        try { await reader.cancel(earlyStopReason); } catch (_e) { /* already closed */ }
-        break;
-      }
-      if (part.done) break;
-    }
-    // Some compatible servers close a valid SSE body without a final [DONE].
-    if (!done && !content) {
-      const error = new Error("AI SSE stream ended without content");
-      error.errorCode = "AI_SSE_EMPTY";
-      throw error;
-    }
-    if (!earlyStopped && typeof onTextDelta === "function") onTextDelta("", true);
-    return {
-      response,
-      text: content,
-      usage,
-      streamed: true,
-      finishReason,
-      earlyStopped,
-      earlyStopReason,
-      firstByteMs,
-      totalMs: Date.now() - started
-    };
+    return await readSseResponse(response, firstByteMs, started, onTextDelta, markStopped);
   } catch (cause) {
     const err = new Error(cause && cause.message || "AI HTTP attempt failed");
     err.name = cause && cause.name || "Error";
@@ -472,75 +198,6 @@ async function fetchAiStreamWithTimeout(
     clearTimeout(timer);
     clearTimeout(connectTimer);
     if (externalSignal) externalSignal.removeEventListener("abort", abortFromExternal);
-  }
-}
-
-function registerAiController(
-  sender, videoId, controller, focusGeneration, requestId, urgent, onPromote
-) {
-  const tabId = sender && sender.tab && sender.tab.id;
-  if (!Number.isInteger(tabId)) return () => {};
-  const entry = {
-    videoId: String(videoId || ""),
-    focusGeneration: Math.max(0, Math.floor(Number(focusGeneration) || 0)),
-    requestId: String(requestId || ""),
-    urgent: !!urgent,
-    controller,
-    onPromote: typeof onPromote === "function" ? onPromote : null
-  };
-  const set = aiControllers.get(tabId) || new Set();
-  set.add(entry);
-  aiControllers.set(tabId, set);
-  return () => {
-    set.delete(entry);
-    if (!set.size) aiControllers.delete(tabId);
-  };
-}
-
-function promoteAiRequestForSender(sender, videoId, requestId) {
-  const tabId = sender && sender.tab && sender.tab.id;
-  const set = aiControllers.get(tabId);
-  const wanted = String(requestId || "");
-  if (!set || !wanted) return false;
-  let promoted = false;
-  for (const entry of Array.from(set)) {
-    if (entry.videoId === String(videoId || "") && entry.requestId === wanted) {
-      entry.urgent = true;
-      if (typeof entry.onPromote === "function") entry.onPromote();
-      promoted = true;
-    }
-  }
-  return promoted;
-}
-
-function cancelAiRequestForSender(sender, videoId, requestId) {
-  const tabId = sender && sender.tab && sender.tab.id;
-  const set = aiControllers.get(tabId);
-  const wanted = String(requestId || "");
-  if (!set || !wanted) return false;
-  let cancelled = false;
-  for (const entry of Array.from(set)) {
-    if (entry.videoId === String(videoId || "") && entry.requestId === wanted) {
-      entry.controller.abort();
-      cancelled = true;
-    }
-  }
-  return cancelled;
-}
-
-// keepRequestIds names requests the page carried across a seek because their
-// range still covers the new playback target.
-function cancelAiForSender(sender, videoId, beforeFocusGeneration, keepRequestIds) {
-  const tabId = sender && sender.tab && sender.tab.id;
-  const set = aiControllers.get(tabId);
-  if (!set) return;
-  const cutoff = Number(beforeFocusGeneration);
-  const keep = new Set(Array.isArray(keepRequestIds)
-    ? keepRequestIds.slice(0, 16).filter((id) => typeof id === "string" && id) : []);
-  for (const entry of Array.from(set)) {
-    const matchesVideo = !videoId || entry.videoId === String(videoId);
-    const isOlderFocus = !Number.isFinite(cutoff) || entry.focusGeneration < cutoff;
-    if (matchesVideo && isOlderFocus && !keep.has(entry.requestId)) entry.controller.abort();
   }
 }
 
@@ -614,10 +271,6 @@ async function getAiConfig() {
   };
 }
 
-function aiDelay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 async function aiApiKeyForConfig(config) {
   const stored = await chrome.storage.local.get({ aiApiKeys: {} });
   const keys = stored.aiApiKeys && typeof stored.aiApiKeys === "object"
@@ -631,7 +284,11 @@ async function ensureAiHostPermission(config) {
   const permissions = chrome.permissions;
   if (!permissions || typeof permissions.contains !== "function") return;
   const pattern = YTDS_SHARED.aiHostPermissionPattern(config.baseUrl);
-  if (pattern && await permissions.contains({ origins: [pattern] })) return;
+  if (pattern) {
+    try {
+      if (await permissions.contains({ origins: [pattern] })) return;
+    } catch (_e) { /* invalid match pattern (e.g. IPv6) treated as missing permission */ }
+  }
   const err = new Error("AI API host permission has not been granted");
   err.needsPermission = true;
   err.errorCode = "AI_HOST_PERMISSION_MISSING";
@@ -676,8 +333,9 @@ function aiAttemptNetworkError(cause, cancelled, attemptInfo, attempts) {
   err.connectTimeout = !!(cause && cause.connectTimedOut && !cancelled);
   err.errorCode = cancelled ? "AI_CANCELLED" :
     String(cause && cause.errorCode || "") ||
-    (attemptInfo.netError || (err.connectTimeout ? "AI_CONNECT_TIMEOUT" :
-      err.timeout ? "AI_TIMEOUT" : "AI_NETWORK_ERROR"));
+    (err.connectTimeout ? "AI_CONNECT_TIMEOUT" :
+      err.timeout ? "AI_TIMEOUT" :
+      (attemptInfo.netError || "AI_NETWORK_ERROR"));
   if (attemptInfo.netError) err.netError = attemptInfo.netError;
   err.httpDiagnostics = { attempts };
   return err;
@@ -701,7 +359,7 @@ async function fetchAiCompletionAttempt(config, requestOptions, attemptInfo, tra
     externalSignal,
     (response, firstByteMs) => {
       attemptInfo.firstByteMs = firstByteMs;
-      recordAiFirstByte(config, firstByteMs);
+      if (response.ok) recordAiFirstByte(config, firstByteMs);
       attemptInfo.status = response.status;
       if (trace.debug) appendDebug("background", "ai-http-first-byte", {
         ...aiAttemptTraceFields(trace, attemptInfo),
@@ -761,6 +419,14 @@ async function noteAiAttemptFailure(cause, attemptInfo, trace, externalSignal, a
   return { cancelled, willRetry, delayMs };
 }
 
+function finalRetryAfterMs(res) {
+  const maxMs = typeof AI_RETRY_AFTER_FINAL_MAX_MS === "number" ? AI_RETRY_AFTER_FINAL_MAX_MS : 60000;
+  if (typeof parseRetryAfterMs === "function") return parseRetryAfterMs(res, maxMs);
+  const raw = res && res.headers && typeof res.headers.get === "function"
+    ? Number(res.headers.get("Retry-After")) : NaN;
+  return Number.isFinite(raw) && raw > 0 ? Math.min(maxMs, Math.ceil(raw * 1000)) : 0;
+}
+
 async function aiRawCompletion(
   config, messages, externalSignal, maxTokens, temperature, traceValue
 ) {
@@ -783,16 +449,29 @@ async function aiRawCompletion(
   const attempts = [];
   const timeoutMs = aiTotalTimeoutMs(config);
   const requestClass = String(trace.requestClass || "");
-  let connectTimeoutMs = aiConnectTimeoutMs(config, requestClass.startsWith("urgent"));
+  let promotedUrgent = !!(trace.urgent || requestClass.startsWith("urgent"));
+  let promoteSlotWaiter = null;
+  if (typeof trace.onRegisterPromote === "function") {
+    trace.onRegisterPromote(() => {
+      promotedUrgent = true;
+      if (typeof promoteSlotWaiter === "function") promoteSlotWaiter();
+    });
+  }
+  let connectTimeoutMs = aiConnectTimeoutMs(config, promotedUrgent);
   for (let attempt = 0; attempt < AI_MAX_ATTEMPTS; attempt++) {
     const attemptNumber = attempt + 1;
     const networkTraceId = aiNetworkAttemptTraceId(trace.requestId, attemptNumber);
     const attemptInfo = { attempt: attemptNumber, timeoutMs, connectTimeoutMs, networkTraceId };
     attempts.push(attemptInfo);
-    const isUrgent = !!(trace.urgent || requestClass.startsWith("urgent"));
+    const isUrgent = promotedUrgent;
     try {
-      attemptInfo.rateWaitMs = await waitForAiRequestSlot(config, externalSignal, isUrgent);
+      attemptInfo.rateWaitMs = await waitForAiRequestSlot(
+        config, externalSignal, isUrgent,
+        (fn) => { promoteSlotWaiter = fn; }
+      );
+      promoteSlotWaiter = null;
     } catch (slotErr) {
+      promoteSlotWaiter = null;
       slotErr.httpDiagnostics = { attempts };
       throw slotErr;
     }
@@ -819,9 +498,15 @@ async function aiRawCompletion(
       if (failure.willRetry) {
         if (attemptInfo.connectTimeout) {
           recordAiFirstByte(config, connectTimeoutMs);
-          connectTimeoutMs = Math.min(AI_MAX_CONNECT_TIMEOUT_MS, Math.ceil(connectTimeoutMs * 1.75));
+          connectTimeoutMs = Math.min(
+            AI_MAX_CONNECT_TIMEOUT_MS, Math.ceil(connectTimeoutMs * AI_CONNECT_TIMEOUT_RETRY_FACTOR)
+          );
         }
-        await aiDelay(failure.delayMs);
+        try { await aiDelay(failure.delayMs, externalSignal); }
+        catch (delayErr) {
+          delayErr.httpDiagnostics = { attempts };
+          throw delayErr;
+        }
         continue;
       }
       throw aiAttemptNetworkError(cause, failure.cancelled, attemptInfo, attempts);
@@ -844,7 +529,11 @@ async function aiRawCompletion(
         status: res.status,
         retryDelayMs: delayMs
       });
-      await aiDelay(delayMs);
+      try { await aiDelay(delayMs, externalSignal); }
+      catch (delayErr) {
+        delayErr.httpDiagnostics = { attempts };
+        throw delayErr;
+      }
       continue;
     }
     break;
@@ -854,31 +543,35 @@ async function aiRawCompletion(
       new Error(`AI HTTP ${res ? res.status : "unknown"}`), res, responseText
     );
     err.rateLimited = !!(res && res.status === 429);
+    if (err.rateLimited) {
+      const retryAfterMs = finalRetryAfterMs(res);
+      if (retryAfterMs > 0) err.retryAfterMs = retryAfterMs;
+    }
     err.httpDiagnostics = { attempts };
     throw err;
   }
-
-  const normalizedUsage = await recordAiTokenUsage(responseUsage);
-  const completedAttempt = attempts[attempts.length - 1];
-  if (completedAttempt && normalizedUsage) completedAttempt.usage = normalizedUsage;
-
-  const raw = responseText;
+  const usage = recordAiTokenUsage(responseUsage);
+  const raw = String(responseText || "").trim();
+  if (trace.debug) appendDebug("background", "ai-token-usage", {
+    requestId: trace.requestId || "",
+    requestClass: trace.requestClass || "",
+    reported: !!usage,
+    usage
+  });
   if (!raw) {
-    // An empty answer that ended on the output limit spent the whole budget
-    // before writing anything (a reasoning model thinking). Retrying sends
-    // the same request into the same limit, so it is terminal and says why.
-    // A provider's content filter (safety, recitation of the source text)
-    // that blocked the whole answer blocks the same request again.
-    const finishReason = String(completedAttempt && completedAttempt.finishReason || "").toLowerCase();
-    const exhausted = finishReason === "length";
-    const filtered = /^(?:content_filter|safety|recitation|blocklist|prohibited_content|spii)$/.test(finishReason);
-    const err = new Error(exhausted
-      ? "The model used its whole output limit before writing a translation (finish_reason: length)"
-      : filtered ? `The provider's content filter blocked this passage (finish_reason: ${finishReason})`
-        : "AI service returned an empty translation");
-    err.errorCode = exhausted ? "AI_OUTPUT_EXHAUSTED" : filtered ? "AI_PROVIDER_FILTERED" : "AI_RESPONSE_EMPTY";
+    const last = attempts[attempts.length - 1] || {};
+    const finishReason = String(last.finishReason || "").toLowerCase();
+    const filtered = /filter|safety|recitation|block/.test(finishReason);
+    const exhausted = finishReason === "length" || finishReason === "max_tokens";
+    const err = new Error(filtered
+      ? "AI provider blocked the response"
+      : exhausted ? "AI response hit its output limit before any text"
+      : "AI service returned an empty answer");
+    err.errorCode = filtered ? "AI_PROVIDER_FILTERED"
+      : exhausted ? "AI_OUTPUT_EXHAUSTED" : "AI_RESPONSE_EMPTY";
+    if (finishReason) err.providerCode = finishReason;
     err.httpDiagnostics = { attempts };
     throw err;
   }
-  return { raw, diagnostics: { attempts, usage: normalizedUsage } };
+  return { raw, diagnostics: { attempts } };
 }
