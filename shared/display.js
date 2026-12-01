@@ -177,7 +177,10 @@
       /\b(?:https?:\/\/|www\.)[^\s]+|\b[\p{L}\p{N}.%_+\-]+@[\p{L}\p{N}.\-]+\.[\p{L}]{2,}\b/giu,
       // Initial/acronym chains plus an optional proper-name word:
       // J.D. Vance, J. D. Vance, U.S. Government, Ph.D.
-      /(?:\p{L}{1,4}\.\s*){2,}(?:\p{Lu}[\p{L}\p{M}'’\-]+)?/gu,
+      // Keep each dotted token to initial/abbreviation shape (1 letter, or
+      // capital + 1 letter, or 2 capitals) so short sentences like "Yes. No."
+      // are never merged into one protected span.
+      /(?:\b(?:\p{L}\.|\p{Lu}\p{Ll}\.|\p{Lu}{2}\.)\s*){2,}(?:\p{Lu}[\p{L}\p{M}'’\-]+)?/gu,
       // Undotted initialisms followed by a capitalized name/title.
       /\b\p{Lu}{2,}\s+\p{Lu}[\p{L}\p{M}'’\-]+/gu,
       // Decimal numbers, times, dates and versions.
@@ -261,7 +264,11 @@
       if (sentenceBoundaries && sentenceBoundaries.has(i)) penalty = 0;
       else if (terminal.test(prev)) penalty = sentenceBoundaries ? 0.28 : 0;
       else if (clause.test(prev)) penalty = 0.12;
-      else if (/\s/.test(prev)) penalty = 0.42;
+      else if (/\s/.test(prev)) {
+        const last = safeCandidates[safeCandidates.length - 1];
+        if (last && last.at === i - 1) continue;
+        penalty = 0.42;
+      }
       else if (wordBoundaries && wordBoundaries.has(i) &&
           lexical.test(prev) && lexical.test(next)) penalty = 0.62;
       else if (!wordBoundaries && cjk.test(prev) && cjk.test(next)) penalty = 0.62;
@@ -542,12 +549,14 @@
   // still prevents a real timed gap or hard boundary from being bridged.
   // Translation/cache ownership stays unchanged; this is only a display plan.
   function semanticDisplayClusters(unitsValue, groupsValue, minVisibleMsValue) {
+    const parseFinite = (value) => typeof internal.__parseFiniteNumber === "function"
+      ? internal.__parseFiniteNumber(value) : Number(value);
     const groups = Array.isArray(groupsValue) ? groupsValue : [];
-    const minimum = Math.max(0, Number(minVisibleMsValue) || 0);
+    const minimum = Math.max(0, parseFinite(minVisibleMsValue) || 0);
     const units = (Array.isArray(unitsValue) ? unitsValue : [])
       .map((unit) => {
         const members = Array.from(new Set((Array.isArray(unit && unit.members)
-          ? unit.members : []).map(Number).filter(Number.isInteger))).sort((a, b) => a - b);
+          ? unit.members : []).map(parseFinite).filter(Number.isInteger))).sort((a, b) => a - b);
         return { unitId: String(unit && unit.unitId || ""), members };
       })
       .filter((unit) => unit.members.length)

@@ -8,9 +8,9 @@
   const SESSION_PARAMS = [
     "pot", "potc", "c", "cver", "cplayer", "cbr", "cbrver", "cos", "cosver", "cplatform"
   ];
-  const NAMED_ENTITIES = Object.freeze({
+  const NAMED_ENTITIES = Object.freeze(Object.assign(Object.create(null), {
     amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " "
-  });
+  }));
 
   function isAllowedTimedtext(value) {
     if (typeof YTDS_SHARED !== "undefined" && YTDS_SHARED &&
@@ -20,9 +20,9 @@
     try {
       const url = new URL(String(value || ""), location.href);
       const host = url.hostname.toLowerCase();
-      return url.protocol === "https:" &&
-        (host === "youtube.com" || host.endsWith(".youtube.com")) &&
-        url.pathname.startsWith("/api/timedtext");
+      return url.protocol === "https:" && !url.port &&
+        (host === "www.youtube.com" || host === "youtube.com") &&
+        url.pathname === "/api/timedtext";
     } catch (_e) { return false; }
   }
 
@@ -158,8 +158,13 @@
   }
 
   function timestampMs(value) {
-    const parts = String(value || "").trim().replace(",", ".").split(":").map(Number);
-    if (parts.some((part) => !Number.isFinite(part)) || (parts.length !== 2 && parts.length !== 3)) {
+    const rawParts = String(value || "").trim().replace(",", ".").split(":");
+    if ((rawParts.length !== 2 && rawParts.length !== 3) ||
+        rawParts.some((part) => !part || /^-/.test(part.trim()))) {
+      return NaN;
+    }
+    const parts = rawParts.map(Number);
+    if (parts.some((part) => !Number.isFinite(part) || part < 0)) {
       return NaN;
     }
     return Math.round((parts.length === 3
@@ -234,7 +239,7 @@
   async function xhrResponseText(xhr) {
     const type = String(xhr && xhr.responseType || "");
     if (!type || type === "text") return xhr.responseText || "";
-    if (type === "json") return JSON.stringify(xhr.response || null);
+    if (type === "json") return xhr.response == null ? "" : JSON.stringify(xhr.response);
     if (type === "blob" && xhr.response && typeof xhr.response.text === "function") {
       return xhr.response.text();
     }

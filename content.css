@@ -125,7 +125,7 @@ html.ytds-active .caption-window {
   color: #fff;
   display: grid;
   place-items: center;
-  cursor: move;
+  cursor: ns-resize;
   pointer-events: none;        /* enabled together with visibility below */
   opacity: 0;
   transition: opacity .15s ease;

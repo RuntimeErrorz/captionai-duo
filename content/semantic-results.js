@@ -84,7 +84,6 @@ function handleAiBatchRejected(ctx, resp) {
     retryable: !!(!resp || resp.netfail || resp.timeout || resp.rateLimited)
   });
   continueOrRetryAiCommit(ctx, () => {
-    if (resp && resp.cancelled) return false;
     scheduleAiBatchRetry(requestStart, requestStart, requestEnd, ctx.reqVid, ctx.reqEpoch, error, {
       rateLimited: !!(resp && resp.rateLimited),
       retryAfterMs: Number(resp && resp.retryAfterMs) || 0,
@@ -126,7 +125,8 @@ function advanceAiCommitCursor(ctx, resp, nextCursor) {
   noteAiRequestProgress(request, nextCursor);
   const hadDeferrals = Array.isArray(resp && resp.deferredIds) && resp.deferredIds.length > 0;
   YTDS_SHARED.commitStateAdvance(state, nextCursor,
-    hadDeferrals ? Math.min(aiConfiguredRequestItems(), AI_DEFERRAL_SHRINK_ITEMS) : aiConfiguredRequestItems());
+    hadDeferrals ? Math.min(aiConfiguredRequestItems(), AI_DEFERRAL_SHRINK_ITEMS) : aiConfiguredRequestItems(),
+    hadDeferrals);
   if (typeof aiSkipCommittedBlock === "function") aiSkipCommittedBlock(ctx.regionIndex, state);
   reconcileAiPrefetchCandidates(state, state.cursor);
   // Only preserve a promoted prefetch's remainder when it still extends past

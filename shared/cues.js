@@ -5,14 +5,19 @@
   const internal = globalThis["__captionAiDuoSharedModulesV1__"];
   if (!internal) throw new Error("CaptionAI shared modules loaded out of order");
 
+  const parseFinite = (value) => typeof internal.__parseFiniteNumber === "function"
+    ? internal.__parseFiniteNumber(value)
+    : (value == null || typeof value === "boolean" || (typeof value === "string" && value.trim() === "")
+      ? NaN : (Number.isFinite(Number(value)) ? Number(value) : NaN));
+
   function cuePauseMs(cue, nextCue) {
-    const start = Number(cue && cue.start);
-    const nextStart = Number(nextCue && nextCue.start);
+    const start = parseFinite(cue && cue.start);
+    const nextStart = parseFinite(nextCue && nextCue.start);
     if (!Number.isFinite(start) || !Number.isFinite(nextStart)) return 0;
     const candidates = [start];
-    const end = Number(cue && cue.end);
-    const dur = Number(cue && cue.dur);
-    const lastOff = Number(cue && cue.lastOff);
+    const end = parseFinite(cue && cue.end);
+    const dur = parseFinite(cue && cue.dur);
+    const lastOff = parseFinite(cue && cue.lastOff);
     if (Number.isFinite(end)) candidates.push(end);
     if (Number.isFinite(dur) && dur >= 0) candidates.push(start + dur);
     if (Number.isFinite(lastOff)) candidates.push(lastOff);
@@ -29,10 +34,10 @@
   const PAUSE_SOFT_MULTIPLE = 2;
   const PAUSE_HARD_MULTIPLE = 4;
   function semanticPauseThresholds(pausesValue, softFloorValue, hardFloorValue) {
-    const softFloor = Math.max(0, Number(softFloorValue) || 900);
-    const hardFloor = Math.max(softFloor, Number(hardFloorValue) || 4000);
+    const softFloor = Math.max(0, parseFinite(softFloorValue) || 900);
+    const hardFloor = Math.max(softFloor, parseFinite(hardFloorValue) || 4000);
     const pauses = (Array.isArray(pausesValue) ? pausesValue : [])
-      .map(Number).filter((value) => Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
+      .map(parseFinite).filter((value) => Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
     if (pauses.length < 20) return { softMs: softFloor, hardMs: hardFloor, rhythmMs: 0 };
     const rhythmMs = pauses[Math.floor(PAUSE_RHYTHM_PERCENTILE * (pauses.length - 1))];
     const softMs = Math.max(softFloor, PAUSE_SOFT_MULTIPLE * rhythmMs);
@@ -110,8 +115,8 @@
   const WORD_SEGMENTER = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
     ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
 
-  function lexicalMatches(value) {
-    if (/\s/u.test(value)) return Array.from(value.matchAll(/\S+/gu));
+  function lexicalMatches(value, whitespaceDelimited) {
+    if (whitespaceDelimited || /\s/u.test(value)) return Array.from(value.matchAll(/\S+/gu));
     if (WORD_SEGMENTER) {
       const segments = Array.from(WORD_SEGMENTER.segment(value));
       const visible = segments.filter((segment) => /\S/u.test(segment.segment));
@@ -146,18 +151,19 @@
       const cue = list[cueIndex] || {};
       const text = String(cue.text || "").replace(/\s+/g, " ").trim();
       if (!text) continue;
-      const matches = lexicalMatches(text);
+      const whitespaceDelimited = /\s/u.test(text);
+      const matches = lexicalMatches(text, whitespaceDelimited);
       if (!matches.length) continue;
 
       const timed = [];
       for (const part of Array.isArray(cue.parts) ? cue.parts : []) {
-        const words = lexicalMatches(String(part && part.text || "").replace(/\s+/g, " ").trim());
+        const partText = String(part && part.text || "").replace(/\s+/g, " ").trim();
+        if (!partText) continue;
+        const words = lexicalMatches(partText, whitespaceDelimited);
+        const offsetMs = parseFinite(part && part.offsetMs);
+        const durationMs = parseFinite(part && part.durationMs);
         for (const word of words) {
-          timed.push({
-            word: word[0],
-            offsetMs: Number(part && part.offsetMs),
-            durationMs: Number(part && part.durationMs)
-          });
+          timed.push({ word: word[0], offsetMs, durationMs });
         }
       }
       const exactTimedSequence = timed.length === matches.length && timed.every((part, index) =>
@@ -504,7 +510,7 @@
     const value = input && typeof input === "object" ? input : {};
     const state = value.state && typeof value.state === "object" ? value.state : {};
     const count = (raw, fallback) => {
-      const parsed = Math.floor(Number(raw));
+      const parsed = Math.floor(parseFinite(raw));
       return Number.isFinite(parsed) ? parsed : fallback;
     };
     const requestStart = count(value.requestStart, 0);
@@ -581,7 +587,7 @@
   //   targetThrough / urgentTarget   demand from the current playback focus
   //   lookaheadThrough               demand from playback lookahead
   const commitStateInt = (value, fallback) => {
-    const parsed = Math.floor(Number(value));
+    const parsed = Math.floor(parseFinite(value));
     return Number.isFinite(parsed) ? parsed : fallback;
   };
 
@@ -597,13 +603,15 @@
   }
 
   // Committed units moved the cursor forward; a later cursor never moves back.
-  function commitStateAdvance(state, nextCursor, windowItems) {
+  function commitStateAdvance(state, nextCursor, windowItems, deferralShrunk) {
     const next = commitStateInt(nextCursor, NaN);
     if (!state || !Number.isInteger(next) || next <= state.cursor) return false;
     state.cursor = next;
     state.commitFloor = next;
     if (windowItems != null) state.windowItems = Math.max(1, commitStateInt(windowItems, state.windowItems));
     state.recoveryWindowItems = false;
+    if (deferralShrunk) state.deferralShrunk = true;
+    else delete state.deferralShrunk;
     state.noProgressRange = "";
     return true;
   }
@@ -620,6 +628,7 @@
     state.lookaheadThrough = cursor - 1;
     state.windowItems = Math.max(1, commitStateInt(windowItems, state.windowItems));
     state.recoveryWindowItems = false;
+    delete state.deferralShrunk;
     state.noProgressRange = "";
     return true;
   }
@@ -643,7 +652,7 @@
     const moved = cursor > state.cursor;
     state.cursor = cursor;
     state.commitFloor = Math.max(cursor, state.commitFloor);
-    state.limitEnd = commitStateInt(limitEndValue, state.limitEnd);
+    state.limitEnd = Math.max(state.commitFloor - 1, commitStateInt(limitEndValue, state.limitEnd));
     if (moved) {
       state.recoveryWindowItems = false;
       state.noProgressRange = "";

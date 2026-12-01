@@ -193,10 +193,15 @@ function buildTimedJson3(cues) {
     events.push({
       tStartMs: Math.max(0, Math.round(Number(cue.start) || 0)),
       dDurationMs: Math.max(0, Math.round(Number(cue.dur) || 0)),
-      segs: parts.map((part) => ({
-        utf8: String(part.text || ""),
-        ...(Number.isFinite(Number(part.offsetMs)) ? { tOffsetMs: Math.round(Number(part.offsetMs)) } : {})
-      }))
+      segs: parts.map((part) => {
+        const rawOff = part && part.offsetMs;
+        const off = rawOff != null && typeof rawOff !== "boolean" &&
+          !(typeof rawOff === "string" && rawOff.trim() === "") ? Number(rawOff) : NaN;
+        return {
+          utf8: String(part && part.text || ""),
+          ...(Number.isFinite(off) && off >= 0 ? { tOffsetMs: Math.round(off) } : {})
+        };
+      })
     });
   }
   return { text: JSON.stringify({ events }), count: events.length };
@@ -232,6 +237,23 @@ async function handleExport(variant) {
 
   // TRANSLATION / BILINGUAL.
   if (!captionSession.cueList || !captionSession.cueList.length) return { ok: false, reason: "nocues" };
+  if (typeof manualTranslationSelected === "function" && manualTranslationSelected()) {
+    const manualList = captionSession.translationCueList;
+    if (!manualList || !manualList.length) return { ok: false, reason: "notrans" };
+    const manualCues = v === "trans"
+      ? manualList.map((cue) => ({ ...cue, trans: cue.text }))
+      : captionSession.cueList.map((cue) => {
+          const mid = cue.start + Math.max(0, (cue.end - cue.start) / 2);
+          const trans = typeof manualTranslationTextAt === "function"
+            ? (manualTranslationTextAt(mid) || manualTranslationTextAt(cue.start)) : "";
+          return { ...cue, trans };
+        });
+    const built = buildSrt(manualCues, v);
+    if (!built.count) return { ok: false, reason: "notrans" };
+    return triggerDownload(built.text, srtFilename(v))
+      ? { ok: true, count: built.count, variant: v, source: "manual" }
+      : { ok: false, reason: "notrans" };
+  }
   const cues = fullyCachedAiCues();
   if (!cues || !cues.length) return { ok: false, reason: "notrans" };
 

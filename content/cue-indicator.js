@@ -77,6 +77,7 @@ function onCues(data) {
   const nextTrackId = typeof data.captionTrackId === "string" &&
     /^[A-Za-z0-9._:-]{1,160}$/.test(data.captionTrackId)
     ? data.captionTrackId : "auto";
+  if (!nextCueList.length) { onNoCues(data); return; }
   if (typeof rememberCaptionTrackFromCue === "function") {
     rememberCaptionTrackFromCue({
       captionTrackId: nextTrackId,
@@ -103,11 +104,12 @@ function onCues(data) {
   captionSession.cueVideoId = nextVideoId;
   captionSession.cueTrackKind = nextTrackKind;
   captionSession.cueSourceLang = nextSourceLang;
-  captionSession.cueTrackId = nextTrackId;
   captionSession.lastDebugCueIdx = -1;
-  if (!captionSession.cueList.length) { onNoCues(data); return; }
   buildHybridCueGroups(captionSession.cueList);
-  if (typeof loadAiTranslationLedger === "function") loadAiTranslationLedger();
+  if (typeof loadAiTranslationLedger === "function" &&
+      !(typeof manualTranslationSelected === "function" && manualTranslationSelected())) {
+    loadAiTranslationLedger();
+  }
   emitDebug("cues-loaded", {
     cueCount: captionSession.cueList.length,
     trackKind: captionSession.cueTrackKind,

@@ -109,7 +109,11 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
     if (!pendingProgress.length || typeof onProgress !== "function") return;
     const batch = pendingProgress;
     pendingProgress = [];
-    publishedCursor = Math.max(publishedCursor, state.cursor);
+    const last = batch[batch.length - 1];
+    if (last && last.id != null) {
+      const idx = state.expected.indexOf(String(last.id));
+      if (idx >= 0) publishedCursor = Math.max(publishedCursor, idx + 1);
+    }
     try { onProgress(batch); } catch (_e) { /* stale content frame */ }
   };
   const recoverMalformedTail = (reason) => {
@@ -161,6 +165,12 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
         return status(true, "recoverable-jsonl-tail");
       }
       state.error = "";
+      const snapTranslations = state.translations.slice();
+      const snapCursor = state.cursor;
+      const snapDone = state.done;
+      const snapPendingIds = Array.isArray(state.pendingMarkerIds) ? state.pendingMarkerIds.slice() : [];
+      const snapPendingChunks = Array.isArray(state.pendingMarkerChunks) ? state.pendingMarkerChunks.slice() : [];
+      const snapPendingTrimmedCount = state.pendingTrimmedCount;
       const rewound = YTDS_SHARED.rewindAiJsonlOverlappingUnit(state, record);
       if (rewound) {
         pendingProgress = [];
@@ -172,6 +182,18 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
           }
           return null;
         }
+        // Only restore the rewound unit if it was already published to onProgress
+        // (e.g., immediate urgent streaming); an unpublished provisional unit must
+        // stay rewound so neither it nor the misaligned overlap is committed.
+        if (rewound.nextCursor < publishedCursor) {
+          state.translations = snapTranslations;
+          state.cursor = snapCursor;
+          state.done = snapDone;
+          state.pendingMarkerIds = snapPendingIds;
+          state.pendingMarkerChunks = snapPendingChunks;
+          state.pendingTrimmedCount = snapPendingTrimmedCount;
+        }
+        state.error = "";
       }
       // An overlapping correction is not a disposable tail: it may
       // revise content that was already accepted. Keep the strict
@@ -543,6 +565,12 @@ function joinInflightBatch(entry, subscriber) {
   if (typeof subscriber.onRegisterPromote === "function") {
     subscriber.onRegisterPromote(() => entry.promote());
   }
+  if (subscriber.onProgress && Array.isArray(entry.emittedProgress) && entry.emittedProgress.length) {
+    for (const batch of entry.emittedProgress) {
+      if (subscriber.signal && subscriber.signal.aborted) break;
+      try { subscriber.onProgress(batch); } catch (_e) { /* stale content frame */ }
+    }
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
     let onAbort = null;
@@ -587,10 +615,12 @@ async function aiTranslateBatch(
     config, items, targetLang, sourceLang, contextBefore, contextAfter
   );
   const bypassCache = !!(requestMeta && requestMeta.bypassCache);
+  const commitGuardLocal = requestMeta && Number.isInteger(requestMeta.commitGuardLocal)
+    ? requestMeta.commitGuardLocal : -1;
   // Priority changes transport urgency, not the semantic payload. Share one
-  // live provider call across urgent/prefetch lanes when the exact range and
-  // context match; otherwise promotion would spend tokens on the same body.
-  const key = `${AI_PROMPT_CACHE_VERSION}|scope:${scope}|` +
+  // live provider call across urgent/prefetch lanes when the exact range,
+  // guard cutoff, and context match; otherwise promotion would spend tokens.
+  const key = `${AI_PROMPT_CACHE_VERSION}|scope:${scope}|guard:${commitGuardLocal}|` +
     `cache:${bypassCache ? "bypass" : "normal"}|${responseCacheId}`;
   const existingInflight = AI_BATCH_INFLIGHT.get(key);
   if (existingInflight && !existingInflight.aborted) {
@@ -604,6 +634,7 @@ async function aiTranslateBatch(
     controller: sharedController,
     aborted: false,
     subscribers: new Set(),
+    emittedProgress: [],
     promoters: new Set(),
     promoted: urgent,
     promote() {
@@ -620,6 +651,9 @@ async function aiTranslateBatch(
     sharedSignal.addEventListener("abort", clearInflight, { once: true });
   }
   const fanOutProgress = (translations) => {
+    if (Array.isArray(translations) && translations.length) {
+      entry.emittedProgress.push(translations);
+    }
     for (const sub of entry.subscribers) {
       if (sub.onProgress && (!sub.signal || !sub.signal.aborted)) {
         try { sub.onProgress(translations); } catch (_e) { /* stale content frame */ }

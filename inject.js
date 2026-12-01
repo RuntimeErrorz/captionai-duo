@@ -170,7 +170,7 @@
   function mergeTrackSource(sourcesMap, id, incomingSource) {
     const existing = sourcesMap.get(id);
     if (existing && hasSessionParams(existing) && !hasSessionParams(incomingSource) &&
-        normKey(existing) === normKey(incomingSource)) {
+        vidOfUrl(existing) === vidOfUrl(incomingSource)) {
       return;
     }
     sourcesMap.set(id, incomingSource);
@@ -239,13 +239,19 @@
         if (existing) mergedSources.set(id, existing);
         mergeTrackSource(mergedSources, id, source);
       }
+      const nextTrackIds = new Set(nextTracks.map((track) => track.id));
+      const mergedSourceKeys = new Map();
+      for (const [key, id] of captionTrackSourceKeys) {
+        if (nextTrackIds.has(id)) mergedSourceKeys.set(key, id);
+      }
+      for (const [key, id] of catalogSourceKeys) mergedSourceKeys.set(key, id);
       availableCaptionTracks = nextTracks;
       catalogPreferredCaptionTrackId = nextCatalogPreferred;
       preferredCaptionTrackId = nextPreferred;
       captionTrackSources = mergedSources;
-      captionTrackSourceKeys = catalogSourceKeys;
+      captionTrackSourceKeys = mergedSourceKeys;
       captionTrackFingerprint = String(catalog.fingerprint || "");
-      publishCaptionTracks();
+      publishCaptionTracks(force ? "config" : "changed");
     } else {
       for (const [id, source] of catalogSources) mergeTrackSource(captionTrackSources, id, source);
       for (const [key, id] of catalogSourceKeys) captionTrackSourceKeys.set(key, id);
@@ -462,7 +468,7 @@
         responseOrigin: "player",
         transient: true
       });
-      if (capturedPlayerCuesUrl !== url) awaitPlayerResponse(url, revision);
+      if (capturedPlayerCuesUrl !== sourceTrackUrl(url)) awaitPlayerResponse(url, revision);
       return;
     }
     if (status < 200 || status >= 300) {
@@ -660,7 +666,9 @@
           (selectedCaptionTrackId !== "auto" && incoming.matchedId !== selectedCaptionTrackId)) {
         return false;
       }
-      latestOriginalUrl = incoming.candidate || incoming.originalUrl;
+      if (selectedCaptionTrackId === "auto") {
+        latestOriginalUrl = incoming.candidate || incoming.originalUrl;
+      }
       if (incoming.matchedId) {
         captionTrackSources.set(incoming.matchedId, incoming.originalUrl);
         captionTrackSourceKeys.set(normKey(incoming.originalUrl), incoming.matchedId);
@@ -784,13 +792,16 @@
         if (actualSelectionChanged) {
           resetSelectedSource();
           const candidate = selectedCaptionTrackId === "auto"
-            ? latestOriginalUrl : captionTrackSources.get(selectedCaptionTrackId) || "";
+            ? (captionTrackSources.get(preferredCaptionTrackId) || latestOriginalUrl)
+            : captionTrackSources.get(selectedCaptionTrackId) || "";
           if (candidate) {
             const selectedTrack = availableCaptionTracks.find((track) => track.id === selectedCaptionTrackId);
             const playerRequested = selectedCaptionTrackId !== "auto" && typeof trackCatalog.requestPlayerTrack === "function";
             selectSourceCandidate(candidate, playerRequested,
               { transport: playerRequested ? "player-track" : "config", method: "" },
-              selectedCaptionTrackId === "auto" ? preferredCaptionTrackId || captionTrackIdForUrl(candidate) : selectedCaptionTrackId);
+              selectedCaptionTrackId === "auto"
+                ? (captionTrackIdForUrl(candidate) || preferredCaptionTrackId)
+                : selectedCaptionTrackId);
             if (playerRequested) requestPlayerTrackOrFallback(selectedTrack);
           } else {
             armNocuesTimer();

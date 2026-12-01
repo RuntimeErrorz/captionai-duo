@@ -8,6 +8,8 @@ let aiConfigProfilePersist = Promise.resolve();
 let aiExtraBodySavePending = Promise.resolve(false);
 let aiExtraBodySaveTimer = null;
 let aiExtraBodyQueuedValue = null;
+let aiExtraBodySaveGeneration = 0;
+let aiProfileMutationChain = Promise.resolve();
 let aiProfileRenameActive = false;
 let aiProfileMenuOpen = false;
 let aiProfileDrag = null;
@@ -34,7 +36,8 @@ function normalizeAiConfigProfile(value, index) {
   const parsedExtra = YTDS_SHARED.parseAiExtraBody(raw.extraBody || "");
   const profileBaseUrl = YTDS_SHARED.normalizeAiBaseUrl(raw.baseUrl) ||
     YTDS_SHARED.AI_DEFAULT_BASE_URL;
-  const profileModel = String(raw.model || YTDS_SHARED.AI_DEFAULT_MODEL).trim().slice(0, 160);
+  const profileModel = (String(raw.model == null ? "" : raw.model).trim() ||
+    YTDS_SHARED.AI_DEFAULT_MODEL).slice(0, 160);
   const profile = {
     id: String(raw.id || "").trim() || newAiConfigProfileId(),
     name: String(raw.name || "").trim().slice(0, 60),
@@ -142,7 +145,6 @@ function setAiExtraBodyMessage(text, kind) {
   if (!el) return;
   el.textContent = text || "";
   el.classList.toggle("warn", kind === "warn");
-  el.classList.toggle("ok", kind === "ok");
   el.hidden = !text;
 }
 
@@ -167,7 +169,9 @@ async function loadCurrentAiExtraBody() {
   return parsed.ok ? parsed.canonical : "{}";
 }
 
-async function persistCurrentAiExtraBody(value) {
+async function persistCurrentAiExtraBody(value, options) {
+  const generation = aiExtraBodySaveGeneration;
+  const suppressRevision = !!(options && options.suppressRevision);
   const input = $("aiExtraBody");
   const scope = YTDS_SHARED.aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
   const parsed = YTDS_SHARED.parseAiExtraBody(value);
@@ -182,28 +186,36 @@ async function persistCurrentAiExtraBody(value) {
   }
   try {
     const profiles = await readAiExtraBodyProfiles();
+    if (generation !== aiExtraBodySaveGeneration) return false;
     const previous = YTDS_SHARED.parseAiExtraBody(profiles[scope] || "");
     if (parsed.canonical === "{}") delete profiles[scope];
     else profiles[scope] = parsed.canonical;
     await chrome.storage.local.set({ aiExtraBodyProfiles: profiles });
+    if (generation !== aiExtraBodySaveGeneration) return false;
     await updateActiveAiConfigProfile({ extraBody: parsed.canonical });
-    input.value = prettyAiExtraBody(parsed.canonical);
+    if (generation !== aiExtraBodySaveGeneration) return false;
+    const activeEl = typeof document === "object" && document ? document.activeElement : null;
+    if (aiExtraBodyQueuedValue == null && activeEl !== input && input.value === value) {
+      input.value = prettyAiExtraBody(parsed.canonical);
+    }
     input.setAttribute("aria-invalid", "false");
-    if (!previous.ok || previous.canonical !== parsed.canonical) {
+    if (!suppressRevision && (!previous.ok || previous.canonical !== parsed.canonical)) {
       setKey("aiExtraBodyRevision", Math.max(0, Number(state.aiExtraBodyRevision) || 0) + 1);
     }
     setAiExtraBodyMessage("", "");
     return true;
   } catch (_e) {
-    setAiExtraBodyMessage(t("aiExtraBodySaveFailed", "参数保存失败，请重试。"), "warn");
+    if (generation === aiExtraBodySaveGeneration) {
+      setAiExtraBodyMessage(t("aiExtraBodySaveFailed", "参数保存失败，请重试。"), "warn");
+    }
     return false;
   }
 }
 
-function saveCurrentAiExtraBody(value) {
+function saveCurrentAiExtraBody(value, options) {
   aiExtraBodySavePending = aiExtraBodySavePending
     .catch(() => false)
-    .then(() => persistCurrentAiExtraBody(value));
+    .then(() => persistCurrentAiExtraBody(value, options));
   return aiExtraBodySavePending;
 }
 
@@ -214,18 +226,19 @@ function scheduleAiExtraBodySave(value, delay = 360) {
 }
 
 function cancelPendingAiExtraBodySave() {
+  aiExtraBodySaveGeneration++;
   if (aiExtraBodySaveTimer) clearTimeout(aiExtraBodySaveTimer);
   aiExtraBodySaveTimer = null;
   aiExtraBodyQueuedValue = null;
 }
 
-function flushAiExtraBodySave() {
+function flushAiExtraBodySave(options) {
   if (aiExtraBodySaveTimer) clearTimeout(aiExtraBodySaveTimer);
   aiExtraBodySaveTimer = null;
   if (aiExtraBodyQueuedValue == null) return aiExtraBodySavePending;
   const value = aiExtraBodyQueuedValue;
   aiExtraBodyQueuedValue = null;
-  return saveCurrentAiExtraBody(value);
+  return saveCurrentAiExtraBody(value, options);
 }
 
 function paintAiProfileRenameMode() {
@@ -383,13 +396,27 @@ async function materializeAiConfigProfile(profile, forceRevision) {
   ]);
   const credentialScope = YTDS_SHARED.aiCredentialScope(profile.baseUrl);
   const requestScope = YTDS_SHARED.aiRequestProfileScope(profile.baseUrl, profile.model);
-  const previousKey = String(keys[credentialScope] || "").trim();
-  const previousExtra = YTDS_SHARED.parseAiExtraBody(extras[requestScope] || "");
-  if (profile.apiKey) keys[credentialScope] = profile.apiKey;
-  else delete keys[credentialScope];
-  if (profile.extraBody && profile.extraBody !== "{}") extras[requestScope] = profile.extraBody;
-  else delete extras[requestScope];
-  await chrome.storage.local.set({ aiApiKeys: keys, aiExtraBodyProfiles: extras });
+  const previousKey = credentialScope ? String(keys[credentialScope] || "").trim() : "";
+  const previousExtra = YTDS_SHARED.parseAiExtraBody(requestScope ? extras[requestScope] || "" : "");
+  const hadKey = credentialScope ? Object.prototype.hasOwnProperty.call(keys, credentialScope) : false;
+  const hadExtra = requestScope ? Object.prototype.hasOwnProperty.call(extras, requestScope) : false;
+  if (credentialScope) {
+    if (profile.apiKey) keys[credentialScope] = profile.apiKey;
+    else delete keys[credentialScope];
+  }
+  if (requestScope) {
+    if (profile.extraBody && profile.extraBody !== "{}") extras[requestScope] = profile.extraBody;
+    else delete extras[requestScope];
+  }
+  const keyWriteNeeded = !!credentialScope &&
+    (profile.apiKey ? previousKey !== profile.apiKey || !hadKey : hadKey);
+  const extraWriteNeeded = !!requestScope &&
+    (profile.extraBody && profile.extraBody !== "{}"
+      ? !previousExtra.ok || previousExtra.canonical !== profile.extraBody || !hadExtra
+      : hadExtra);
+  if (keyWriteNeeded || extraWriteNeeded || forceRevision) {
+    await chrome.storage.local.set({ aiApiKeys: keys, aiExtraBodyProfiles: extras });
+  }
 
   const changed = state.targetLang !== profile.targetLang ||
     state.aiBaseUrl !== profile.baseUrl ||
@@ -463,9 +490,16 @@ async function initializeAiConfigProfiles(localValue) {
     profiles
   };
   aiConfigProfileReady = true;
-  await persistAiConfigProfileStore();
+  if (JSON.stringify(rawStore || null) !== JSON.stringify(aiConfigProfileStore)) {
+    await persistAiConfigProfileStore();
+  }
   await materializeAiConfigProfile(activeAiConfigProfile(), false);
   paintAiConfigProfileManager();
+}
+
+function serializeAiProfileMutation(task) {
+  aiProfileMutationChain = aiProfileMutationChain.catch(() => {}).then(task);
+  return aiProfileMutationChain;
 }
 
 async function refreshAfterAiProfileSwitch() {
@@ -475,31 +509,35 @@ async function refreshAfterAiProfileSwitch() {
   refreshEngineStatus();
 }
 
-async function switchAiConfigProfile(id) {
-  const profile = aiConfigProfileStore.profiles.find((entry) => entry.id === id);
-  if (!profile || profile.id === aiConfigProfileStore.activeId) return;
-  await flushAiExtraBodySave();
-  aiConfigProfileStore.activeId = profile.id;
-  await persistAiConfigProfileStore();
-  await materializeAiConfigProfile(profile, true);
-  await refreshAfterAiProfileSwitch();
+function switchAiConfigProfile(id) {
+  return serializeAiProfileMutation(async () => {
+    const profile = aiConfigProfileStore.profiles.find((entry) => entry.id === id);
+    if (!profile || profile.id === aiConfigProfileStore.activeId) return;
+    await flushAiExtraBodySave({ suppressRevision: true });
+    aiConfigProfileStore.activeId = profile.id;
+    await persistAiConfigProfileStore();
+    await materializeAiConfigProfile(profile, true);
+    await refreshAfterAiProfileSwitch();
+  });
 }
 
-async function createAiConfigProfile() {
-  await flushAiExtraBodySave();
-  const source = activeAiConfigProfile();
-  const baseName = t("aiProfileNewName", "新配置");
-  let suffix = aiConfigProfileStore.profiles.length + 1;
-  let name = `${baseName} ${suffix}`;
-  const names = new Set(aiConfigProfileStore.profiles.map((profile) => profile.name));
-  while (names.has(name)) name = `${baseName} ${++suffix}`;
-  const profile = normalizeAiConfigProfile({ ...source, id: newAiConfigProfileId(), name }, 0);
-  aiConfigProfileStore.profiles.push(profile);
-  aiConfigProfileStore.activeId = profile.id;
-  await persistAiConfigProfileStore();
-  await materializeAiConfigProfile(profile, false);
-  await refreshAfterAiProfileSwitch();
-  startAiConfigProfileRename();
+function createAiConfigProfile() {
+  return serializeAiProfileMutation(async () => {
+    await flushAiExtraBodySave({ suppressRevision: true });
+    const source = activeAiConfigProfile();
+    const baseName = t("aiProfileNewName", "新配置");
+    let suffix = aiConfigProfileStore.profiles.length + 1;
+    let name = `${baseName} ${suffix}`;
+    const names = new Set(aiConfigProfileStore.profiles.map((profile) => profile.name));
+    while (names.has(name)) name = `${baseName} ${++suffix}`;
+    const profile = normalizeAiConfigProfile({ ...source, id: newAiConfigProfileId(), name }, 0);
+    aiConfigProfileStore.profiles.push(profile);
+    aiConfigProfileStore.activeId = profile.id;
+    await persistAiConfigProfileStore();
+    await materializeAiConfigProfile(profile, false);
+    await refreshAfterAiProfileSwitch();
+    startAiConfigProfileRename();
+  });
 }
 
 function startAiConfigProfileRename() {
@@ -524,19 +562,24 @@ async function finishAiConfigProfileRename(save) {
   else paintAiConfigProfileManager();
 }
 
-async function deleteActiveAiConfigProfile() {
-  if (aiConfigProfileStore.profiles.length <= 1) return;
-  if (!confirm(t("aiProfileDeleteConfirm", "确定删除当前配置吗？"))) return;
-  await flushAiExtraBodySave();
-  const index = aiConfigProfileStore.profiles.findIndex(
-    (profile) => profile.id === aiConfigProfileStore.activeId
-  );
-  aiConfigProfileStore.profiles.splice(Math.max(0, index), 1);
-  const next = aiConfigProfileStore.profiles[Math.min(index, aiConfigProfileStore.profiles.length - 1)];
-  aiConfigProfileStore.activeId = next.id;
-  await persistAiConfigProfileStore();
-  await materializeAiConfigProfile(next, true);
-  await refreshAfterAiProfileSwitch();
+function deleteActiveAiConfigProfile() {
+  return serializeAiProfileMutation(async () => {
+    if (aiConfigProfileStore.profiles.length <= 1) return;
+    if (!confirm(t("aiProfileDeleteConfirm", "确定删除当前配置吗？"))) return;
+    await flushAiExtraBodySave({ suppressRevision: true });
+    const index = aiConfigProfileStore.profiles.findIndex(
+      (profile) => profile.id === aiConfigProfileStore.activeId
+    );
+    const safeIndex = Math.max(0, index);
+    aiConfigProfileStore.profiles.splice(safeIndex, 1);
+    const next = aiConfigProfileStore.profiles[
+      Math.min(safeIndex, aiConfigProfileStore.profiles.length - 1)
+    ];
+    aiConfigProfileStore.activeId = next.id;
+    await persistAiConfigProfileStore();
+    await materializeAiConfigProfile(next, true);
+    await refreshAfterAiProfileSwitch();
+  });
 }
 
 function wireAiConfigProfileManager() {
@@ -560,15 +603,20 @@ function wireAiConfigProfileManager() {
     const index = options.indexOf(document.activeElement);
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
+      if (!options.length) return;
       const step = event.key === "ArrowDown" ? 1 : -1;
       options[(index + step + options.length) % options.length].focus();
     } else if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      document.activeElement.click();
+      const active = document.activeElement;
+      if (active && typeof active.click === "function") active.click();
+      trigger.focus();
     } else if (event.key === "Escape") {
       event.preventDefault();
       setAiProfileMenuOpen(false);
       trigger.focus();
+    } else if (event.key === "Tab") {
+      setAiProfileMenuOpen(false);
     }
   });
   document.addEventListener("pointerdown", (event) => {

@@ -80,49 +80,62 @@ async function readSseResponse(response, firstByteMs, started, onTextDelta, mark
       if (graceTimer) clearTimeout(graceTimer);
     }
   };
-  while (!done) {
-    const part = await readNextPart();
-    if (part && part.ytdsGraceExpired) {
-      earlyStopped = true;
-      earlyStopReason = "completion-grace-expired";
-      markStopped(earlyStopReason);
-      try { await reader.cancel(earlyStopReason); } catch (_e) { /* already closed */ }
-      break;
-    }
-    buffer += decoder.decode(part.value || new Uint8Array(), { stream: !part.done });
-    const parsed = YTDS_SHARED.aiSseEvents(buffer, !!part.done);
-    buffer = parsed.rest;
-    let observerStopped = false;
-    for (const event of parsed.events) {
-      if (event === "[DONE]") {
-        done = true;
+  try {
+    while (!done) {
+      const part = await readNextPart();
+      if (part && part.ytdsGraceExpired) {
+        earlyStopped = true;
+        earlyStopReason = "completion-grace-expired";
+        markStopped(earlyStopReason);
+        try { await reader.cancel(earlyStopReason); } catch (_e) { /* already closed */ }
         break;
       }
-      let chunk;
-      try { chunk = JSON.parse(event); }
-      catch (_e) {
-        const error = new Error("AI service returned invalid SSE JSON");
-        error.errorCode = "AI_SSE_INVALID_JSON";
-        throw error;
+      buffer += decoder.decode(part.value || new Uint8Array(), { stream: !part.done });
+      const parsed = YTDS_SHARED.aiSseEvents(buffer, !!part.done);
+      buffer = parsed.rest;
+      let observerStopped = false;
+      for (const event of parsed.events) {
+        if (event === "[DONE]") {
+          done = true;
+          break;
+        }
+        let chunk;
+        try { chunk = JSON.parse(event); }
+        catch (_e) {
+          const error = new Error("AI service returned invalid SSE JSON");
+          error.errorCode = "AI_SSE_INVALID_JSON";
+          throw error;
+        }
+        const chunkUsage = extractCompletionUsage(chunk);
+        if (chunkUsage) usage = chunkUsage;
+        const reason = extractFinishReason(chunk);
+        if (reason) finishReason = reason;
+        const delta = YTDS_SHARED.aiCompletionText(chunk);
+        content += delta;
+        if (delta && typeof onTextDelta === "function" &&
+            applyStreamControl(onTextDelta(delta, false))) {
+          observerStopped = true;
+          break;
+        }
       }
-      const chunkUsage = extractCompletionUsage(chunk);
-      if (chunkUsage) usage = chunkUsage;
-      const reason = extractFinishReason(chunk);
-      if (reason) finishReason = reason;
-      const delta = YTDS_SHARED.aiCompletionText(chunk);
-      content += delta;
-      if (delta && typeof onTextDelta === "function" &&
-          applyStreamControl(onTextDelta(delta, false))) {
-        observerStopped = true;
+      if (observerStopped) {
+        markStopped(earlyStopReason);
+        try { await reader.cancel(earlyStopReason); } catch (_e) { /* already closed */ }
         break;
       }
+      if (done && !part.done) {
+        markStopped("sse-done");
+        try { await reader.cancel("sse-done"); } catch (_e) { /* already closed */ }
+        break;
+      }
+      if (part.done) break;
     }
-    if (observerStopped) {
-      markStopped(earlyStopReason);
-      try { await reader.cancel(earlyStopReason); } catch (_e) { /* already closed */ }
-      break;
-    }
-    if (part.done) break;
+  } catch (err) {
+    markStopped(err && err.errorCode || "sse-error");
+    try { await reader.cancel("sse-error"); } catch (_e) { /* already closed */ }
+    throw err;
+  } finally {
+    try { reader.releaseLock(); } catch (_e) { /* already released */ }
   }
   // Some compatible servers close a valid SSE body without a final [DONE].
   if (!done && !content) {
@@ -249,8 +262,10 @@ async function getAiConfig() {
     chrome.storage.sync.get(null),
     chrome.storage.local.get({ aiExtraBodyProfiles: {} })
   ]);
-  const baseUrl = YTDS_SHARED.normalizeAiBaseUrl(stored.aiBaseUrl);
-  const model = String(stored.aiModel || YTDS_SHARED.AI_DEFAULT_MODEL).trim().slice(0, 160);
+  const rawBaseUrl = stored.aiBaseUrl === undefined ? YTDS_SHARED.AI_DEFAULT_BASE_URL : stored.aiBaseUrl;
+  const baseUrl = YTDS_SHARED.normalizeAiBaseUrl(rawBaseUrl);
+  const rawModel = stored.aiModel === undefined ? YTDS_SHARED.AI_DEFAULT_MODEL : stored.aiModel;
+  const model = String(rawModel == null ? "" : rawModel).trim().slice(0, 160);
   const endpointKind = YTDS_SHARED.aiEndpointKind(baseUrl);
   const profiles = local.aiExtraBodyProfiles && typeof local.aiExtraBodyProfiles === "object"
     ? local.aiExtraBodyProfiles : {};
@@ -272,12 +287,14 @@ async function getAiConfig() {
 }
 
 async function aiApiKeyForConfig(config) {
+  const scope = YTDS_SHARED.aiCredentialScope(config && config.baseUrl);
+  if (!scope) return "";
   const stored = await chrome.storage.local.get({ aiApiKeys: {} });
   const keys = stored.aiApiKeys && typeof stored.aiApiKeys === "object"
     ? stored.aiApiKeys : {};
   // A key is optional: local or keyless endpoints work without one, and a
   // provider that needs it answers 401/403, which is reported as such.
-  return String(keys[YTDS_SHARED.aiCredentialScope(config.baseUrl)] || "").trim();
+  return String(keys[scope] || "").trim();
 }
 
 async function ensureAiHostPermission(config) {
@@ -550,7 +567,7 @@ async function aiRawCompletion(
     err.httpDiagnostics = { attempts };
     throw err;
   }
-  const usage = recordAiTokenUsage(responseUsage);
+  const usage = await recordAiTokenUsage(responseUsage);
   const raw = String(responseText || "").trim();
   if (trace.debug) appendDebug("background", "ai-token-usage", {
     requestId: trace.requestId || "",

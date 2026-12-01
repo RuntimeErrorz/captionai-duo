@@ -88,7 +88,11 @@
       return words.length >= 3 || letterChars >= 4;
     }
     if (!/\s/.test(source) && words.length === 1) {
-      return words[0].length >= 6 && !/^\p{Lu}\p{Ll}+$/u.test(words[0]);
+      const word = words[0];
+      const brandOrAcronym = /^\p{Lu}\p{Ll}+$/u.test(word) ||
+        /^[\p{Lu}0-9][\p{Lu}0-9_-]*$/u.test(word) ||
+        (/\p{Lu}/u.test(word.slice(1)) && /\p{Ll}/u.test(word));
+      return word.length >= 6 && !brandOrAcronym;
     }
     if (words.filter((word) => word.length >= 2).length < 2) return false;
 
@@ -230,8 +234,8 @@
     if (cursor !== expected.length) {
       if (allowPartial && translations.length > 0) {
         Object.defineProperties(translations, {
-          deferredIds: { value: expected.slice(cursor) },
-          streamPartial: { value: true }
+          deferredIds: { value: expected.slice(cursor), configurable: true },
+          streamPartial: { value: true, configurable: true }
         });
         if (diagnostics && typeof diagnostics === "object") diagnostics.reason = "";
         return translations;
@@ -717,7 +721,10 @@
         break;
       }
       let valid = true;
-      for (let index = offset; index < offset + ids.length - 1; index++) {
+      if (chunks.length > 0 && offset > 0 && state.items[offset - 1] && state.items[offset - 1].hardAfter) {
+        valid = false;
+      }
+      for (let index = offset; valid && index < offset + ids.length - 1; index++) {
         if (state.items[index] && state.items[index].hardAfter) {
           valid = false;
           break;

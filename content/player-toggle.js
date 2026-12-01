@@ -73,16 +73,16 @@ function insertPlayerToggle(controls, button) {
 }
 
 function ensurePlayerToggle() {
-  if (playerToggleButton && playerToggleButton.isConnected &&
-      playerToggleButton.parentNode &&
-      playerToggleButton.parentNode.children &&
-      playerToggleButton.parentNode.children[0] === playerToggleButton) {
-    return playerToggleButton;
-  }
   const controls = playerToggleControls();
   if (!controls) return null;
+  if (playerToggleButton && playerToggleButton.isConnected &&
+      playerToggleButton.parentNode === controls &&
+      controls.children && controls.children[0] === playerToggleButton) {
+    return playerToggleButton;
+  }
 
   if (playerToggleButton && playerToggleButton.parentNode !== controls) {
+    playerToggleButton.remove();
     playerToggleButton = null;
   }
 
@@ -163,10 +163,12 @@ function observePlayerControls() {
   if (playerControlsObserver) playerControlsObserver.disconnect();
   playerControlsObserverRoot = root;
   playerControlsObserver = new MutationObserver(() => {
+    if (typeof videoIdFromLocation === "function" && !videoIdFromLocation()) return;
+    const controls = playerToggleControls();
+    if (!controls) return;
     if (playerToggleButton && playerToggleButton.isConnected &&
-        playerToggleButton.parentNode &&
-        playerToggleButton.parentNode.children &&
-        playerToggleButton.parentNode.children[0] === playerToggleButton) {
+        playerToggleButton.parentNode === controls &&
+        controls.children && controls.children[0] === playerToggleButton) {
       return;
     }
     scheduleEnsurePlayerToggle();

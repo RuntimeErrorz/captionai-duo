@@ -3,7 +3,7 @@
   "use strict";
   if (globalThis.YTDS_SHARED) return;
   const internal = globalThis.__captionAiDuoSharedModulesV1__;
-  if (!internal) throw new Error("YTDS shared module registry missing");
+  if (!internal) throw new Error("CaptionAI shared modules loaded out of order");
   const REDACTED = "[REDACTED]";
   const SECRET_KEY_NAMES = new Set([
     "authorization", "proxyauthorization", "apikey", "xapikey", "password",
@@ -42,6 +42,17 @@
           url.searchParams.set(key, REDACTED);
         }
       }
+      if (url.hash && url.hash.includes("=")) {
+        const frag = new URLSearchParams(url.hash.slice(1));
+        let changed = false;
+        for (const key of Array.from(frag.keys())) {
+          if (isDiagnosticSecretKey(key) || compactDiagnosticKey(key) === "key") {
+            frag.set(key, REDACTED);
+            changed = true;
+          }
+        }
+        if (changed) url.hash = "#" + frag.toString();
+      }
       return url.toString();
     } catch (_e) {
       return rawUrl;
@@ -52,14 +63,14 @@
     let text = String(value || "");
     for (const secret of secrets) text = replaceAllLiteral(text, secret, REDACTED);
     text = text
+      .replace(/https?:\/\/[^\s"'<>]+/gi, (match) => sanitizeDiagnosticUrl(match))
       .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
       .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, REDACTED)
       .replace(/\bAIza[A-Za-z0-9_-]{12,}\b/g, REDACTED)
-      .replace(/([?&](?:x[_-]?api[_-]?key|api[_-]?key|access[_-]?token|token|secret|password|key)=)[^&#\s]*/gi,
+      .replace(/([?&#](?:x[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|password|key)=)(?!%5BREDACTED%5D|\[REDACTED\])[^&#\s]*/gi,
         "$1[REDACTED]")
-      .replace(/(["'](?:x[_-]?api[_-]?key|api[_-]?key|authorization|access[_-]?token|secret|password)["']\s*:\s*["'])[^"']*/gi,
-        "$1[REDACTED]")
-      .replace(/https?:\/\/[^\s"'<>]+/gi, (match) => sanitizeDiagnosticUrl(match));
+      .replace(/(["'](?:x[_-]?api[_-]?key|api[_-]?key|proxy[_-]?authorization|authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|token|set[_-]?cookie|cookie|secret|password|credentials?)["']\s*:\s*["'])[^"']*/gi,
+        "$1[REDACTED]");
     if (text.length > maxStringChars) {
       return `${text.slice(0, maxStringChars)}…[TRUNCATED:${text.length}]`;
     }
@@ -97,6 +108,17 @@
         if (current.length > maxArray) result.push(`[TRUNCATED:${current.length}]`);
       } else {
         result = {};
+        if (current instanceof Error || Object.prototype.toString.call(current) === "[object Error]") {
+          if (typeof current.name === "string" && current.name) {
+            result.name = sanitizeDiagnosticString(current.name, secrets, 160);
+          }
+          if (typeof current.message === "string") {
+            result.message = sanitizeDiagnosticString(current.message, secrets, maxStringChars);
+          }
+          if (typeof current.stack === "string" && current.stack) {
+            result.stack = sanitizeDiagnosticString(current.stack, secrets, maxStringChars);
+          }
+        }
         const keys = Object.keys(current).slice(0, maxKeys);
         const headerName = typeof current.name === "string" &&
           isDiagnosticSecretKey(current.name);

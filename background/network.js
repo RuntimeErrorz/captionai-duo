@@ -2,17 +2,21 @@
 "use strict";
 
 const AI_NETWORK_TRACE_HEADER = "X-CaptionAI-Trace";
-const AI_NETWORK_DIAGNOSTIC_TTL_MS = 60000;
+// Exceeds AI_MAX_TOTAL_TIMEOUT_MS (180s) so long-running requests are never
+// evicted from webRequest correlation maps while still in flight.
+const AI_NETWORK_DIAGNOSTIC_TTL_MS = 240000;
 const aiNetworkTraceByRequest = new Map();
 const aiNetworkFailureByTrace = new Map();
 const aiNetworkStoppedTraces = new Map();
+let aiNetworkTraceSeq = 0;
 
 function cleanAiNetworkTraceId(value) {
   return String(value || "").replace(/[^A-Za-z0-9:_.-]/g, "").slice(0, 160);
 }
 
 function aiNetworkAttemptTraceId(requestId, attempt) {
-  return cleanAiNetworkTraceId(`${requestId || "ai"}.${Math.max(1, Number(attempt) || 1)}`);
+  const seq = ++aiNetworkTraceSeq;
+  return cleanAiNetworkTraceId(`${requestId || "ai"}.${Math.max(1, Number(attempt) || 1)}-${seq}`);
 }
 
 function pruneAiNetworkDiagnostics(now) {

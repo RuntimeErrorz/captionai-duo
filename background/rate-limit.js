@@ -162,7 +162,10 @@ function getOrCreateAiRateState(key) {
   return state;
 }
 
-function pumpAiRateQueue(key, state, rpm) {
+function pumpAiRateQueue(key, state, rpmValue) {
+  const rpm = Number.isFinite(Number(rpmValue)) && Number(rpmValue) > 0
+    ? Number(rpmValue) : Number(state.rpm) || 0;
+  state.rpm = rpm;
   if (state.active) {
     if (!state.active.isUrgent && state.queue.some((item) => item.isUrgent)) {
       const preempted = state.active;
@@ -196,16 +199,17 @@ function pumpAiRateQueue(key, state, rpm) {
 
   if (next.signal && next.signal.aborted) {
     next.reject(aiRequestCancelledError());
-    pumpAiRateQueue(key, state, rpm);
+    pumpAiRateQueue(key, state, state.rpm);
     return;
   }
 
-  const waitMs = aiRateWaitMs(state, rpm, Date.now());
+  const effectiveRpm = Number(state.rpm) || rpm;
+  const waitMs = aiRateWaitMs(state, effectiveRpm, Date.now());
 
   if (waitMs <= 0) {
     recordAiRateStart(state, Date.now());
     next.resolve(0);
-    pumpAiRateQueue(key, state, rpm);
+    pumpAiRateQueue(key, state, state.rpm);
     return;
   }
 
@@ -224,7 +228,7 @@ function pumpAiRateQueue(key, state, rpm) {
       if (active.timer != null) clearTimeout(active.timer);
       if (active.cleanupSignal) active.cleanupSignal();
       next.reject(aiRequestCancelledError());
-      pumpAiRateQueue(key, state, rpm);
+      pumpAiRateQueue(key, state, state.rpm);
     }
   };
 
@@ -247,7 +251,7 @@ function pumpAiRateQueue(key, state, rpm) {
       if (active.cleanupSignal) active.cleanupSignal();
       recordAiRateStart(state, Date.now());
       next.resolve(waitMs);
-      pumpAiRateQueue(key, state, rpm);
+      pumpAiRateQueue(key, state, state.rpm);
     }
   }, waitMs);
 }
@@ -274,7 +278,7 @@ function waitForAiRequestSlot(config, signal, isUrgent = false, onRegisterPromot
         if (item.isUrgent) return;
         item.isUrgent = true;
         if (item.activeRef) item.activeRef.isUrgent = true;
-        if (state.queue.includes(item)) pumpAiRateQueue(key, state, rpm);
+        if (state.queue.includes(item)) pumpAiRateQueue(key, state, state.rpm);
       });
     }
     if (signal && typeof signal.addEventListener === "function") {
@@ -357,7 +361,8 @@ function cancelAiForSender(sender, videoId, beforeFocusGeneration, keepRequestId
   const tabId = sender && sender.tab && sender.tab.id;
   const set = aiControllers.get(tabId);
   if (!set) return;
-  const cutoff = beforeFocusGeneration == null || beforeFocusGeneration === ""
+  const cutoff = beforeFocusGeneration == null || beforeFocusGeneration === "" ||
+    typeof beforeFocusGeneration === "boolean"
     ? NaN : Number(beforeFocusGeneration);
   const keep = new Set(Array.isArray(keepRequestIds)
     ? keepRequestIds.slice(0, AI_MAX_KEEP_REQUEST_IDS).filter((id) => typeof id === "string" && id) : []);

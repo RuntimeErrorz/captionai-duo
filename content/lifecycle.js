@@ -24,7 +24,6 @@ function teardownAll(reason) {
     captionSession.semanticGroupToBatch = [];
     captionSession.cueTrackKind = "";
     captionSession.cueSourceLang = "";
-    captionSession.cueTrackId = "";
     captionSession.cueTrackSignature = "";
     captionSession.duplicateCueEvents = 0;
     captionSession.lastDebugCueIdx = -1;
@@ -37,11 +36,6 @@ function teardownAll(reason) {
     clearManualTranslationCues(false);
   } else {
     captionSession.translationCueList = null;
-    captionSession.translationCueVideoId = "";
-    captionSession.translationCueTrackKind = "";
-    captionSession.translationCueSourceLang = "";
-    captionSession.translationCueTrackId = "";
-    captionSession.translationCueSignature = "";
   }
   stopCueRecovery();
 }
@@ -58,6 +52,7 @@ function applyStateToDom(sendConfiguration) {
 }
 
 function onNav() {
+  if (typeof settingsLoaded === "boolean" && !settingsLoaded) return;
   const nextVideoId = videoIdFromLocation();
   // A cold YouTube load emits yt-navigate-finish after the content runtime has
   // already booted for that exact video. Treat it as player readiness, not a
@@ -78,13 +73,15 @@ function onNav() {
     }
     return;
   }
+  // Teardown while currentVideoId still identifies the outgoing video so
+  // remote cancellation targets the old session.
+  teardownAll("navigation");
   captionSession.currentVideoId = nextVideoId;
   captionSession.weEnabledCC = false;        // fresh video — re-evaluate caption state
-  teardownAll("navigation");
   emitCaptionStateTransition("content-lifecycle", "navigation", {
     videoId: captionSession.currentVideoId || ""
   });
-  if (settings.enabled) {
+  if (settings.enabled && captionSession.currentVideoId) {
     ensureOverlay();
     emitDebug("cue-navigation", { videoId: captionSession.currentVideoId || "" });
     sendConfig("navigation"); // ask inject.js for cues on the new video
@@ -161,6 +158,7 @@ if (document.fonts && typeof document.fonts.addEventListener === "function") {
 
 // ---- boot ----------------------------------------------------------------
 loadSettings().then(() => {
+  captionSession.currentVideoId = videoIdFromLocation();
   emitCaptionStateTransition("content-lifecycle", "booted", {
     enabled: !!settings.enabled,
     readyState: document.readyState
@@ -172,6 +170,8 @@ loadSettings().then(() => {
   });
   applyStateToDom(true);
   initializePlayerToggle();
-  syncCaptions("boot");      // auto-enable YouTube CC so subtitles show on load
-  scheduleCueRecovery(INITIAL_CUE_RECOVERY_MS);
+  if (captionSession.currentVideoId) {
+    syncCaptions("boot");      // auto-enable YouTube CC so subtitles show on load
+    scheduleCueRecovery(INITIAL_CUE_RECOVERY_MS);
+  }
 });

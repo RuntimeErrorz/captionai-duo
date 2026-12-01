@@ -129,7 +129,7 @@ function hashFnv1aParts(parts) {
   return hash >>> 0;
 }
 function cueTrackFingerprint(videoId, trackKind, sourceLang, trackId, cues) {
-  const parts = [videoId, settings.targetLang, trackKind, sourceLang, trackId, cues.length];
+  const parts = [videoId, trackKind, sourceLang, trackId, cues.length];
   for (const cue of cues) {
     parts.push(cue.start, cue.dur, cue.text);
     for (const part of Array.isArray(cue.parts) ? cue.parts : []) {
@@ -185,31 +185,61 @@ function aiResponseWithBufferedProgress(request, response, state) {
   const cursor = state && Number.isInteger(Number(state.cursor))
     ? Number(state.cursor)
     : Number(request && request.requestStart);
-  const requestEnd = Math.min(
-    Number(request && request.requestEnd),
-    Number.isInteger(request && request.limitEnd) ? request.limitEnd : Number(request && request.requestEnd)
+  const fullRequestEnd = Number(request && request.requestEnd);
+  const primaryEnd = Math.min(
+    fullRequestEnd,
+    Number.isInteger(request && request.limitEnd) ? request.limitEnd : fullRequestEnd
   );
-  const limitEnd = Number.isInteger(request && request.limitEnd) ? request.limitEnd : requestEnd;
+  const limitEnd = Number.isInteger(request && request.limitEnd) ? request.limitEnd : primaryEnd;
   const byId = new Map();
   for (const item of buffered) {
     const id = Number(item && item.id);
-    if (Number.isInteger(id) && (!Number.isInteger(cursor) || id >= cursor) &&
-        (!Number.isInteger(requestEnd) || id <= requestEnd) && !byId.has(id)) {
+    if (Number.isInteger(id) && (!Number.isInteger(fullRequestEnd) || id <= fullRequestEnd) && !byId.has(id)) {
       byId.set(id, item);
     }
   }
   if (!byId.size) return response;
-  const translations = Array.from(byId.values()).sort((a, b) => Number(a.id) - Number(b.id));
-  if (Number.isInteger(cursor) && Number.isInteger(requestEnd) &&
-      typeof YTDS_SHARED.monotonicSemanticCommitPlan === "function") {
+  const allTranslations = Array.from(byId.values()).sort((a, b) => Number(a.id) - Number(b.id));
+  const primaryCandidate = allTranslations.filter((item) =>
+    !Number.isInteger(primaryEnd) || Number(item.id) <= primaryEnd
+  );
+  // Keep whole units reaching cursor (including members < cursor) so
+  // monotonicSemanticCommitPlan can reject units that straddle cursor.
+  const primaryInput = Number.isInteger(cursor)
+    ? aiAlignedRecoveryInput(primaryCandidate, cursor) : primaryCandidate;
+  let primaryCommittable = false;
+  if (primaryInput.length && Number.isInteger(cursor) && Number.isInteger(primaryEnd) &&
+      cursor <= primaryEnd && typeof YTDS_SHARED.monotonicSemanticCommitPlan === "function") {
     const commitFloor = state && Number.isInteger(state.commitFloor) ? state.commitFloor : cursor;
     const guard = Number(request && request.effectiveGuardItems) || 0;
     const plan = YTDS_SHARED.monotonicSemanticCommitPlan(
-      aiAlignedRecoveryInput(translations, cursor), cursor, requestEnd, limitEnd,
+      primaryInput, cursor, primaryEnd, limitEnd,
       guard, commitFloor, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS
     );
-    if (!plan.units.length) return response;
+    primaryCommittable = plan.units.length > 0;
+  } else if (primaryInput.length && (!Number.isInteger(cursor) || cursor <= primaryEnd)) {
+    primaryCommittable = true;
   }
+  const hasCommittableSpan = Array.isArray(request && request.spanRegions) &&
+    request.spanRegions.some((span) => {
+      const spanState = semanticCommitState(span.regionIndex);
+      if (!spanState || spanState.cursor !== span.start) return false;
+      const slice = allTranslations.filter((item) => {
+        const id = Number(item.id);
+        return id >= span.start && id <= span.end;
+      });
+      if (!slice.length) return false;
+      if (typeof YTDS_SHARED.monotonicSemanticCommitPlan !== "function") return true;
+      const spanGuard = YTDS_SHARED.semanticEffectiveGuardItems(
+        span.end - span.start + 1, SEMANTIC_COMMIT_GUARD_ITEMS
+      );
+      const spanPlan = YTDS_SHARED.monotonicSemanticCommitPlan(
+        slice, span.start, span.end, span.regionEnd,
+        spanGuard, spanState.commitFloor, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS
+      );
+      return spanPlan.units.length > 0;
+    });
+  if (!primaryCommittable && !hasCommittableSpan) return response;
   return {
     ...(response && typeof response === "object" ? response : {}),
     ...(response && response.error !== undefined ? { error: response.error } : {}),
@@ -217,7 +247,7 @@ function aiResponseWithBufferedProgress(request, response, state) {
     ...(response && response.providerCode !== undefined ? { providerCode: response.providerCode } : {}),
     ...(response && response.streamError !== undefined ? { streamError: response.streamError } : {}),
     ok: true,
-    translations,
+    translations: allTranslations,
     partial: true
   };
 }
@@ -448,11 +478,7 @@ function handleAiTranslationProgress(msg) {
   if (!state || state.cursor < request.requestStart || state.cursor > request.requestEnd) return false;
   // Whole units that reach the cursor, with any members before it, so the
   // commit plan sees where each unit really starts.
-  const reaching = new Set(request.progressTranslations
-    .filter((item) => Number(item && item.id) >= state.cursor && item.unitId)
-    .map((item) => String(item.unitId)));
-  const pending = request.progressTranslations.filter((item) =>
-    Number(item && item.id) >= state.cursor || (item && item.unitId && reaching.has(String(item.unitId))));
+  const pending = aiAlignedRecoveryInput(request.progressTranslations, state.cursor);
   const previousCursor = state.cursor;
   let nextCursor = commitSemanticResponsePrefix(
     request.regionIndex, previousCursor, Math.min(request.requestEnd, request.limitEnd),
@@ -546,13 +572,22 @@ function pumpAiCommitRegion(regionIndex, urgent, requestOptions) {
   const limitEnd = state.limitEnd;
   const targetTailItems = aiUrgentTargetTailItems();
   const maxRequestItems = aiMaxRequestItems();
-  const guardItems = SEMANTIC_COMMIT_GUARD_ITEMS;
+  const configuredItems = aiConfiguredRequestItems();
+  // When a response had model deferrals, honor the shrunk window on the next
+  // request instead of immediately overriding it back to configuredItems/304.
+  const shrunk = !!state.deferralShrunk && !state.recoveryWindowItems &&
+    Number.isFinite(Number(state.windowItems)) && Number(state.windowItems) > 0;
+  const urgentItems = shrunk ? Math.min(configuredItems, Number(state.windowItems)) : configuredItems;
+  const prefetchItems = shrunk
+    ? Math.min(Number(state.windowItems), aiPrefetchWindowItems(targetTailItems))
+    : aiPrefetchWindowItems(targetTailItems);
+  const guardItems = Math.max(SEMANTIC_COMMIT_GUARD_ITEMS, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS);
   const plan = YTDS_SHARED.semanticCommitWindowPlan({
     state, urgent, requestStart, limitEnd,
     guardItems, minRunwayItems: SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS, maxRequestItems, targetTailItems,
-    urgentWindowItems: aiConfiguredRequestItems(),
-    urgentRequestItems: aiConfiguredRequestItems(),
-    acceleratedPrefetchItems: aiPrefetchWindowItems(targetTailItems)
+    urgentWindowItems: urgentItems,
+    urgentRequestItems: urgentItems,
+    acceleratedPrefetchItems: prefetchItems
   });
   const requestUrgent = plan.requestUrgent;
   const inflightKey = `dsb:${regionIndex}`;
@@ -698,14 +733,15 @@ function aiRequestBatch(gIdx, _includePredecessor = true, urgent = false, reques
   }
   const currentMissing = !captionSession.transCache.has(groupKey(gIdx));
   const targetTailItems = aiUrgentTargetTailItems();
+  const commitRunway = Math.max(SEMANTIC_COMMIT_GUARD_ITEMS, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS);
   const urgentRequestItems = Math.max(
     aiConfiguredRequestItems(),
-    targetTailItems + SEMANTIC_COMMIT_GUARD_ITEMS
+    targetTailItems + commitRunway
   );
   const maxRequestItems = aiMaxRequestItems();
   const randomAccessDistance = (urgent
     ? Math.min(maxRequestItems, urgentRequestItems) : maxRequestItems) -
-    SEMANTIC_COMMIT_GUARD_ITEMS;
+    commitRunway;
   const shouldReseed = YTDS_SHARED.shouldReseedSemanticCommitState(
     currentMissing, gIdx, state, randomAccessDistance, urgent, captionSession.activeGroupIdx >= 0
   );

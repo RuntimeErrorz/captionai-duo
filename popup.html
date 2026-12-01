@@ -20,7 +20,7 @@
 
   <main class="ctrl">
     <!-- ============================ 翻译 ============================ -->
-    <section class="card console-section caption-track-section" id="panel-caption-tracks"
+    <section class="card caption-track-section" id="panel-caption-tracks"
              data-workspace-panel="translation">
       <h2 class="card-title" data-i18n="secCaptionTracks">字幕轨道</h2>
       <div class="compact-grid grid-2">
@@ -45,12 +45,12 @@
          data-i18n="captionTrackLoading">正在读取当前视频字幕轨…</p>
     </section>
 
-    <section class="card console-section" id="panel-translation"
+    <section class="card" id="panel-translation"
              data-workspace-panel="translation">
       <h2 class="card-title" data-i18n="secModelConfig">模型配置</h2>
 
       <div id="aiSettings" class="ai-settings">
-        <div class="ai-profile-field">
+        <div>
           <div class="ai-profile-switch-row">
             <div id="aiProfileSelect" class="ai-profile-select">
               <button id="aiProfileSelectButton" class="ai-profile-select-trigger"
@@ -161,7 +161,7 @@
     </section>
 
     <!-- ============================ Token usage ============================ -->
-    <section class="card console-section" id="panel-token-usage"
+    <section class="card" id="panel-token-usage"
              data-workspace-panel="tools" hidden>
       <div class="card-head token-head">
         <h2 class="card-title" data-i18n="secTokenUsage">Token 用量</h2>
@@ -185,7 +185,7 @@
     </section>
 
     <!-- ============================ 诊断日志 ============================ -->
-    <section class="card console-section" id="panel-debug"
+    <section class="card" id="panel-debug"
              data-workspace-panel="tools" hidden>
       <div class="card-head">
         <h2 class="card-title" data-i18n="secDebug">诊断日志</h2>
@@ -202,7 +202,7 @@
     </section>
 
     <!-- ============================ 字幕外观 ============================ -->
-    <section class="card console-section" id="panel-display"
+    <section class="card" id="panel-display"
              data-workspace-panel="display" hidden>
       <h2 class="card-title" data-i18n="secSubtitleAppearance">字幕外观</h2>
 
@@ -276,7 +276,7 @@
           </div>
         </div>
 
-        <div class="compact-grid grid-3 range-grid appearance-grid">
+        <div class="compact-grid range-grid appearance-grid">
           <div class="field">
             <label for="lineBgOpacity"><span data-i18n="bgOpacity">背景不透明度</span> <b id="lineBgOpacityV">60%</b></label>
             <input type="range" id="lineBgOpacity" min="0" max="1" step="0.05" />
@@ -294,7 +294,7 @@
     </section>
 
     <!-- ============================ 导出 ============================ -->
-    <section class="card console-section" id="panel-export"
+    <section class="card" id="panel-export"
              data-workspace-panel="tools" hidden>
       <h2 class="card-title" data-i18n="secExport">导出字幕</h2>
 

@@ -6,18 +6,28 @@
   if (!internal) throw new Error("CaptionAI shared modules loaded out of order");
 
   function causalCueGroups(cues) {
-    return cues.map((cue, index) => ({
-      startIdx: index,
-      endIdx: index,
-      text: cue.text,
-      start: cue.start,
-      end: cue.end,
-      lastOff: cue.lastOff,
-      dur: cue.dur,
-      pauseAfterMs: cue.pauseAfterMs,
-      softAfter: cue.softAfter,
-      hardAfter: cue.hardAfter
-    }));
+    return cues.map((cue, index) => {
+      const idx = Number.isInteger(cue && cue.sourceCueIndex) ? cue.sourceCueIndex : index;
+      return {
+        startIdx: idx,
+        endIdx: idx,
+        text: cue.text,
+        start: cue.start,
+        end: cue.end,
+        lastOff: cue.lastOff,
+        dur: cue.dur,
+        pauseAfterMs: cue.pauseAfterMs,
+        softAfter: cue.softAfter,
+        hardAfter: cue.hardAfter
+      };
+    });
+  }
+
+  function extractSseData(block) {
+    return block.split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).replace(/^ /, ""))
+      .join("\n");
   }
 
   function aiSseEvents(value, flush) {
@@ -31,18 +41,12 @@
       if (!boundary) break;
       const block = input.slice(cursor, boundary.index);
       cursor = boundary.index + boundary[0].length;
-      const data = block.split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).replace(/^ /, ""))
-        .join("\n");
+      const data = extractSseData(block);
       if (data) events.push(data);
     }
     let rest = input.slice(cursor);
     if (flush && rest.trim()) {
-      const data = rest.split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).replace(/^ /, ""))
-        .join("\n");
+      const data = extractSseData(rest);
       if (data) events.push(data);
       rest = "";
     }

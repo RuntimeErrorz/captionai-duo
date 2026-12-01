@@ -24,7 +24,7 @@
   function isYoutubePageUrl(href) {
     try {
       const u = new URL(href);
-      return u.protocol === "https:" &&
+      return u.protocol === "https:" && !u.port &&
         (u.hostname === "www.youtube.com" || u.hostname === "youtube.com");
     } catch (_e) {
       return false;
@@ -48,7 +48,7 @@
   function isAllowedTimedtextUrl(value) {
     try {
       const u = new URL(value, "https://www.youtube.com/");
-      return u.protocol === "https:" &&
+      return u.protocol === "https:" && !u.port &&
         (u.hostname === "www.youtube.com" || u.hostname === "youtube.com") &&
         u.pathname === "/api/timedtext";
     } catch (_e) {

@@ -10,12 +10,13 @@ function aiLookaheadItems() {
   return Math.max(0, Math.floor(Number(batches) || 0)) * AI_LOOKAHEAD_ITEMS_PER_BATCH;
 }
 
-// How far a region's commit lane should run: the visible target, or the
-// playback lookahead when that reaches further.
+// How far a region's commit lane should run: the visible target, urgent
+// demand, or playback lookahead when that reaches further.
 function aiCommitHorizon(state) {
   if (!state) return -1;
   const lookahead = Number.isInteger(state.lookaheadThrough) ? state.lookaheadThrough : -1;
-  return Math.max(Number(state.targetThrough), lookahead);
+  const urgent = Number.isInteger(state.urgentTarget) ? state.urgentTarget : -1;
+  return Math.max(Number(state.targetThrough), lookahead, urgent);
 }
 
 function aiCommitPending(state) {
@@ -139,12 +140,14 @@ function aiSpanningRequestFor(regionIndex, cursor) {
   return null;
 }
 
-// Hand each spanned region its own slice of an accepted response, as a
-// finished speculative response waiting at that region's cursor.
+// Commit each spanned region's own slice directly into its commit lane and
+// persistent ledger, even when the spanned region lies beyond the current
+// lookahead horizon so paid-for translations are never trapped or lost on seek.
 function distributeAiSpanResponse(request, resp) {
   if (!request || !Array.isArray(request.spanRegions) || !request.spanRegions.length ||
       !resp || !resp.ok || !Array.isArray(resp.translations)) return;
   const sessionToken = captureCaptionSession();
+  let committedAny = false;
   for (const span of request.spanRegions) {
     const state = semanticCommitState(span.regionIndex);
     if (!state || state.cursor !== span.start) continue;
@@ -155,19 +158,30 @@ function distributeAiSpanResponse(request, resp) {
     if (!translations.length) continue;
     const spanItems = span.end - span.start + 1;
     const spanGuard = YTDS_SHARED.semanticEffectiveGuardItems(spanItems, SEMANTIC_COMMIT_GUARD_ITEMS);
-    storeAiPrefetchCandidate(state, {
-      ...request,
-      prefetch: true, urgent: false, spanRegions: [],
-      regionIndex: span.regionIndex,
-      requestStart: span.start, requestEnd: span.end,
-      itemCount: spanItems, targetAwareItems: spanItems,
-      effectiveGuardItems: spanGuard,
-      commitFloor: span.start, limitEnd: span.regionEnd,
-      progressTranslations: [], progressRecoveryTranslations: []
-    }, { ...resp, translations });
+    const nextCursor = commitSemanticResponsePrefix(
+      span.regionIndex, span.start, span.end, state.commitFloor, span.regionEnd,
+      translations, spanGuard, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS
+    );
+    if (Number.isInteger(nextCursor) && nextCursor > span.start) {
+      YTDS_SHARED.commitStateAdvance(state, nextCursor, aiConfiguredRequestItems());
+      if (typeof aiSkipCommittedBlock === "function") aiSkipCommittedBlock(span.regionIndex, state);
+      if (typeof reconcileAiPrefetchCandidates === "function") {
+        reconcileAiPrefetchCandidates(state, state.cursor);
+      }
+      captionSession.semanticExhaustedRegions.delete(span.regionIndex);
+      if (captionSession.semanticVisibleErrors) {
+        captionSession.semanticVisibleErrors.delete(span.regionIndex);
+      }
+      committedAny = true;
+    }
     const targetRegion = span.regionIndex;
-    queueMicrotask(() => {
-      if (isCaptionSessionCurrent(sessionToken)) pumpAiCommitRegion(targetRegion, false);
-    });
+    if (aiCommitPending(state)) {
+      queueMicrotask(() => {
+        if (isCaptionSessionCurrent(sessionToken)) pumpAiCommitRegion(targetRegion, false);
+      });
+    }
+  }
+  if (committedAny && typeof repaintActiveAiTranslation === "function") {
+    repaintActiveAiTranslation();
   }
 }

@@ -115,8 +115,8 @@ function parseTranslateBatch(msg, sender) {
   const items = cleanBatchItems(msg.items);
   const targetLang = cleanTargetLang(msg.targetLang);
   const sourceLang = cleanSourceLang(msg.sourceLang);
-  const contextBefore = cleanContext(msg.contextBefore, AI_CONTEXT_MAX_ITEMS, "past");
-  const contextAfter = cleanContext(msg.contextAfter, AI_CONTEXT_MAX_ITEMS, "future");
+  const contextBefore = cleanContext(msg.contextBefore, AI_CONTEXT_MAX_ITEMS);
+  const contextAfter = cleanContext(msg.contextAfter, AI_CONTEXT_MAX_ITEMS);
   const requestId = String(msg.requestId || "");
   if (!items || !targetLang || contextBefore == null || contextAfter == null ||
       !AI_REQUEST_ID_PATTERN.test(requestId) ||
@@ -270,13 +270,12 @@ function handleTranslateBatch(msg, sender, sendResponse) {
     return false;
   }
   const controller = new AbortController();
-  let promoted = !!batch.urgent;
-  let promoteObserver = null;
+  const promoteObservers = new Set();
   const unregisterController = registerAiController(
     sender, msg.videoId, controller, batch.focusGeneration, batch.requestId, batch.urgent,
     () => {
-      promoted = true;
-      if (typeof promoteObserver === "function") promoteObserver();
+      batch.urgent = true;
+      for (const fn of promoteObservers) fn();
     }
   );
   const batchStarted = Date.now();
@@ -292,8 +291,9 @@ function handleTranslateBatch(msg, sender, sendResponse) {
       bypassCache: !!msg.bypassCache,
       commitGuardLocal: batch.commitGuardLocal,
       onRegisterPromote: (fn) => {
-        promoteObserver = fn;
-        if (promoted && typeof fn === "function") fn();
+        if (typeof fn !== "function") return;
+        promoteObservers.add(fn);
+        if (batch.urgent) fn();
       },
       onProgress: (translations) => sendTranslationBatchProgress(sender, {
         type: "translationBatchProgress",

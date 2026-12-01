@@ -92,9 +92,9 @@
     try {
       const url = new URL(String(value || ""), location.href);
       const host = url.hostname.toLowerCase();
-      return url.protocol === "https:" &&
-        (host === "youtube.com" || host.endsWith(".youtube.com")) &&
-        url.pathname.startsWith(TIMEDTEXT_MARK);
+      return url.protocol === "https:" && !url.port &&
+        (host === "www.youtube.com" || host === "youtube.com") &&
+        url.pathname === TIMEDTEXT_MARK;
     } catch (_e) { return false; }
   }
 
@@ -206,7 +206,8 @@
 
   function playerTrackOptions(raw, language, kind) {
     const options = { languageCode: language, kind: kind === "asr" ? "asr" : "" };
-    const vssId = safeIdPart(raw && raw.vssId);
+    const rawVssId = String(raw && raw.vssId || "").trim();
+    const vssId = /^[A-Za-z0-9._-]{1,60}$/.test(rawVssId) ? rawVssId : "";
     const trackName = String(raw && raw.trackName || "").replace(/\s+/g, " ").trim().slice(0, 120);
     if (vssId) options.vssId = vssId;
     if (trackName) options.trackName = trackName;
@@ -272,6 +273,13 @@
     return out;
   }
 
+  function parseTrackIndex(value) {
+    if (value == null || typeof value === "boolean") return NaN;
+    if (typeof value === "string" && value.trim() === "") return NaN;
+    const index = Number(value);
+    return Number.isInteger(index) ? index : NaN;
+  }
+
   function preferredRawTrackIndex(response, rawTracks, allTracks) {
     const renderer = captionTrackRenderer(response);
 
@@ -282,7 +290,7 @@
     // 2. Original audio track's assigned default caption (for multi-audio / AI-dubbed videos)
     const origAudio = originalAudioTrack(response);
     if (origAudio) {
-      const origIndex = Number(origAudio.defaultCaptionTrackIndex != null
+      const origIndex = parseTrackIndex(origAudio.defaultCaptionTrackIndex != null
         ? origAudio.defaultCaptionTrackIndex
         : (Array.isArray(origAudio.captionTrackIndices) ? origAudio.captionTrackIndices[0] : null));
       if (Number.isInteger(origIndex) && origIndex >= 0 && origIndex < allTracks.length) {
@@ -313,7 +321,7 @@
     // 4. Default audio track's caption track indices across any audio track
     for (const audio of Array.isArray(renderer && renderer.audioTracks) ? renderer.audioTracks : []) {
       if (!audio || typeof audio !== "object") continue;
-      const index = Number(audio.defaultCaptionTrackIndex != null
+      const index = parseTrackIndex(audio.defaultCaptionTrackIndex != null
         ? audio.defaultCaptionTrackIndex
         : (Array.isArray(audio.captionTrackIndices) ? audio.captionTrackIndices[0] : null));
       if (Number.isInteger(index) && index >= 0 && index < allTracks.length) {
@@ -331,7 +339,7 @@
 
     // 7. Regional viewer recommendation from YouTube (defaultCaptionTrackIndex)
     // Only used as a last resort when the video declares no audio language
-    const defaultIndex = Number(renderer && renderer.defaultCaptionTrackIndex);
+    const defaultIndex = parseTrackIndex(renderer && renderer.defaultCaptionTrackIndex);
     if (Number.isInteger(defaultIndex) && defaultIndex >= 0 && defaultIndex < allTracks.length) {
       const filteredIndex = rawTracks.indexOf(allTracks[defaultIndex]);
       if (filteredIndex >= 0) return filteredIndex;

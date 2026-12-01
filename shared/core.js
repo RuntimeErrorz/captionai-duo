@@ -132,8 +132,11 @@
 
   // API bases may include a compatibility prefix such as /v1. Remote endpoints
   // must use HTTPS; plain HTTP is accepted only for local model servers.
+  // Returns "" for empty or invalid values; callers apply AI_DEFAULT_BASE_URL
+  // explicitly when resolving defaults.
   function normalizeAiBaseUrl(value) {
-    const raw = String(value || "").trim() || AI_DEFAULT_BASE_URL;
+    const raw = String(value == null ? "" : value).trim();
+    if (!raw) return "";
     try {
       const url = new URL(raw);
       if (url.username || url.password || url.search || url.hash) return "";
@@ -178,8 +181,9 @@
 
   function aiCredentialScope(baseUrlValue) {
     const baseUrl = normalizeAiBaseUrl(baseUrlValue);
+    if (!baseUrl) return "";
     if (aiEndpointKind(baseUrl) === "deepseek") return "deepseek";
-    return baseUrl ? `custom:${baseUrl}` : "";
+    return `custom:${baseUrl}`;
   }
 
   function aiRequestProfileScope(baseUrlValue, modelValue) {
@@ -189,7 +193,7 @@
   }
 
   function aiExtraBodyError(code, key) {
-    return { ok: false, value: {}, canonical: "{}", error: code, key: key || "" };
+    return { ok: false, value: Object.create(null), canonical: "{}", error: code, key: key || "" };
   }
 
   // Parse untrusted user JSON into a null-prototype, deterministically ordered
@@ -199,7 +203,7 @@
     let parsed = value;
     if (typeof value === "string") {
       const source = value.trim();
-      if (!source) return { ok: true, value: {}, canonical: "{}", error: "", key: "" };
+      if (!source) return { ok: true, value: Object.create(null), canonical: "{}", error: "", key: "" };
       if (source.length > AI_EXTRA_BODY_MAX_CHARS) return aiExtraBodyError("tooLarge");
       try { parsed = JSON.parse(source); }
       catch (_e) { return aiExtraBodyError("invalidJson"); }
@@ -271,7 +275,10 @@
     if (!code) {
       const netText = String(root.netError || root.networkError || "");
       const match = netText.match(/\b(?:net::)?ERR_[A-Z0-9_]+\b/i);
-      if (match) code = match[0].startsWith("net::") ? match[0] : `net::${match[0]}`;
+      if (match) {
+        const bare = match[0].replace(/^net::/i, "").toUpperCase();
+        code = `net::${bare}`;
+      }
     }
     if (!code && root.connectTimeout) code = "AI_CONNECT_TIMEOUT";
     if (!code && root.timeout) code = "AI_TIMEOUT";
@@ -319,12 +326,6 @@
     return String(safe).replace(/[\r\n]+/g, " ").trim();
   }
 
-  function nonNegativeTokenCount(value) {
-    const count = Number(value);
-    return Number.isFinite(count) ? Math.max(0, Math.round(count)) : 0;
-  }
-
-  // Normalize OpenAI/DeepSeek/Gemini usage shapes without estimating missing
   const AI_MAX_OUTPUT_TOKENS = 16384;
   const AI_DEFAULT_OUTPUT_TOKENS = 2048;
   const AI_CONTEXT_ITEM_OVERHEAD_CHARS = 32;
@@ -337,6 +338,20 @@
     return Number.isFinite(num) ? num : NaN;
   }
 
+  function nonNegativeTokenCount(value) {
+    const count = parseFiniteNumber(value);
+    return Number.isFinite(count) ? Math.max(0, Math.round(count)) : 0;
+  }
+
+  function firstTokenCount(...candidates) {
+    for (const candidate of candidates) {
+      const count = parseFiniteNumber(candidate);
+      if (Number.isFinite(count)) return Math.max(0, Math.round(count));
+    }
+    return 0;
+  }
+
+  // Normalize OpenAI/DeepSeek/Gemini usage shapes without estimating missing
   // values. A null result means that the endpoint did not report token usage.
   function normalizeAiTokenUsage(value) {
     const root = value && typeof value === "object" ? value : null;
@@ -348,44 +363,30 @@
       "promptTokenCount", "candidatesTokenCount", "totalTokenCount"
     ].some((key) => Number.isFinite(parseFiniteNumber(usage[key])));
     if (!hasReportedCount) return null;
-    const promptTokens = nonNegativeTokenCount(
-      usage.prompt_tokens != null ? usage.prompt_tokens
-        : usage.input_tokens != null ? usage.input_tokens
-        : usage.total_input_tokens != null ? usage.total_input_tokens
-        : usage.promptTokenCount
+    const promptTokens = firstTokenCount(
+      usage.prompt_tokens, usage.input_tokens, usage.total_input_tokens, usage.promptTokenCount
     );
-    const completionTokens = nonNegativeTokenCount(
-      usage.completion_tokens != null ? usage.completion_tokens
-        : usage.output_tokens != null ? usage.output_tokens
-        : usage.total_output_tokens != null ? usage.total_output_tokens
-        : usage.candidatesTokenCount
+    const completionTokens = firstTokenCount(
+      usage.completion_tokens, usage.output_tokens, usage.total_output_tokens, usage.candidatesTokenCount
     );
-    const totalTokens = nonNegativeTokenCount(
-      usage.total_tokens != null ? usage.total_tokens
-        : usage.totalTokenCount != null ? usage.totalTokenCount
-        : promptTokens + completionTokens
+    const totalTokens = firstTokenCount(
+      usage.total_tokens, usage.totalTokenCount, promptTokens + completionTokens
     );
     const promptDetails = usage.prompt_tokens_details &&
       typeof usage.prompt_tokens_details === "object" ? usage.prompt_tokens_details : {};
     const completionDetails = usage.completion_tokens_details &&
       typeof usage.completion_tokens_details === "object" ? usage.completion_tokens_details : {};
-    const cacheHitTokens = nonNegativeTokenCount(
-      usage.prompt_cache_hit_tokens != null
-        ? usage.prompt_cache_hit_tokens
-        : promptDetails.cached_tokens != null ? promptDetails.cached_tokens
-        : usage.cachedContentTokenCount != null ? usage.cachedContentTokenCount
-        : usage.total_cached_tokens
+    const cacheHitTokens = firstTokenCount(
+      usage.prompt_cache_hit_tokens, promptDetails.cached_tokens,
+      usage.cachedContentTokenCount, usage.total_cached_tokens
     );
-    const explicitMiss = usage.prompt_cache_miss_tokens;
-    const cacheMissTokens = explicitMiss != null
-      ? nonNegativeTokenCount(explicitMiss)
+    const explicitMiss = parseFiniteNumber(usage.prompt_cache_miss_tokens);
+    const cacheMissTokens = Number.isFinite(explicitMiss)
+      ? Math.max(0, Math.round(explicitMiss))
       : Math.max(0, promptTokens - cacheHitTokens);
-    const reasoningTokens = nonNegativeTokenCount(
-      completionDetails.reasoning_tokens != null
-        ? completionDetails.reasoning_tokens
-        : usage.reasoning_tokens != null ? usage.reasoning_tokens
-        : usage.thoughtsTokenCount != null ? usage.thoughtsTokenCount
-        : usage.total_thought_tokens
+    const reasoningTokens = firstTokenCount(
+      completionDetails.reasoning_tokens, usage.reasoning_tokens,
+      usage.thoughtsTokenCount, usage.total_thought_tokens
     );
     return {
       promptTokens,
@@ -432,24 +433,19 @@
     );
     const resolvedTemperature = parseFiniteNumber(temperature);
     const body = {
-      messages: Array.isArray(messages) ? messages : [],
       ...(endpointKind === "deepseek" ? {
         ...(!options.jsonLines ? { response_format: { type: "json_object" } } : {})
       } : {}),
       stream_options: { include_usage: true },
-      max_tokens: resolvedMaxTokens,
-      model: String(config.model || "").trim(),
       ...(!usesThinking ? {
         temperature: Number.isFinite(resolvedTemperature) ? resolvedTemperature : 0.2
-      } : {}),
-      stream: true
+      } : {})
     };
     if (parsedExtra.ok) {
       for (const [key, value] of Object.entries(parsedExtra.value)) body[key] = value;
     }
-    // Reassert the protected transport/contract values after the merge even
-    // though the parser rejects them. This keeps direct programmatic callers
-    // safe if validation rules evolve independently.
+    // Set protected transport/contract fields last so direct programmatic
+    // callers remain safe even if validation rules evolve independently.
     body.messages = Array.isArray(messages) ? messages : [];
     body.max_tokens = resolvedMaxTokens;
     body.model = String(config.model || "").trim();
@@ -514,12 +510,6 @@
     return Math.max(1, Math.min(AI_MAX_CONCURRENCY, Math.round(chosen)));
   }
 
-  // Minimum spacing between request starts, with a 5% safety margin.
-  function aiMinRequestIntervalMs(rpmValue) {
-    const rpm = normalizeAiRateLimitRpm(rpmValue, 0);
-    return rpm > 0 ? Math.ceil((60000 / rpm) * 1.05) : 0;
-  }
-
   function normalizeAiContextCount(value, fallbackValue) {
     const count = parseFiniteNumber(value);
     const parsedFallback = parseFiniteNumber(fallbackValue);
@@ -545,7 +535,7 @@
       if (!key || (key.length >= 4 && current.includes(key))) continue;
       const previous = out[out.length - 1];
       const previousKey = previous && normalizedContextText(previous.text);
-      if (previousKey === key || (previousKey && previousKey.includes(key))) continue;
+      if (previousKey === key || (key.length >= 4 && previousKey && previousKey.includes(key))) continue;
       // Rolling ASR cues commonly grow by repeating the preceding text and
       // appending new words. Keep the newer, more informative form once.
       if (previousKey && key.length >= 4 && key.includes(previousKey)) {
@@ -611,9 +601,9 @@
   }
 
   Object.assign(internal, {
+    __parseFiniteNumber: parseFiniteNumber,
     normalizeAiRateLimitRpm,
     normalizeAiMaxConcurrency,
-    aiMinRequestIntervalMs,
     aiHostPermissionPattern,
     TARGET_LANGS, AI_DEFAULT_BASE_URL, AI_DEFAULT_MODEL, AI_PROMPT_CACHE_VERSION, DEFAULTS, FONT_STACKS,
     normalizeTargetLang,

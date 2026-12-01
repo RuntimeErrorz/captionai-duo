@@ -24,21 +24,26 @@ function onInjectMessage(evt) {
   const d = evt.data;
   if (!d || d.source !== "ytds-inject") return;
   if (d.type === "caption-tracks") {
-    if (d.videoId !== captionSession.currentVideoId) return;
-    const tracks = Array.isArray(d.tracks) ? d.tracks.map(normalizeCaptionTrack).filter(Boolean) : [];
+    if (!captionSession.currentVideoId || d.videoId !== captionSession.currentVideoId) return;
+    const tracks = Array.isArray(d.tracks)
+      ? d.tracks.slice(0, 100).map(normalizeCaptionTrack).filter(Boolean) : [];
     captionSession.availableCaptionTracks = tracks;
     const preferred = normalizeCaptionTrackSelection(d.preferredTrackId);
     captionSession.preferredCaptionTrackId = tracks.some((track) => track.id === preferred)
       ? preferred : tracks.length === 1 ? tracks[0].id : "";
-    const reported = normalizeCaptionTrackSelection(d.selectedTrackId);
-    if (reported === "auto" || tracks.some((track) => track.id === reported)) {
-      captionSession.selectedCaptionTrackId = reported;
-    }
-    const reportedTranslation = normalizeTranslationTrackSelection(d.selectedTranslationTrackId);
-    if (reportedTranslation === "ai" || tracks.some((track) => track.id === reportedTranslation)) {
-      captionSession.selectedTranslationTrackId = reportedTranslation;
-    } else if (!tracks.some((track) => track.id === captionSession.selectedTranslationTrackId)) {
-      captionSession.selectedTranslationTrackId = "ai";
+    const nonceMatches = !captionSession.configNonce ||
+      (Number.isInteger(d.nonce) && d.nonce === captionSession.configNonce);
+    if (nonceMatches) {
+      const reported = normalizeCaptionTrackSelection(d.selectedTrackId);
+      if (reported === "auto" || tracks.some((track) => track.id === reported)) {
+        captionSession.selectedCaptionTrackId = reported;
+      }
+      const reportedTranslation = normalizeTranslationTrackSelection(d.selectedTranslationTrackId);
+      if (reportedTranslation === "ai" || tracks.some((track) => track.id === reportedTranslation)) {
+        captionSession.selectedTranslationTrackId = reportedTranslation;
+      } else if (!tracks.some((track) => track.id === captionSession.selectedTranslationTrackId)) {
+        captionSession.selectedTranslationTrackId = "ai";
+      }
     }
     emitDebug("caption-track-catalog", {
       reason: String(d.catalogReason || "changed").slice(0, 40),
@@ -124,7 +129,6 @@ function clearCaptionTrackState() {
   captionSession.semanticGroupToBatch = [];
   captionSession.cueTrackKind = "";
   captionSession.cueSourceLang = "";
-  captionSession.cueTrackId = "";
   captionSession.cueTrackSignature = "";
   captionSession.duplicateCueEvents = 0;
   captionSession.lastDebugCueIdx = -1;
@@ -220,11 +224,6 @@ function captionTrackResponse() {
 
 function clearManualTranslationCues(repaint = true) {
   captionSession.translationCueList = null;
-  captionSession.translationCueVideoId = "";
-  captionSession.translationCueTrackKind = "";
-  captionSession.translationCueSourceLang = "";
-  captionSession.translationCueTrackId = "";
-  captionSession.translationCueSignature = "";
   if (repaint && captionSession.cueList) cueTick();
 }
 
@@ -248,12 +247,6 @@ function onManualTranslationCues(data) {
   list.sort((a, b) => a.start - b.start);
   computeCueEnds(list);
   captionSession.translationCueList = list;
-  captionSession.translationCueVideoId = data.videoId;
-  captionSession.translationCueTrackKind = data.trackKind === "asr" ? "asr" : "manual";
-  captionSession.translationCueSourceLang = typeof data.sourceLang === "string"
-    ? data.sourceLang.slice(0, 24) : "";
-  captionSession.translationCueTrackId = data.captionTrackId;
-  captionSession.translationCueSignature = `${data.videoId}|${data.captionTrackId}|${list.length}|${list[0].start}`;
   if (captionSession.cueList) cueTick();
 }
 

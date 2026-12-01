@@ -61,7 +61,7 @@ async function refreshEngineStatus() {
   const el = $("aiStatus");
   if (!el) return;
   el.hidden = true;
-  el.classList.remove("warn", "ok");
+  el.classList.remove("warn");
   const grant = $("aiGrantPermission");
   if (grant) grant.hidden = true;
 
@@ -116,19 +116,23 @@ function wireAiConnectionControls() {
       if (el) showEngineWarning(el, t("aiBaseMissing", "请输入有效的 API Base URL 和模型名。"), false);
       return;
     }
-    // Start the prompt before the slower saves, while the change gesture is fresh.
-    const permissionRequest = !await hasAiHostPermission(normalized)
-      ? requestAiHostPermission(normalized) : Promise.resolve(true);
-    await flushAiExtraBodySave();
+    const hadPermission = await hasAiHostPermission(normalized);
+    // Queue the URL write before opening the permission prompt so closing the
+    // popup while the prompt is open cannot lose the new endpoint URL.
+    const extraFlush = flushAiExtraBodySave({ suppressRevision: true });
     setKey("aiBaseUrl", normalized);
     e.target.value = state.aiBaseUrl;
+    const permissionRequest = !hadPermission
+      ? requestAiHostPermission(normalized) : Promise.resolve(true);
+    await extraFlush;
     const [apiKey, extraBody] = await Promise.all([
       loadCurrentAiApiKey(), loadCurrentAiExtraBody()
     ]);
     await updateActiveAiConfigProfile({
       baseUrl: state.aiBaseUrl, apiKey, extraBody
     });
-    await permissionRequest;
+    const granted = await permissionRequest;
+    if (!hadPermission && granted) await clearAiSessionStatus();
     refreshEngineStatus();
   });
   $("aiGrantPermission").addEventListener("click", async () => {
@@ -142,7 +146,7 @@ function wireAiConnectionControls() {
       if (el) showEngineWarning(el, t("aiBaseMissing", "请输入有效的 API Base URL 和模型名。"), false);
       return;
     }
-    await flushAiExtraBodySave();
+    await flushAiExtraBodySave({ suppressRevision: true });
     setKey("aiModel", model);
     e.target.value = state.aiModel;
     const extraBody = await loadCurrentAiExtraBody();

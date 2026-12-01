@@ -141,6 +141,18 @@ function sanitizeDebugEntry(entry) {
   };
 }
 
+const debugEntrySizes = new WeakMap();
+
+function debugEntryCharSize(entry) {
+  if (!entry || typeof entry !== "object") return 0;
+  const cached = debugEntrySizes.get(entry);
+  if (typeof cached === "number") return cached;
+  let size = 0;
+  try { size = JSON.stringify(entry).length; } catch (_e) { size = 0; }
+  debugEntrySizes.set(entry, size);
+  return size;
+}
+
 const debugHydrated = refreshDebugKnownSecrets().then(async () => {
   let storedLogs = [];
   if (debugStore) {
@@ -150,13 +162,15 @@ const debugHydrated = refreshDebugKnownSecrets().then(async () => {
         ? got.ytdsDebugLogs.slice(-DEBUG_MAX) : [];
     } catch (_e) { /* in-memory diagnostics still work */ }
   }
+  const hadPending = debugPending.length > 0;
   debugSequence = 0;
   debugLogs = [...storedLogs, ...debugPending].map((entry) =>
     sanitizeDebugEntry({ ...entry, sequence: ++debugSequence }));
   debugPending = [];
   debugReady = true;
-  debugChars = debugLogs.reduce((n, entry) => n + JSON.stringify(entry).length, 0);
+  debugChars = debugLogs.reduce((n, entry) => n + debugEntryCharSize(entry), 0);
   trimDebugLogs();
+  if (hadPending && debugStore) persistDebugLogs();
 });
 
 function persistedDebugLogsSlice() {
@@ -165,7 +179,7 @@ function persistedDebugLogsSlice() {
   let chars = 0;
   for (let i = debugLogs.length - 1; i >= debugLogs.length - maxEntries; i--) {
     const entry = debugLogs[i];
-    const size = JSON.stringify(entry).length + 2;
+    const size = debugEntryCharSize(entry) + 2;
     if (out.length && chars + size > DEBUG_PERSIST_MAX_CHARS) break;
     out.push(entry);
     chars += size;
@@ -388,6 +402,7 @@ function appendDebug(scope, event, data) {
     });
     serialized = JSON.stringify(entry);
   }
+  debugEntrySizes.set(entry, serialized.length);
   if (!debugReady) { debugPending.push(entry); return; }
   debugLogs.push(entry);
   debugChars += serialized.length;
@@ -405,12 +420,14 @@ function trimDebugLogs() {
     const timestamp = Date.parse(String(entry && entry.ts || ""));
     return Number.isFinite(timestamp) && timestamp < cutoff;
   };
-  while (debugLogs.length &&
-      (debugLogs.length > DEBUG_MAX || debugChars > DEBUG_MAX_CHARS ||
-       isTooOld(debugLogs[0]))) {
-    const removed = debugLogs.shift();
-    if (removed) debugChars -= JSON.stringify(removed).length;
+  let drop = 0;
+  while (drop < debugLogs.length &&
+      (debugLogs.length - drop > DEBUG_MAX || debugChars > DEBUG_MAX_CHARS ||
+       isTooOld(debugLogs[drop]))) {
+    debugChars -= debugEntryCharSize(debugLogs[drop]);
+    drop++;
   }
+  if (drop > 0) debugLogs.splice(0, drop);
   if (debugChars < 0) debugChars = 0;
 }
 
@@ -473,7 +490,7 @@ function cleanText(value) {
   return text && text.length <= MAX_TRANSLATE_CHARS ? text : "";
 }
 
-function cleanContext(value, limit, forcedTemporal) {
+function cleanContext(value, limit) {
   if (value == null) return [];
   if (!Array.isArray(value) || value.length > limit) return null;
   const out = [];
@@ -482,12 +499,17 @@ function cleanContext(value, limit, forcedTemporal) {
     if (!text) return null;
     out.push({
       id: entry && entry.id != null ? String(entry.id).slice(0, 24) : "",
-      text,
-      current: !!(entry && entry.current),
-      temporal: forcedTemporal === "future" ? "future" : "past"
+      text
     });
   }
   return out;
+}
+
+function parseStrictFiniteMs(value) {
+  if (value == null || typeof value === "boolean") return NaN;
+  if (typeof value === "string" && value.trim() === "") return NaN;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : NaN;
 }
 
 function cleanBatchItems(value) {
@@ -498,12 +520,13 @@ function cleanBatchItems(value) {
     const id = String(entry && entry.id);
     const cueId = String(entry && entry.cueId);
     const text = cleanText(entry && entry.text);
-    const startMs = Number(entry && entry.startMs);
-    const endMs = Number(entry && entry.endMs);
+    const startMs = parseStrictFiniteMs(entry && entry.startMs);
+    const endMs = parseStrictFiniteMs(entry && entry.endMs);
     if (!/^\d{1,8}$/.test(id) || !/^\d{1,8}$/.test(cueId) || seen.has(id) || !text ||
         !Number.isFinite(startMs) || !Number.isFinite(endMs) ||
         startMs < 0 || endMs < startMs || endMs > 7 * 24 * 60 * 60 * 1000) return null;
     seen.add(id);
+    const pauseMs = parseStrictFiniteMs(entry && entry.pauseAfterMs);
     out.push({
       id,
       cueId,
@@ -511,7 +534,7 @@ function cleanBatchItems(value) {
       startMs: Math.round(startMs),
       endMs: Math.round(endMs),
       pauseAfterMs: Math.max(0, Math.min(600000,
-        Math.round(Number(entry && entry.pauseAfterMs) || 0))),
+        Math.round(Number.isFinite(pauseMs) ? pauseMs : 0))),
       softAfter: !!(entry && entry.softAfter),
       hardAfter: !!(entry && entry.hardAfter)
     });

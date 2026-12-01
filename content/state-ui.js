@@ -38,28 +38,35 @@ function hexToRgb(hex) {
     b: parseInt(h.slice(4, 6), 16)
   };
 }
+function strictFiniteNumber(v) {
+  if (v == null || typeof v === "boolean") return NaN;
+  if (typeof v === "string" && v.trim() === "") return NaN;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : NaN;
+}
 function rgba(hex, alpha) {
   const { r, g, b } = hexToRgb(hex);
-  let a = Number(alpha);
-  if (!isFinite(a)) a = 1;
+  let a = strictFiniteNumber(alpha);
+  if (!Number.isFinite(a)) a = 1;
   a = Math.max(0, Math.min(1, a));
   return `rgba(${r},${g},${b},${a})`;
 }
 // Native Chromium text stroke gives predictable independent opacity/width.
 // Opacity 0 or width 0 means genuinely OFF (no hidden fallback shadow).
 function outlineStyle(strokeHex, strokeOpacity, strokeWidth) {
-  const a = Number(strokeOpacity);
-  const w = Number(strokeWidth);
-  if (!isFinite(a) || a <= 0 || !isFinite(w) || w <= 0) return "0px transparent";
+  const a = strictFiniteNumber(strokeOpacity);
+  const w = strictFiniteNumber(strokeWidth);
+  if (!Number.isFinite(a) || a <= 0 || !Number.isFinite(w) || w <= 0) return "0px transparent";
   return `${Math.max(0, Math.min(8, w))}px ${rgba(strokeHex, a)}`;
 }
 function clampPct(v) {
-  let n = Number(v);
-  if (!isFinite(n)) n = 50;
+  let n = strictFiniteNumber(v);
+  if (!Number.isFinite(n)) n = 50;
   return Math.max(2, Math.min(98, n));
 }
 
 let settings = { ...DEFAULTS };
+let settingsLoaded = false;
 let extensionContextInvalidated = false;
 
 // overlay
@@ -71,6 +78,7 @@ let handleEl = null;
 
 // drag bookkeeping (listeners live on the handle, so they die with overlay)
 let dragging = false;
+let dragPointerId = null;
 let dragMoved = false;       // true once the pointer actually moved past threshold
 let dragGrabDy = 0;
 let dragStartY = 0;
@@ -180,11 +188,12 @@ function loadSettings() {
       settings.aiPrefetchBatches =
         YTDS_SHARED.normalizeAiPrefetchBatches(settings.aiPrefetchBatches);
       settings.aiRequestItems =
-        YTDS_SHARED.normalizeAiRequestItems(settings.aiRequestItems, 96);
+        YTDS_SHARED.normalizeAiRequestItems(settings.aiRequestItems, DEFAULTS.aiRequestItems);
       settings.aiRateLimitRpm =
         YTDS_SHARED.normalizeAiRateLimitRpm(settings.aiRateLimitRpm, 0);
       settings.aiMaxConcurrency =
         YTDS_SHARED.normalizeAiMaxConcurrency(settings.aiMaxConcurrency, 4);
+      settingsLoaded = true;
       resolve();
     });
   });
@@ -236,7 +245,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       }
       if (k === "aiRequestItems") {
         settings.aiRequestItems =
-          YTDS_SHARED.normalizeAiRequestItems(settings.aiRequestItems, 96);
+          YTDS_SHARED.normalizeAiRequestItems(settings.aiRequestItems, DEFAULTS.aiRequestItems);
         prefetchChanged = prefetchChanged || oldV !== settings.aiRequestItems;
       }
       if (k === "aiRateLimitRpm") {
@@ -258,7 +267,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     }
   }
   const enabledChanged = Object.prototype.hasOwnProperty.call(changes, "enabled");
-  applyStateToDom(false);
+  if (settings.enabled || enabledChanged) applyStateToDom(false);
   syncPlayerToggle();
   if (overlay) styleOverlay();   // position/fonts/colors/bg/stroke/sizes apply live
   if (needDisplayReflow) scheduleAiDisplayReflow(true);
@@ -326,7 +335,13 @@ function getVideo() {
 function ensureOverlay() {
   const player = getPlayer();
   if (!player) return null;
-  if (overlay && overlay.isConnected) return overlay;
+  if (overlay && overlay.isConnected && overlay.parentNode === player) return overlay;
+  if (overlay && overlay.isConnected) {
+    player.appendChild(overlay);
+    styleOverlay();
+    observeSemanticLayout();
+    return overlay;
+  }
 
   overlay = document.createElement("div");
   overlay.id = "ytds-overlay";
@@ -354,13 +369,14 @@ function ensureOverlay() {
 function buildHandle() {
   handleEl = document.createElement("div");
   handleEl.className = "ytds-handle";
+  handleEl.setAttribute("role", "button");
+  handleEl.tabIndex = 0;
   handleEl.title = t("handleTitle", "上下拖动字幕 · 双击复位");
   handleEl.setAttribute("aria-label", t("handleAria", "上下拖动字幕，双击复位"));
   handleEl.innerHTML =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+    '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
     'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
-    '<path d="M12 2v20M2 12h20M12 2l-3 3M12 2l3 3M12 22l-3-3M12 22l3-3' +
-    'M2 12l3-3M2 12l3 3M22 12l-3-3M22 12l-3 3"/></svg>';
+    '<path d="M12 2v20M12 2l-4 4M12 2l4 4M12 22l-4-4M12 22l4-4"/></svg>';
 
   handleEl.addEventListener("pointerdown", onHandlePointerDown);
   handleEl.addEventListener("pointermove", onHandlePointerMove);
@@ -372,9 +388,11 @@ function buildHandle() {
 }
 
 function onHandlePointerDown(e) {
+  if (e.button !== 0 || dragging) return;
   const player = getPlayer();
   if (!player) return;
   dragging = true;
+  dragPointerId = e.pointerId;
   dragMoved = false;              // no real movement yet — a bare click won't persist
   dragStartY = e.clientY;
   // Record only the vertical grab offset. Horizontal position is permanently
@@ -392,7 +410,7 @@ function onHandlePointerDown(e) {
 }
 
 function onHandlePointerMove(e) {
-  if (!dragging) return;
+  if (!dragging || (dragPointerId != null && e.pointerId !== dragPointerId)) return;
   const player = getPlayer();
   if (!player) return;
   // Vertical-axis lock: horizontal pointer movement is ignored completely.
@@ -415,8 +433,9 @@ function onHandlePointerMove(e) {
 }
 
 function onHandlePointerUp(e) {
-  if (!dragging) return;
+  if (!dragging || (dragPointerId != null && e.pointerId !== dragPointerId)) return;
   dragging = false;
+  dragPointerId = null;
   handleEl.classList.remove("ytds-dragging");
   try { handleEl.releasePointerCapture(e.pointerId); } catch (_e) { /* ignore */ }
   // Only persist when a REAL drag happened. A bare click (no movement) must
@@ -446,7 +465,9 @@ function onHandleDblClick(e) {
   // to a custom position. Also drop any in-progress drag state.
   if (dragSaveTimer) { clearTimeout(dragSaveTimer); dragSaveTimer = null; }
   dragging = false;
+  dragPointerId = null;
   dragMoved = false;
+  if (handleEl) handleEl.classList.remove("ytds-dragging");
   settings.posMode = "preset";
   applyPosition();
   try {
@@ -454,6 +475,8 @@ function onHandleDblClick(e) {
     else stopForInvalidatedExtensionContext();
   } catch (_e) { stopForInvalidatedExtensionContext(); }
 }
+
+const PRESET_POSITIONS = new Set(["bottom", "center", "top"]);
 
 // Apply ONLY positioning (shared by styleOverlay + live drag feedback).
 function applyPosition() {
@@ -473,7 +496,8 @@ function applyPosition() {
     overlay.style.bottom = "";
     overlay.style.transform = "";
     overlay.classList.remove("ytds-pos-bottom", "ytds-pos-center", "ytds-pos-top");
-    overlay.classList.add("ytds-pos-" + settings.position);
+    const pos = PRESET_POSITIONS.has(settings.position) ? settings.position : "bottom";
+    overlay.classList.add("ytds-pos-" + pos);
   }
 }
 
@@ -565,8 +589,8 @@ function sanitizeCueList(value) {
   let totalChars = 0;
   const out = [];
   for (const raw of value) {
-    const start = Number(raw && raw.start);
-    const dur = Number(raw && raw.dur);
+    const start = strictFiniteNumber(raw && raw.start);
+    const dur = strictFiniteNumber(raw && raw.dur);
     const text = typeof (raw && raw.text) === "string" ? raw.text.trim() : "";
     if (!Number.isFinite(start) || start < 0 || start > MAX_TRACK_TIME_MS ||
         !Number.isFinite(dur) || dur < 0 || dur > 60 * 60 * 1000 ||
@@ -581,11 +605,11 @@ function sanitizeCueList(value) {
           ? rawPart.text.replace(/\s+/g, " ").trim().slice(0, MAX_CUE_TEXT_CHARS) : "";
         if (!partText) continue;
         const part = { text: partText };
-        const offsetMs = Number(rawPart && rawPart.offsetMs);
+        const offsetMs = strictFiniteNumber(rawPart && rawPart.offsetMs);
         if (Number.isFinite(offsetMs) && offsetMs >= 0 && offsetMs <= dur) {
           part.offsetMs = offsetMs;
         }
-        const durationMs = Number(rawPart && rawPart.durationMs);
+        const durationMs = strictFiniteNumber(rawPart && rawPart.durationMs);
         if (Number.isFinite(durationMs) && durationMs >= 0 &&
             durationMs <= Math.max(dur, 60 * 60 * 1000)) {
           part.durationMs = durationMs;
@@ -594,7 +618,7 @@ function sanitizeCueList(value) {
       }
       if (parts.length) cue.parts = parts;
     }
-    const lastOff = Number(raw && raw.lastOff);
+    const lastOff = strictFiniteNumber(raw && raw.lastOff);
     if (Number.isFinite(lastOff)) cue.lastOff = Math.max(start, Math.min(MAX_TRACK_TIME_MS, lastOff));
     out.push(cue);
   }
@@ -713,17 +737,43 @@ function captionButtonDebugState() {
   };
 }
 
+function clearForceReloadTimers() {
+  if (!Array.isArray(captionSession.forceReloadTimers)) {
+    captionSession.forceReloadTimers = [];
+    return;
+  }
+  for (const timer of captionSession.forceReloadTimers) clearTimeout(timer);
+  captionSession.forceReloadTimers = [];
+}
+
 function stopCueRecovery() {
   if (typeof stopCaptionEnableRetries === "function") stopCaptionEnableRetries();
   else if (captionSession.captionEnableTimer) {
     clearTimeout(captionSession.captionEnableTimer);
     captionSession.captionEnableTimer = null;
   }
+  clearForceReloadTimers();
   if (captionSession.cueRecoveryTimer) { clearTimeout(captionSession.cueRecoveryTimer); captionSession.cueRecoveryTimer = null; }
   captionSession.cueRecoveryAttempt = 0;
 }
 
 function forceCaptionReload(reason) {
+  if (typeof clearForceReloadTimers === "function") {
+    clearForceReloadTimers();
+  } else if (Array.isArray(captionSession.forceReloadTimers)) {
+    for (const timer of captionSession.forceReloadTimers) clearTimeout(timer);
+    captionSession.forceReloadTimers = [];
+  }
+  const trackTimer = (fn, ms) => {
+    const id = setTimeout(() => {
+      if (Array.isArray(captionSession.forceReloadTimers)) {
+        const idx = captionSession.forceReloadTimers.indexOf(id);
+        if (idx >= 0) captionSession.forceReloadTimers.splice(idx, 1);
+      }
+      fn();
+    }, ms);
+    if (Array.isArray(captionSession.forceReloadTimers)) captionSession.forceReloadTimers.push(id);
+  };
   const cc = document.querySelector(".ytp-subtitles-button");
   emitDebug("caption-reload-requested", captionReadinessDebugState(reason || "recovery"));
   if (!cc) { ensureCaptionsOn(6, reason || "recovery"); return; }
@@ -737,7 +787,7 @@ function forceCaptionReload(reason) {
     const active = document.querySelector(".ytp-subtitles-button");
     if (!active || active.getAttribute("aria-pressed") !== "true") return;
     try { active.click(); } catch (_e) { return; }
-    setTimeout(() => {
+    trackTimer(() => {
       // Once we clicked CC off, always restore it for this video even if an
       // incidental session rotation occurred during the 300 ms toggle window.
       if ((typeof extensionContextAlive === "function" && !extensionContextAlive()) ||
@@ -768,7 +818,7 @@ function forceCaptionReload(reason) {
     // Turning CC on is not itself a reload when the failed request left the
     // button off: YouTube can reuse the same stale URL. Once the state settles,
     // perform the actual off/on cycle that rotates the track credentials.
-    setTimeout(cycleEnabledTrack, 180);
+    trackTimer(cycleEnabledTrack, 180);
   }
 }
 
@@ -777,8 +827,10 @@ function scheduleCueRecovery(delayOverride) {
   const btn = captionButtonDebugState();
   const hasTracks = Array.isArray(captionSession.availableCaptionTracks) &&
     captionSession.availableCaptionTracks.length > 0;
-  if (!hasTracks && btn.present && btn.disabled === "true" &&
-      captionSession.cueRecoveryAttempt >= MAX_NO_TRACK_RECOVERY_ATTEMPTS) {
+  const maxNoTrackAttempts = typeof MAX_NO_TRACK_RECOVERY_ATTEMPTS === "number"
+    ? MAX_NO_TRACK_RECOVERY_ATTEMPTS : 8;
+  if (!hasTracks && (!btn.present || btn.disabled === "true") &&
+      captionSession.cueRecoveryAttempt >= maxNoTrackAttempts) {
     return;
   }
   const requestedDelay = Number(delayOverride);

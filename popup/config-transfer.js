@@ -58,7 +58,7 @@ function normalizeBackupSettings(value) {
 
   const enumValues = {
     order: new Set(["trans-top", "orig-top"]),
-    position: new Set(["top", "middle", "bottom"]),
+    position: new Set(["top", "center", "bottom"]),
     posMode: new Set(["preset", "custom"]),
     origFont: new Set(["system", "roboto", "noto", "arial", "georgia", "times", "mono", "cjk"]),
     transFont: new Set(["system", "roboto", "noto", "arial", "georgia", "times", "mono", "cjk"])
@@ -122,7 +122,8 @@ function normalizeBackupProfileStore(value, fallbackSettings = state) {
         ? fallbackSettings.aiPrefetchBatches : source.prefetchBatches,
       requestItems: source.requestItems == null
         ? fallbackSettings.aiRequestItems : source.requestItems,
-      rateLimitRpm: source.rateLimitRpm,
+      rateLimitRpm: source.rateLimitRpm == null
+        ? fallbackSettings.aiRateLimitRpm : source.rateLimitRpm,
       maxConcurrency: source.maxConcurrency == null
         ? fallbackSettings.aiMaxConcurrency : source.maxConcurrency
     }, index);
@@ -187,14 +188,15 @@ function normalizeConfigBackup(value) {
 function createConfigBackup(syncValue, localValue, nowValue) {
   const sync = configPlainObject(syncValue);
   const local = configPlainObject(localValue);
-  const profileStore = normalizeBackupProfileStore(local[AI_CONFIG_PROFILE_STORE_KEY]) ||
-    normalizeBackupProfileStore(aiConfigProfileStore);
+  const settings = normalizeBackupSettings(sync);
+  const profileStore = normalizeBackupProfileStore(local[AI_CONFIG_PROFILE_STORE_KEY], settings) ||
+    normalizeBackupProfileStore(aiConfigProfileStore, settings);
   if (!profileStore) throw new Error("missing-profiles");
   const backup = {
     format: CONFIG_BACKUP_FORMAT,
     version: CONFIG_BACKUP_VERSION,
     exportedAt: new Date(nowValue == null ? Date.now() : nowValue).toISOString(),
-    settings: normalizeBackupSettings(sync),
+    settings,
     local: {
       aiApiKeys: normalizeBackupStringMap(local.aiApiKeys, 8192, false),
       aiExtraBodyProfiles: normalizeBackupStringMap(local.aiExtraBodyProfiles, 4096, true),
@@ -225,6 +227,10 @@ async function restoreConfigBackup(backupValue) {
   const backup = normalizeConfigBackup(backupValue);
   if (typeof cancelPendingSyncPatch === "function") cancelPendingSyncPatch();
   if (typeof cancelPendingAiExtraBodySave === "function") cancelPendingAiExtraBodySave();
+  await Promise.all([
+    typeof aiExtraBodySavePending !== "undefined" ? aiExtraBodySavePending.catch(() => {}) : null,
+    typeof aiConfigProfilePersist !== "undefined" ? aiConfigProfilePersist.catch(() => {}) : null
+  ]);
   const current = await chrome.storage.sync.get({ aiExtraBodyRevision: 0 });
   backup.settings.aiExtraBodyRevision = Math.max(
     Number(current.aiExtraBodyRevision) || 0,

@@ -164,9 +164,7 @@ function cacheSemanticDisplayCluster(unitsValue, logPages) {
       : 0;
     captionSession.semanticDisplayCache.set(groupKey(members[ordinal]), {
       source: sourcePages[sourcePageIndex].text,
-      translation: translationPages[translationPageIndex].text,
-      pageIndex: sourcePageIndex,
-      pageCount: sourcePages.length
+      translation: translationPages[translationPageIndex].text
     });
   }
   if (logPages && sourcePages.length > 1) {
@@ -254,7 +252,8 @@ function aiUpdateDisplayError(regionIndex, request, runtimeError, response) {
   const responseInfo = responseHasError && YTDS_SHARED.aiErrorDescriptor(response);
   const cancelled = !!(runtimeInfo && runtimeInfo.code === "AI_CANCELLED") ||
     !!(responseInfo && responseInfo.code === "AI_CANCELLED");
-  if (request && request.prefetch) return;
+  if (request && (request.prefetch || request.urgent === false)) return;
+  if (response && response.limitReason === "local-concurrency") return;
   const errors = captionSession.semanticVisibleErrors;
   if (!errors || !Number.isInteger(regionIndex)) return;
   const value = runtimeError || (responseHasError ? response : null);
@@ -262,14 +261,16 @@ function aiUpdateDisplayError(regionIndex, request, runtimeError, response) {
     errors.delete(regionIndex);
     return;
   }
+  const strictBound = (raw) => raw != null && typeof raw !== "boolean" &&
+    !(typeof raw === "string" && raw.trim() === "") ? Number(raw) : NaN;
   const details = YTDS_SHARED.aiErrorDescriptor(value);
   errors.set(regionIndex, {
     errorCode: details.code,
     providerCode: details.providerCode,
     errorMessage: YTDS_SHARED.aiErrorMessage(value, ""),
     // The lines the failed request was for: its error is shown only there.
-    start: Number(request && request.requestStart),
-    end: Number(request && request.requestEnd)
+    start: strictBound(request && request.requestStart),
+    end: strictBound(request && request.requestEnd)
   });
 }
 
@@ -300,8 +301,14 @@ function cacheAiDisplayNeighborhood(changedMembers, logPages) {
     .map(Number).filter(Number.isInteger);
   if (!groups || !ids.length) return;
   const changed = new Set(ids);
-  const minId = Math.max(0, Math.min(...ids) - DISPLAY_NEIGHBORHOOD_MARGIN_ATOMS);
-  const maxId = Math.min(groups.length - 1, Math.max(...ids) + DISPLAY_NEIGHBORHOOD_MARGIN_ATOMS);
+  let minRaw = ids[0];
+  let maxRaw = ids[0];
+  for (let i = 1; i < ids.length; i++) {
+    if (ids[i] < minRaw) minRaw = ids[i];
+    if (ids[i] > maxRaw) maxRaw = ids[i];
+  }
+  const minId = Math.max(0, minRaw - DISPLAY_NEIGHBORHOOD_MARGIN_ATOMS);
+  const maxId = Math.min(groups.length - 1, maxRaw + DISPLAY_NEIGHBORHOOD_MARGIN_ATOMS);
   const cueIndexes = new Set(ids.map((id) =>
     Number(groups[id] && groups[id].startIdx)).filter(Number.isInteger));
   const localUnits = aiSemanticDisplayUnits(minId, maxId);

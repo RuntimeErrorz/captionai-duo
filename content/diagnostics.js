@@ -12,8 +12,10 @@ function emitDebug(event, data) {
   if (!settings.debugEnabled) return;
   try {
     const session = contentDebugContextProvider ? contentDebugContextProvider() : null;
-    const rawTime = data && typeof data === "object" && data.videoTimeMs != null
-      ? Number(data.videoTimeMs) : NaN;
+    const rawVal = data && typeof data === "object" ? data.videoTimeMs : null;
+    const rawTime = rawVal != null && typeof rawVal !== "boolean" &&
+      !(typeof rawVal === "string" && rawVal.trim() === "")
+      ? Number(rawVal) : NaN;
     const payload = Object.assign({}, data || {}, {
       protocolVersion: 1,
       sequence: ++contentDebugSequence,

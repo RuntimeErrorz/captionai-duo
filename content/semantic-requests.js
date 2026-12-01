@@ -109,7 +109,8 @@ function aiRequestIsPlaybackLagging(request, state, targetGroup) {
   if (!Number.isInteger(target) || !Number.isInteger(Number(state.cursor)) || target < Number(state.cursor)) return false;
   return YTDS_SHARED.scheduleWriterStuck({
     now: Date.now(), requestStart: Number(request.requestStart),
-    progressCursor: Number(request.progressCursor), startedAt: request.startedAt,
+    progressCursor: Number(request.progressCursor),
+    startedAt: Math.max(Number(request.startedAt) || 0, Number(request.promotedAt) || 0),
     lastProgressAt: request.lastProgressAt, estimate: aiLatencyEstimate()
   });
 }
@@ -224,8 +225,10 @@ function cancelAiRegionRequests(regionIndex, preserveFromValue, cancelReason) {
       requestId: request.requestId,
       ...(cancelReason ? { reason: cancelReason } : {})
     });
-    releaseAiRequestOwner(inflightKey, request);
   }
+  // Drop both any live owner and any pending retry hold for this region so
+  // a freshly reseeded urgent writer is never blocked by an old backoff timer.
+  revokeAiRequestKeys((key) => key === inflightKey);
   const state = typeof semanticCommitState === "function" ? semanticCommitState(wanted) : null;
   if (state) {
     aiPrefetchState(state);
@@ -245,6 +248,11 @@ function cancelAiRequestsBeforeRegion(regionIndex) {
   if (!Number.isInteger(wanted)) return;
   for (const [key, request] of Array.from(captionSession.semanticRequestMeta.entries())) {
     if (!request || !Number.isInteger(request.regionIndex) || request.regionIndex >= wanted) continue;
+    // Keep spanning requests that are still writing regions at or ahead of playback.
+    if (Array.isArray(request.spanRegions) &&
+        request.spanRegions.some((span) => Number(span && span.regionIndex) >= wanted)) {
+      continue;
+    }
     if (request.requestId) sendRuntimeMessage({
       type: "cancelAiTranslationRequest",
       videoId: captionSession.cueVideoId,
@@ -258,6 +266,12 @@ function cancelAiRequestsBeforeRegion(regionIndex) {
     });
     releaseAiRequestOwner(key);
   }
+  // Also revoke pending retry holds for obsolete regions so their timers
+  // cannot resurrect old-region urgent work after playback has moved on.
+  revokeAiRequestKeys((key) => {
+    const match = /^dsb:(\d+)$/.exec(key);
+    return !!(match && Number(match[1]) < wanted && !captionSession.semanticRequestMeta.has(key));
+  });
   if (!(captionSession.semanticCommitStateByRegion instanceof Map)) return;
   for (const [index, state] of captionSession.semanticCommitStateByRegion.entries()) {
     if (Number(index) >= wanted) continue;
@@ -397,11 +411,19 @@ function aiCommitRequestsWantedAfterSeek(group) {
       Number.isInteger(Number(request.commitFloor)) ? Number(request.commitFloor) : start,
       state && Number.isInteger(Number(state.cursor)) ? Number(state.cursor) : start
     );
-    const covers = request.regionIndex === targetRegion &&
+    const coversPrimary = request.regionIndex === targetRegion &&
       commitStart <= target && target <= Number(request.requestEnd);
+    const coversSpan = Array.isArray(request.spanRegions) &&
+      request.spanRegions.some((span) =>
+        span && span.regionIndex === targetRegion && span.start <= target && target <= span.end
+      );
+    const covers = coversPrimary || coversSpan;
     const lookaheadLane = request.regionIndex >= targetRegion && !!state && state.cursor === start &&
       start >= target && start <= reach;
-    if (covers || lookaheadLane) kept.set(key, request);
+    if (covers || lookaheadLane) {
+      request._seekCoversTarget = covers;
+      kept.set(key, request);
+    }
   }
   return kept;
 }
@@ -409,9 +431,12 @@ function aiCommitRequestsWantedAfterSeek(group) {
 // new token; focusGeneration stays the transport identity the worker echoes.
 function adoptAiRequestsAfterSeek(kept) {
   for (const [key, request] of kept.entries()) {
+    const coversTarget = request._seekCoversTarget !== false;
+    delete request._seekCoversTarget;
     Object.assign(request, {
       sessionToken: captureCaptionSession(),
-      reqEpoch: captionSession.cueEpoch
+      reqEpoch: captionSession.cueEpoch,
+      ...(coversTarget ? {} : { urgent: false })
     });
     claimAiRequestOwner(key, request);
     emitCaptionStateTransition("semantic-request", "adopted", {
@@ -507,11 +532,14 @@ function scheduleAiBatchRetry(
   });
   emitCaptionStateTransition("semantic-retry", "scheduled", { start, end, attempt: attempt + 1, delayMs, reason: String(reason || "") });
   setTimeout(() => {
-    releaseAiRequestHold(retryHold);
-    if (!isCaptionSessionCurrent(scheduledSessionToken) ||
+    const ownedHold = releaseAiRequestHold(retryHold);
+    if (!ownedHold || !isCaptionSessionCurrent(scheduledSessionToken) ||
         epoch !== captionSession.cueEpoch || videoId !== captionSession.cueVideoId) {
       captionSession.semanticRetryCounts.delete(key);
-      emitCaptionStateTransition("semantic-retry", "discarded", { start, end, attempt: attempt + 1, reason: "session-or-track-invalidated" });
+      emitCaptionStateTransition("semantic-retry", "discarded", {
+        start, end, attempt: attempt + 1,
+        reason: ownedHold ? "session-or-track-invalidated" : "hold-revoked"
+      });
       return;
     }
     if (scheduledFocusGeneration !== captionSession.semanticFocusGeneration) {

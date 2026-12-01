@@ -43,15 +43,18 @@
   // One request's measurements: how long until its first committed progress
   // (once per request), and the items it has committed over the time it has
   // been producing (updated in place as the same request streams on).
+  const parseFinite = (value) => typeof internal.__parseFiniteNumber === "function"
+    ? internal.__parseFiniteNumber(value) : Number(value);
+
   function scheduleLatencyNote(stats, sample) {
     if (!stats || !sample) return stats;
-    const firstMs = Number(sample.firstMs);
+    const firstMs = parseFinite(sample.firstMs);
     if (Number.isFinite(firstMs) && firstMs > 0) {
       stats.firstMs.push(firstMs);
       trim(stats.firstMs);
     }
-    const items = Number(sample.items);
-    const ms = Number(sample.ms);
+    const items = parseFinite(sample.items);
+    const ms = parseFinite(sample.ms);
     if (Number.isFinite(items) && items > 0 && Number.isFinite(ms) && ms >= 250) {
       const id = String(sample.id || "");
       const value = items * 1000 / ms;
@@ -92,8 +95,8 @@
   // overdue — and never replaced faster than a fresh first-progress wait.
   function scheduleProgressFresh(input) {
     const estimate = input && input.estimate || scheduleLatencyEstimate(null);
-    const now = Number(input && input.now);
-    const lastProgressAt = Number(input && input.lastProgressAt);
+    const now = parseFinite(input && input.now);
+    const lastProgressAt = parseFinite(input && input.lastProgressAt);
     if (!Number.isFinite(now) || !Number.isFinite(lastProgressAt) || lastProgressAt <= 0) return false;
     const gapMs = UNIT_ITEMS * 1000 / Math.max(1, estimate.itemsPerSecond);
     const limitMs = Math.max(OVERDUE_FACTOR * Math.max(MIN_PROGRESS_GAP_MS, gapMs), estimate.firstMs);
@@ -106,7 +109,7 @@
   // (expectedOnly): its output can no longer be shown in time.
   function scheduleFirstOverdue(input) {
     const estimate = input && input.estimate || scheduleLatencyEstimate(null);
-    const elapsed = Number(input && input.now) - Number(input && input.startedAt);
+    const elapsed = parseFinite(input && input.now) - parseFinite(input && input.startedAt);
     const factor = input && input.expectedOnly ? 1 : OVERDUE_FACTOR;
     return Number.isFinite(elapsed) && elapsed >= factor * estimate.firstMs;
   }
@@ -114,10 +117,11 @@
   // Is this writer stuck: overdue for its first progress, or a producing
   // stream whose next commit is overdue?
   function scheduleWriterStuck(input) {
-    const progressCursor = Number(input && input.progressCursor);
-    const requestStart = Number(input && input.requestStart);
+    const progressCursor = parseFinite(input && input.progressCursor);
+    const requestStart = parseFinite(input && input.requestStart);
+    const lastProgressAt = parseFinite(input && input.lastProgressAt);
     const producing = Number.isInteger(progressCursor) && Number.isInteger(requestStart) &&
-      progressCursor > requestStart && Number(input.lastProgressAt) > 0;
+      progressCursor > requestStart && Number.isFinite(lastProgressAt) && lastProgressAt > 0;
     return producing ? !scheduleProgressFresh(input) : scheduleFirstOverdue(input);
   }
 

@@ -163,7 +163,6 @@ textarea:focus-visible {
 }
 .compact-grid { display: grid; gap: 9px; min-width: 0; }
 .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .inline-field {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -278,11 +277,6 @@ textarea[aria-invalid="true"] { border-color: var(--danger); }
   border-color: rgba(8, 127, 117, .42);
   background: var(--surface-active);
 }
-input:disabled {
-  color: var(--muted);
-  background: var(--surface-raised);
-  cursor: default;
-}
 
 .seg {
   display: flex;
@@ -308,10 +302,8 @@ input:disabled {
 
 .engine-hint { margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.48; }
 .engine-hint.warn { color: var(--danger); }
-.engine-hint.ok { color: var(--signal-strong); }
 .engine-msg { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.45; }
 .engine-msg.warn { color: var(--amber); }
-.engine-msg.ok { color: var(--signal-strong); }
 .grant-btn { justify-self: start; }
 .ai-profile-switch-row {
   display: grid;

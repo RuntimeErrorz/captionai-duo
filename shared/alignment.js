@@ -104,7 +104,9 @@
       deferredIds.push(...expected.slice(deferredIndex));
     }
     let segments = [];
-    const isChunkTuple = (value) => Array.isArray(value) && value.length === 3;
+    const isScalarCoord = (v) => typeof v === "number" || typeof v === "string";
+    const isChunkTuple = (value) => Array.isArray(value) && value.length === 3 &&
+      isScalarCoord(value[0]) && isScalarCoord(value[1]) && typeof value[2] === "string";
     if (Array.isArray(parsed.chunks) && parsed.chunks.length) {
       // A complete response may contain one unit directly. The streaming
       // protocol carries the same tuple leaves inside a `type: unit` record.
@@ -227,7 +229,7 @@
       cursor = completedCount;
     }
     if (cursor !== completedCount) return reject(`missing completed cue coverage after offset ${cursor}`);
-    Object.defineProperty(translations, "deferredIds", { value: deferredIds });
+    Object.defineProperty(translations, "deferredIds", { value: deferredIds, configurable: true });
     if (diagnostics && typeof diagnostics === "object") {
       diagnostics.reason = "";
       diagnostics.deferredIds = deferredIds;

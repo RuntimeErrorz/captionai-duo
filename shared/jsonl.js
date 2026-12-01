@@ -90,22 +90,6 @@
     return compactJsonlCoordinate(value) != null;
   }
 
-  function tupleLike(value) {
-    if (!Array.isArray(value)) return false;
-    if (value.length === 2 && coordinateLike(value[0]) && typeof value[1] === "string") return true;
-    if (value.length >= 3 && coordinateLike(value[0]) && coordinateLike(value[1]) &&
-        typeof value[2] === "string") return true;
-    if (value.length === 2 && typeof value[0] === "string" &&
-        /^\s*\[?\s*\d+\s*[,:-]\s*\d+\s*\]?\s*$/.test(value[0]) && typeof value[1] === "string") {
-      return true;
-    }
-    if (value.length === 2 && Array.isArray(value[0]) && value[0].length === 2 &&
-        coordinateLike(value[0][0]) && coordinateLike(value[0][1]) && typeof value[1] === "string") {
-      return true;
-    }
-    return false;
-  }
-
   function parseArray(value) {
     for (const candidate of [String(value || ""), repairArraySyntax(value)]) {
       if (!candidate) continue;
@@ -150,12 +134,14 @@
         continue;
       }
       const parsed = parseArray(raw);
-      if (parsed && tupleLike(parsed)) {
+      if (parsed && aiJsonlTupleParts(parsed)) {
         if (!structural(source.slice(lastEnd, start))) break;
         tuples.push(parsed);
         lastEnd = index + 1;
       } else if (/^\s*\[\s*(?:\d+|")/.test(raw)) {
-        break;
+        const isNestedCoordPair = stack.length > 0 && parsed && parsed.length === 2 &&
+          coordinateLike(parsed[0]) && coordinateLike(parsed[1]);
+        if (!isNestedCoordPair) break;
       }
     }
     return tuples;
@@ -213,7 +199,7 @@
       const recovered = aiJsonlRecoverIncompleteUnit(tail);
       if (recovered) {
         objects.push(recovered);
-      } else if (tail && !/^```(?:jsonl?|ndjson)?$/i.test(tail) && tail !== "```") {
+      } else if (tail && !/^```(?:jsonl?|ndjson)?$/i.test(tail)) {
         objects.push(tail);
       }
       rest = "";
@@ -390,7 +376,7 @@
 
   function aiJsonlRecordFromLine(value) {
     const line = String(value || "").trim();
-    if (!line || /^```(?:jsonl?|ndjson)?$/i.test(line) || line === "```") {
+    if (!line || /^```(?:jsonl?|ndjson)?$/i.test(line)) {
       return { ignored: true, record: null, error: "" };
     }
     let parsed;

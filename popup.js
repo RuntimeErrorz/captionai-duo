@@ -396,6 +396,7 @@ async function onExportConfig() {
   showConfigMsg("", null);
   try {
     await flushSyncPatch();
+    await flushAiExtraBodySave();
     const backup = await readCurrentConfigBackup();
     const json = JSON.stringify(backup, null, 2) + "\n";
     const blobUrl = URL.createObjectURL(new Blob([json], { type: "application/json" }));
@@ -429,11 +430,17 @@ async function onImportConfigFile(event) {
       "导入会替换当前全部设置、配置方案和 API 密钥。确定继续吗？"
     ))) return;
     const restored = await restoreConfigBackup(backup);
+    aiProfileRenameActive = false;
+    setAiProfileMenuOpen(false);
     state = { ...restored.settings };
     aiConfigProfileReady = false;
     await initializeAiConfigProfiles(restored.local);
     bindUI();
     await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
+    const apiKeyInput = $("aiApiKey");
+    if (apiKeyInput) apiKeyInput.type = "password";
+    const toggleApiKey = $("toggleApiKey");
+    if (toggleApiKey) toggleApiKey.textContent = t("showApiKey", "显示");
     refreshEngineStatus();
     showConfigMsg(t("configImported", "配置已导入。"), "ok");
   } catch (_e) {
@@ -632,17 +639,17 @@ function wire() {
     captionTrackRefreshSerial++;
     lastCaptionTrackPaintKey = "";
     const tab = await getActiveTab();
-    const response = tab && tab.id != null
-      ? await sendToTab(tab.id, { type: "setCaptionTrack", trackId: e.target.value }) : null;
-    if (!response || !response.ok) startCaptionTrackRefresh();
+    if (tab && tab.id != null) {
+      await sendToTab(tab.id, { type: "setCaptionTrack", trackId: e.target.value });
+    }
   });
   $("translationTrackSelect").addEventListener("change", async (e) => {
     captionTrackRefreshSerial++;
     lastCaptionTrackPaintKey = "";
     const tab = await getActiveTab();
-    const response = tab && tab.id != null
-      ? await sendToTab(tab.id, { type: "setTranslationTrack", trackId: e.target.value }) : null;
-    if (!response || !response.ok) startCaptionTrackRefresh();
+    if (tab && tab.id != null) {
+      await sendToTab(tab.id, { type: "setTranslationTrack", trackId: e.target.value });
+    }
   });
 
   // row gap
@@ -695,6 +702,10 @@ function wire() {
   $("reset").addEventListener("click", async () => {
     cancelPendingSyncPatch();
     cancelPendingAiExtraBodySave();
+    await Promise.all([
+      aiExtraBodySavePending.catch(() => {}),
+      aiConfigProfilePersist.catch(() => {})
+    ]);
     aiProfileRenameActive = false;
     setAiProfileMenuOpen(false);
     const revision = Math.max(0, Number(state.aiExtraBodyRevision) || 0) + 1;

@@ -118,7 +118,7 @@ class FakeProvider {
     const rows = parseCurrentRows(body);
     this.requests++;
     const trace = String(headers["X-CaptionAI-Trace"] || headers["x-captionai-trace"] || "");
-    const requestId = trace.replace(/\.\d+$/, "");
+    const requestId = trace.replace(/\.\d+(?:-\d+)?$/, "");
     if (requestId) this.phases.set(requestId, "first-byte");
     const endPhase = () => { if (requestId) this.phases.delete(requestId); };
     if (signal) signal.addEventListener("abort", endPhase, { once: true });

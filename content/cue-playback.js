@@ -210,10 +210,11 @@ function cueTick(event) {
   if (!settings.enabled || !captionSession.cueList) return;
   const video = getVideo();
   if (!video) return;
-  // If startCueLoop fell back to setInterval before <video> mounted, upgrade
-  // now so seeking/seeked/ratechange listeners are attached.
-  if (captionSession.cueTimer && !captionSession.cueLoopVideo &&
-      typeof video.requestVideoFrameCallback === "function") {
+  // If startCueLoop fell back to setInterval before <video> mounted, or YouTube
+  // swapped the <video> element in place, rebind frame/media listeners now.
+  if (captionSession.cueTimer &&
+      ((!captionSession.cueLoopVideo && typeof video.requestVideoFrameCallback === "function") ||
+       (captionSession.cueLoopVideo && (captionSession.cueLoopVideo !== video || captionSession.cueLoopVideo.isConnected === false)))) {
     startCueLoop();
     return;
   }
@@ -226,7 +227,7 @@ function cueTick(event) {
   const playbackRateChanged = eventType === "ratechange";
 
   let idx = activeCueIdxAt(t);
-  if (idx < 0) idx = semanticGapCueIdxAt(t);
+  if (idx < 0 && !manualTranslation) idx = semanticGapCueIdxAt(t);
 
   if (idx < 0) {
     // The first caption often starts after a short intro. Use that otherwise
@@ -250,7 +251,7 @@ function cueTick(event) {
 
   if (manualTranslation) {
     if (idx === captionSession.activeCueIdx && captionSession.activeGroupIdx === -1) {
-      setTranslation(manualTranslationTextAt(t), sourceForDisplayedCue(idx, captionSession.cueList[idx]));
+      setTranslation(manualTranslationTextAt(t), captionSession.cueList[idx].text);
       return;
     }
     captionSession.activeCueIdx = idx;
@@ -274,19 +275,21 @@ function cueTick(event) {
     maybeReflowSemanticDisplay();
     const activeGroup = captionSession.activeGroupIdx;
     if (activeGroup >= 0 &&
-        !YTDS_SHARED.isSameLanguage(captionSession.cueSourceLang, settings.targetLang) &&
-        !captionSession.transCache.has(groupKey(activeGroup))) {
-      // The 120ms cue loop is also the playback watchdog. A long semantic
-      // group can remain active while its request stalls; without re-entering
-      // the request state machine here, playback-lag detection only runs at a
-      // group boundary and cannot rebuild the stalled urgent writer in time.
-      if ((seekJustSettled || playbackRateChanged) &&
-          !(typeof aiDisplayErrorFor === "function" && aiDisplayErrorFor(activeGroup))) {
-        armPendingTranslationIndicator(activeGroup, true);
+        !YTDS_SHARED.isSameLanguage(captionSession.cueSourceLang, settings.targetLang)) {
+      const missing = !captionSession.transCache.has(groupKey(activeGroup));
+      if (missing) {
+        if ((seekJustSettled || playbackRateChanged) &&
+            !(typeof aiDisplayErrorFor === "function" && aiDisplayErrorFor(activeGroup))) {
+          armPendingTranslationIndicator(activeGroup, true);
+        }
+        // This path includes the current urgent request and replenishes the
+        // future runway. Existing request ownership prevents duplicates.
+        prefetchFrom(idx);
+      } else if (seekJustSettled || playbackRateChanged) {
+        // After a seek settles or playback rate changes on an already-cached
+        // atom, restart lookahead for upcoming uncached atoms.
+        prefetchFrom(idx);
       }
-      // This path includes the current urgent request and replenishes the
-      // future runway. Existing request ownership prevents duplicates.
-      prefetchFrom(idx);
     }
     return;                             // same sentence — no re-render, no jitter
   }

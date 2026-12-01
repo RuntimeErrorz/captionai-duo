@@ -137,11 +137,28 @@ function flushAiLedger(ledgerValue) {
   }
   const store = aiLedgerStore();
   if (!store) return chain;
-  const units = Array.from(ledger.units.values()).sort((a, b) => a[0] - b[0]);
-  const record = { v: 1, groups: ledger.groups, units };
-  const chars = JSON.stringify(record).length;
   const key = ledger.key;
+  const needsMerge = !!ledger.timedOut;
+  const localSnapshot = new Map(ledger.units);
   captionSession.ledgerWriteChain = chain.then(async () => {
+    const mergedMap = new Map();
+    if (needsMerge) {
+      try {
+        const existingGot = await store.get(key);
+        const existingRec = existingGot && existingGot[key];
+        if (existingRec && existingRec.v === 1 && existingRec.groups === ledger.groups &&
+            Array.isArray(existingRec.units)) {
+          for (const rec of existingRec.units) {
+            if (Array.isArray(rec) && Number.isInteger(rec[0])) mergedMap.set(rec[0], rec);
+          }
+        }
+      } catch (_e) { /* keep local units */ }
+      ledger.timedOut = false;
+    }
+    for (const [start, rec] of localSnapshot) mergedMap.set(start, rec);
+    const units = Array.from(mergedMap.values()).sort((a, b) => a[0] - b[0]);
+    const record = { v: 1, groups: ledger.groups, units };
+    const chars = JSON.stringify(record).length;
     const got = await store.get({ [AI_LEDGER_INDEX_KEY]: {} });
     const index = got && got[AI_LEDGER_INDEX_KEY] && typeof got[AI_LEDGER_INDEX_KEY] === "object"
       ? got[AI_LEDGER_INDEX_KEY] : {};
@@ -263,10 +280,11 @@ function loadAiTranslationLedger() {
   const store = aiLedgerStore();
   const ledger = {
     key, token, groups, units: new Map(),
-    loading: !!(key && store), timer: null, loadTimer: null
+    loading: !!(key && store), timedOut: false, timer: null, loadTimer: null
   };
   captionSession.ledger = ledger;
   if (!ledger.loading) return Promise.resolve(0);
+  const LEDGER_TIMEOUT = Symbol("ledger-timeout");
   const finish = (units) => {
     if (ledger.loadTimer) {
       clearTimeout(ledger.loadTimer);
@@ -274,6 +292,7 @@ function loadAiTranslationLedger() {
     }
     if (!ledger.loading) return 0;
     ledger.loading = false;
+    if (units === LEDGER_TIMEOUT) ledger.timedOut = true;
     if (!isAiLedgerScopeCurrent(token) || aiLedgerCurrent() !== ledger) return 0;
     const hydrated = Array.isArray(units) ? hydrateAiLedgerUnits(units) : [];
     for (const record of hydrated) ledger.units.set(record[0], record);
@@ -292,10 +311,11 @@ function loadAiTranslationLedger() {
   const timeout = new Promise((resolve) => {
     ledger.loadTimer = setTimeout(() => {
       ledger.loadTimer = null;
-      resolve(null);
+      resolve(LEDGER_TIMEOUT);
     }, AI_LEDGER_LOAD_TIMEOUT_MS);
   });
-  const read = Promise.resolve().then(() => store.get(key)).then((got) => {
+  const pendingWrites = (captionSession.ledgerWriteChain || Promise.resolve()).catch(() => {});
+  const read = pendingWrites.then(() => store.get(key)).then((got) => {
     const record = got && got[key];
     return record && record.v === 1 && record.groups === groups && Array.isArray(record.units)
       ? record.units : [];
