@@ -120,6 +120,26 @@
       : "";
   }
 
+  // A model that double-encodes the alignment protocol puts serialized tuples
+  // or segment objects inside the translation field. Reject those unless the
+  // source cue range itself carries the matching literal syntax.
+  const PROTOCOL_LEAK_PATTERNS = Object.freeze([
+    { target: /\[\s*"?\d+"?\s*,\s*"?\d+"?\s*,\s*"/, source: /\[\s*"?\d+"?\s*,\s*"?\d+"?\s*,/ },
+    { target: /\[\s*\[\s*"?\d+"?\s*,\s*"/, source: /\[\s*\[\s*"?\d+"?\s*,/ },
+    { target: /\{\s*"(?:segments|chunks|start|translation)"\s*:/, source: /\{\s*"(?:segments|chunks|start|translation)"\s*:/ }
+  ]);
+  function protocolLeakReason(itemsValue, offsetValue, countValue, translationValue) {
+    const text = String(translationValue == null ? "" : translationValue);
+    if (!text || (!text.includes("[") && !text.includes("{"))) return "";
+    const source = sourceTextForRange(itemsValue, offsetValue, countValue);
+    for (const pattern of PROTOCOL_LEAK_PATTERNS) {
+      if (pattern.target.test(text) && !pattern.source.test(source)) {
+        return `protocol syntax leaked into translation at offset ${Math.max(0, Math.floor(Number(offsetValue) || 0))}`;
+      }
+    }
+    return "";
+  }
+
   // `>>` is a source-side speaker-turn marker. Return the separators that
   // belong before each aligned translation chunk, without changing the
   // normal compact CJK joining rule for ordinary linguistic chunks.
@@ -200,13 +220,16 @@
         { expected }, segment && segment.start, segment && segment.end, cursor
       );
       const ids = range.ids;
-      const translation = normalizeTranslatedText(segment && segment.translation);
+      const rawTranslation = segment && segment.translation;
+      const translation = normalizeTranslatedText(rawTranslation);
+      const protocolLeak = protocolLeakReason(items, cursor, ids.length, rawTranslation);
       const untranslated = translation && untranslatedRangeReason(
         items, cursor, ids.length, translation, sourceLang, targetLang
       );
-      if (range.error || !ids.length || !translation || untranslated ||
+      if (range.error || !ids.length || !translation || protocolLeak || untranslated ||
           cursor + ids.length > expected.length) {
-        const res = stopOrReject(range.error || untranslated || `invalid segment at cue offset ${cursor}`);
+        const res = stopOrReject(range.error || protocolLeak || untranslated ||
+          `invalid segment at cue offset ${cursor}`);
         if (res === "break") break;
         return res;
       }
@@ -533,6 +556,9 @@
       }
       const chunkIds = chunkResult.ids;
       const translation = aiJsonlChunkTranslation(chunk);
+      const protocolLeak = protocolLeakReason(
+        state.items, chunkOffset, chunkIds.length, Array.isArray(chunk) ? chunk[2] : ""
+      );
       const markerOnly = !translation && aiJsonlChunkMayBeEmpty(
         state, chunkIds, chunkOffset
       );
@@ -540,8 +566,8 @@
         state.items, chunkOffset, chunkIds.length, translation,
         state.sourceLang, state.targetLang
       );
-      if (chunkResult.error || !chunkIds.length || (!translation && !markerOnly) || untranslated) {
-        return reject(chunkResult.error || untranslated ||
+      if (chunkResult.error || !chunkIds.length || protocolLeak || (!translation && !markerOnly) || untranslated) {
+        return reject(chunkResult.error || protocolLeak || untranslated ||
           `invalid JSONL chunk at offset ${state.cursor + ids.length}`);
       }
       if (translation) hasVisibleTranslation = true;
@@ -711,12 +737,15 @@
       }
       const ids = chunkResult.ids;
       const translation = aiJsonlChunkTranslation(chunk);
+      const protocolLeak = protocolLeakReason(
+        state.items, offset, ids.length, Array.isArray(chunk) ? chunk[2] : ""
+      );
       const markerOnly = !translation && aiJsonlChunkMayBeEmpty(state, ids, offset);
       const untranslated = translation && untranslatedRangeReason(
         state.items, offset, ids.length, translation,
         state.sourceLang, state.targetLang
       );
-      if (chunkResult.error || !ids.length || (!translation && !markerOnly) || untranslated) {
+      if (chunkResult.error || !ids.length || protocolLeak || (!translation && !markerOnly) || untranslated) {
         stopped = true;
         break;
       }
@@ -847,6 +876,7 @@
     jsonObjectFromText,
     mergeEmptyAlignedChunks,
     normalizeTranslatedText,
+    protocolLeakReason,
     speakerSwitchSeparators,
     untranslatedRangeReason
   });

@@ -21,6 +21,7 @@
     jsonObjectFromText,
     mergeEmptyAlignedChunks,
     normalizeTranslatedText,
+    protocolLeakReason,
     speakerSwitchSeparators,
     untranslatedRangeReason
   } = internal.__translationProtocol;
@@ -168,16 +169,19 @@
         const range = aiJsonlChunkIds({ expected }, chunk, chunkOffset);
         const chunkIds = range.ids;
         const translation = aiJsonlChunkTranslation(chunk);
+        const protocolLeak = protocolLeakReason(
+          items, chunkOffset, chunkIds.length, Array.isArray(chunk) ? chunk[2] : ""
+        );
         const markerOnly = !translation && aiJsonlChunkMayBeEmpty(
           { items }, chunkIds, chunkOffset
         );
         const untranslated = translation && untranslatedRangeReason(
           items, chunkOffset, chunkIds.length, translation, sourceLang, targetLang
         );
-        if (range.error || !chunkIds.length || (!translation && !markerOnly) || untranslated) {
+        if (range.error || !chunkIds.length || protocolLeak || (!translation && !markerOnly) || untranslated) {
           return reject(range.error
             ? range.error.replace(/JSONL/g, "aligned")
-            : untranslated || `invalid aligned chunk at segment offset ${ids.length}`);
+            : protocolLeak || untranslated || `invalid aligned chunk at segment offset ${ids.length}`);
         }
         if (translation) hasVisibleTranslation = true;
         if (cursor + ids.length + chunkIds.length > completedCount) {
