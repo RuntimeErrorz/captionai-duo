@@ -304,7 +304,7 @@ test("aligned display pages keep each source sentence with its translation", () 
 
 test("manifest metadata, permissions and icons", () => {
   assert.equal(manifest.minimum_chrome_version, "112");
-  assert.equal(manifest.version, "1.6.0");
+  assert.equal(manifest.version, "1.7.0");
   assert.equal(manifest.action.default_title, "__MSG_extName__");
   assert.deepEqual(manifest.permissions, ["storage", "webRequest"]);
   assert.deepEqual(manifest.host_permissions, ["https://*/*"]);
