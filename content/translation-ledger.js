@@ -5,8 +5,9 @@
 // model, extra request parameters, context sizes and prompt version.
 "use strict";
 
-const AI_LEDGER_KEY_PREFIX = "aiLedgerV1:";
-const AI_LEDGER_INDEX_KEY = "aiLedgerIndexV1";
+const AI_LEDGER_KEY_PREFIX = YTDS_SHARED.AI_LEDGER_KEY_PREFIX || "aiLedgerV1:";
+const AI_LEDGER_INDEX_KEY = YTDS_SHARED.AI_LEDGER_INDEX_KEY || "aiLedgerIndexV1";
+const AI_CACHE_CLEAR_REVISION_KEY = YTDS_SHARED.AI_CACHE_CLEAR_REVISION_KEY || "aiTranslationCacheRevision";
 const AI_LEDGER_MAX_VIDEOS = 60;
 const AI_LEDGER_MAX_TOTAL_CHARS = 4000000;
 const AI_LEDGER_WRITE_DELAY_MS = 1500;
@@ -130,7 +131,7 @@ function scheduleAiLedgerWrite() {
 function flushAiLedger(ledgerValue) {
   const ledger = ledgerValue || aiLedgerCurrent();
   const chain = captionSession.ledgerWriteChain || Promise.resolve();
-  if (!ledger || !ledger.key || !ledger.units.size) return chain;
+  if (!ledger || !ledger.key || !ledger.units.size || ledger.discarded) return chain;
   if (ledger.timer) {
     clearTimeout(ledger.timer);
     ledger.timer = null;
@@ -141,6 +142,7 @@ function flushAiLedger(ledgerValue) {
   const needsMerge = !!ledger.timedOut;
   const localSnapshot = new Map(ledger.units);
   captionSession.ledgerWriteChain = chain.then(async () => {
+    if (ledger.discarded) return;
     const mergedMap = new Map();
     if (needsMerge) {
       try {
@@ -159,7 +161,15 @@ function flushAiLedger(ledgerValue) {
     const units = Array.from(mergedMap.values()).sort((a, b) => a[0] - b[0]);
     const record = { v: 1, groups: ledger.groups, units };
     const chars = JSON.stringify(record).length;
-    const got = await store.get({ [AI_LEDGER_INDEX_KEY]: {} });
+    const got = await store.get({
+      [AI_LEDGER_INDEX_KEY]: {},
+      [AI_CACHE_CLEAR_REVISION_KEY]: null
+    });
+    if (ledger.discarded) return;
+    const clearState = got && got[AI_CACHE_CLEAR_REVISION_KEY];
+    const clearRev = Math.max(0, Number(clearState && clearState.rev) || 0);
+    const clearVideo = String(clearState && clearState.videoId || "");
+    if (clearRev > ledger.cacheRevision && (!clearVideo || clearVideo === ledger.videoId)) return;
     const index = got && got[AI_LEDGER_INDEX_KEY] && typeof got[AI_LEDGER_INDEX_KEY] === "object"
       ? got[AI_LEDGER_INDEX_KEY] : {};
     index[key] = { chars, at: Date.now() };
@@ -180,7 +190,7 @@ function flushAiLedger(ledgerValue) {
   return captionSession.ledgerWriteChain;
 }
 
-function resetAiTranslationLedger() {
+function resetAiTranslationLedger(options) {
   const ledger = aiLedgerCurrent();
   if (!ledger) return;
   if (ledger.loadTimer) {
@@ -188,7 +198,15 @@ function resetAiTranslationLedger() {
     ledger.loadTimer = null;
   }
   ledger.loading = false;
-  if (ledger.timer) flushAiLedger(ledger);
+  if (options && options.discardPendingWrite) {
+    ledger.discarded = true;
+    if (ledger.timer) {
+      clearTimeout(ledger.timer);
+      ledger.timer = null;
+    }
+  } else if (ledger.timer) {
+    flushAiLedger(ledger);
+  }
   captionSession.ledger = null;
 }
 
@@ -278,12 +296,18 @@ function loadAiTranslationLedger() {
   const token = aiLedgerScopeToken();
   const groups = captionSession.sentGroups ? captionSession.sentGroups.length : 0;
   const store = aiLedgerStore();
+  const videoId = String(captionSession.cueVideoId || captionSession.currentVideoId || "");
   const ledger = {
-    key, token, groups, units: new Map(),
+    key, videoId, token, groups, units: new Map(),
+    cacheRevision: 0, discarded: false,
     loading: !!(key && store), timedOut: false, timer: null, loadTimer: null
   };
   captionSession.ledger = ledger;
   if (!ledger.loading) return Promise.resolve(0);
+  store.get({ [AI_CACHE_CLEAR_REVISION_KEY]: null }).then((got) => {
+    const state = got && got[AI_CACHE_CLEAR_REVISION_KEY];
+    ledger.cacheRevision = Math.max(0, Number(state && state.rev) || 0);
+  }).catch(() => {});
   const LEDGER_TIMEOUT = Symbol("ledger-timeout");
   const finish = (units) => {
     if (ledger.loadTimer) {

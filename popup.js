@@ -456,6 +456,53 @@ async function onClearDebug() {
     t("debugClearFailed", "诊断日志清空失败，请重试。"), resp && resp.ok ? null : "err");
 }
 
+function showCacheMsg(text, kind) { showStatusMsg("cacheMsg", text, kind); }
+
+function setCacheClearBusy(busy) {
+  const videoBtn = $("clearVideoCache");
+  const allBtn = $("clearAllCache");
+  if (videoBtn) videoBtn.disabled = busy;
+  if (allBtn) allBtn.disabled = busy;
+}
+
+async function onClearTranslationCache(scope) {
+  setCacheClearBusy(true);
+  showCacheMsg(t("cacheClearing", "正在清理缓存…"), null);
+  try {
+    let videoId = "";
+    if (scope === "video") {
+      const tab = await getActiveTab();
+      const tracks = tab && tab.id != null
+        ? await sendToTab(tab.id, { type: "getCaptionTracks" }) : null;
+      videoId = tracks && tracks.ok ? String(tracks.videoId || "").trim() : "";
+      if (!videoId) {
+        showCacheMsg(t("cacheNotYoutube", "请在 YouTube 视频页面清理当前视频缓存。"), "err");
+        return;
+      }
+    }
+    const resp = await sendRuntime({
+      type: "clearTranslationCache",
+      scope: scope === "video" ? "video" : "all",
+      ...(videoId ? { videoId } : {})
+    });
+    if (!resp || !resp.ok) {
+      showCacheMsg(t("cacheClearFailed", "清理缓存失败，请重试。"), "err");
+      return;
+    }
+    refreshEngineStatus();
+    showCacheMsg(
+      scope === "video"
+        ? t("cacheClearedVideo", "已清理当前视频缓存，正在重新翻译。")
+        : t("cacheClearedAll", "已清理全部翻译缓存。"),
+      "ok"
+    );
+  } catch (_e) {
+    showCacheMsg(t("cacheClearFailed", "清理缓存失败，请重试。"), "err");
+  } finally {
+    setCacheClearBusy(false);
+  }
+}
+
 // ---- Token usage ---------------------------------------------------------
 const tokenFormatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 const compactTokenFormatter = new Intl.NumberFormat(undefined, {
@@ -626,6 +673,8 @@ function wire() {
   });
   $("copyDebug").addEventListener("click", onCopyDebug);
   $("clearDebug").addEventListener("click", onClearDebug);
+  $("clearVideoCache").addEventListener("click", () => onClearTranslationCache("video"));
+  $("clearAllCache").addEventListener("click", () => onClearTranslationCache("all"));
   $("resetTokenUsage").addEventListener("click", onResetTokenUsage);
   $("exportConfig").addEventListener("click", onExportConfig);
   $("importConfig").addEventListener("click", () => $("configFileInput").click());

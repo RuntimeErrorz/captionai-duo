@@ -667,6 +667,8 @@ async function aiTranslateBatch(
   };
   entry.promise = (async () => {
     const started = Date.now();
+    const cacheGeneration = typeof currentAiResponseCacheGeneration === "function"
+      ? currentAiResponseCacheGeneration() : 0;
     const cached = bypassCache ? null : await readAiResponseCache(responseCacheId);
     if (cached) {
       if (debug) appendDebug("background", "semantic-batch-cache-hit", {
@@ -749,7 +751,7 @@ async function aiTranslateBatch(
         });
       }
     }
-    if (!result.streamPartial) await writeAiResponseCache(responseCacheId, result);
+    if (!result.streamPartial) await writeAiResponseCache(responseCacheId, result, cacheGeneration);
     return result;
   })().finally(clearInflight);
   // Suppress unhandled rejections on the shared promise if all subscribers detach.

@@ -18,6 +18,9 @@
   // Identity of the translation prompt and output protocol. Response caches
   // and the per-video ledger are invalidated whenever it changes.
   const AI_PROMPT_CACHE_VERSION = "prompt-v35-line-discipline-jsonl";
+  const AI_LEDGER_KEY_PREFIX = "aiLedgerV1:";
+  const AI_LEDGER_INDEX_KEY = "aiLedgerIndexV1";
+  const AI_CACHE_CLEAR_REVISION_KEY = "aiTranslationCacheRevision";
   const AI_EXTRA_BODY_MAX_CHARS = 4096;
   const AI_EXTRA_BODY_MAX_DEPTH = 8;
   const AI_EXTRA_BODY_MAX_KEYS = 128;
@@ -605,7 +608,8 @@
     normalizeAiRateLimitRpm,
     normalizeAiMaxConcurrency,
     aiHostPermissionPattern,
-    TARGET_LANGS, AI_DEFAULT_BASE_URL, AI_DEFAULT_MODEL, AI_PROMPT_CACHE_VERSION, DEFAULTS, FONT_STACKS,
+    TARGET_LANGS, AI_DEFAULT_BASE_URL, AI_DEFAULT_MODEL, AI_PROMPT_CACHE_VERSION,
+    AI_LEDGER_KEY_PREFIX, AI_LEDGER_INDEX_KEY, AI_CACHE_CLEAR_REVISION_KEY, DEFAULTS, FONT_STACKS,
     normalizeTargetLang,
     isSameLanguage, normalizeAiBaseUrl, aiEndpointKind,
     aiChatCompletionsUrl, aiCredentialScope, aiRequestProfileScope,

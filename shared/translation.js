@@ -120,17 +120,19 @@
       : "";
   }
 
-  // A model that double-encodes the alignment protocol puts serialized tuples
-  // or segment objects inside the translation field. Reject those unless the
-  // source cue range itself carries the matching literal syntax.
+  // A model that double-encodes the alignment protocol or JSON escapes puts
+  // serialized tuples, segment objects, or literal \uXXXX escapes inside the
+  // translation field. Reject those unless the source cue range itself carries
+  // the matching literal syntax.
   const PROTOCOL_LEAK_PATTERNS = Object.freeze([
     { target: /\[\s*"?\d+"?\s*,\s*"?\d+"?\s*,\s*"/, source: /\[\s*"?\d+"?\s*,\s*"?\d+"?\s*,/ },
     { target: /\[\s*\[\s*"?\d+"?\s*,\s*"/, source: /\[\s*\[\s*"?\d+"?\s*,/ },
-    { target: /\{\s*"(?:segments|chunks|start|translation)"\s*:/, source: /\{\s*"(?:segments|chunks|start|translation)"\s*:/ }
+    { target: /\{\s*"(?:segments|chunks|start|translation)"\s*:/, source: /\{\s*"(?:segments|chunks|start|translation)"\s*:/ },
+    { target: /\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]{1,6}\})/, source: /\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]{1,6}\})/ }
   ]);
   function protocolLeakReason(itemsValue, offsetValue, countValue, translationValue) {
     const text = String(translationValue == null ? "" : translationValue);
-    if (!text || (!text.includes("[") && !text.includes("{"))) return "";
+    if (!text || (!text.includes("[") && !text.includes("{") && !text.includes("\\"))) return "";
     const source = sourceTextForRange(itemsValue, offsetValue, countValue);
     for (const pattern of PROTOCOL_LEAK_PATTERNS) {
       if (pattern.target.test(text) && !pattern.source.test(source)) {

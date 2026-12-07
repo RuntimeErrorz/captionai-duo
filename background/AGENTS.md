@@ -25,7 +25,8 @@
 - Treat stored and incoming diagnostic entries as untrusted legacy data. Apply
   shared recursive redaction before persistence and again when exporting. Reject
   content-tab senders (`sender.tab`) on popup-only handlers (`getDebugLogs`,
-  `clearDebugLogs`, `getAiTokenUsage`, `resetAiTokenUsage`).
+  `clearDebugLogs`, `clearTranslationCache`, `getAiTokenUsage`,
+  `resetAiTokenUsage`).
 - `manifest.json` grants `https://*/*` at install time so HTTPS API endpoints
   work without extra prompts, while `http://localhost/*` and `http://127.0.0.1/*`
   stay in `optional_host_permissions` and are requested per origin from the

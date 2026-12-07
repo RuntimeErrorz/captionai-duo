@@ -184,6 +184,17 @@
       </div>
     </section>
 
+    <!-- ============================ 翻译缓存 ============================ -->
+    <section class="card" id="panel-cache"
+             data-workspace-panel="tools" hidden>
+      <h2 class="card-title" data-i18n="secTranslationCache">翻译缓存</h2>
+      <div class="debug-actions">
+        <button type="button" id="clearVideoCache" data-i18n="cacheClearVideo">清理当前视频</button>
+        <button type="button" id="clearAllCache" data-i18n="cacheClearAll">清理全部缓存</button>
+      </div>
+      <p class="export-msg" id="cacheMsg" role="status" aria-live="polite" hidden></p>
+    </section>
+
     <!-- ============================ 诊断日志 ============================ -->
     <section class="card" id="panel-debug"
              data-workspace-panel="tools" hidden>

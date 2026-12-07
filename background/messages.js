@@ -313,6 +313,24 @@ function handleTranslateBatch(msg, sender, sendResponse) {
   return true;
 }
 
+function handleClearTranslationCache(msg, sender, sendResponse) {
+  if (!isExtensionPageSender(sender)) {
+    sendResponse({ ok: false, error: "untrusted sender", errorCode: "AI_UNTRUSTED_SENDER" });
+    return false;
+  }
+  const scope = msg && msg.scope === "video" ? "video" : "all";
+  const videoId = scope === "video" ? String(msg && msg.videoId || "").trim() : "";
+  if (scope === "video" && !/^[A-Za-z0-9_-]{6,32}$/.test(videoId)) {
+    sendResponse({ ok: false, error: "invalid video id" });
+    return false;
+  }
+  return respondAsync(
+    clearAiTranslationCache(videoId),
+    sendResponse,
+    (result) => ({ ok: true, ...result })
+  );
+}
+
 const RUNTIME_MESSAGE_HANDLERS = Object.freeze({
   getAiTokenUsage: (_msg, sender, sendResponse) =>
     respondPopupAsync(sender, sendResponse, () => currentAiTokenUsage(), (usage) => ({ ok: true, usage })),
@@ -323,6 +341,7 @@ const RUNTIME_MESSAGE_HANDLERS = Object.freeze({
     respondPopupAsync(sender, sendResponse, () => exportDebugLogs(), (logs) => ({ ok: true, logs })),
   clearDebugLogs: (_msg, sender, sendResponse) =>
     respondPopupAsync(sender, sendResponse, () => clearDebugLogs(), () => ({ ok: true })),
+  clearTranslationCache: handleClearTranslationCache,
   cancelAiTranslation: handleCancelAiTranslation,
   cancelAiTranslationRequest: handleCancelAiTranslationRequest,
   promoteAiTranslationRequest: handlePromoteAiTranslationRequest,

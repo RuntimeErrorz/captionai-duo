@@ -218,8 +218,34 @@ const AI_REFLOW_KEYS = new Set([
   "transFont", "transSize", "transFullscreenSize"
 ]);
 
+function restartAiTranslationSession(reason, options) {
+  resetCaptionSessionState(reason, options);
+  if (captionSession.sentGroups && captionSession.sentGroups.length) {
+    buildSemanticCommitRegions();
+    if (typeof loadAiTranslationLedger === "function") loadAiTranslationLedger();
+  }
+  if (captionSession.cueTimer) setTranslation("", "");
+  if (captionSession.cueList) cueTick();
+}
+
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "sync" || !extensionContextAlive()) return;
+  if (!extensionContextAlive()) return;
+  if (area === "local") {
+    const change = changes && changes[YTDS_SHARED.AI_CACHE_CLEAR_REVISION_KEY];
+    const next = change && change.newValue;
+    const prev = change && change.oldValue;
+    const nextRev = Math.max(0, Number(next && next.rev) || 0);
+    const prevRev = Math.max(0, Number(prev && prev.rev) || 0);
+    if (nextRev > prevRev && settings.enabled) {
+      const targetVideo = String(next && next.videoId || "");
+      const activeVideo = String(captionSession.cueVideoId || captionSession.currentVideoId || "");
+      if (!targetVideo || (activeVideo && targetVideo === activeVideo)) {
+        restartAiTranslationSession("cache-cleared", { discardLedger: true });
+      }
+    }
+    return;
+  }
+  if (area !== "sync") return;
   let needRetranslate = false;
   let needDisplayReflow = false;
   // Scheduling settings never invalidate in-flight work: its translations stay
@@ -273,15 +299,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (needDisplayReflow) scheduleAiDisplayReflow(true);
   if (enabledChanged) syncCaptions();   // master switch flipped from popup
   if (needRetranslate && settings.enabled) {
-    resetCaptionSessionState("settings-change");
-    if (captionSession.sentGroups && captionSession.sentGroups.length) {
-      buildSemanticCommitRegions();
-      if (typeof loadAiTranslationLedger === "function") loadAiTranslationLedger();
-    }
-    if (captionSession.cueTimer) {
-      setTranslation("", "");
-    }
-    if (captionSession.cueList) cueTick();
+    restartAiTranslationSession("settings-change");
   } else if (prefetchChanged) {
     if (lookaheadShrank) cancelAiPrefetchRequests();
     if (settings.enabled && captionSession.activeGroupIdx >= 0) {

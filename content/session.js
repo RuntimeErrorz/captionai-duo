@@ -154,7 +154,9 @@ function resetCaptionSessionState(reason, options) {
     captionSession.cueVideoId || captionSession.currentVideoId || ""
   );
   captionSession.ledgerGeneration++;
-  if (typeof resetAiTranslationLedger === "function") resetAiTranslationLedger();
+  if (typeof resetAiTranslationLedger === "function") {
+    resetAiTranslationLedger({ discardPendingWrite: !!opts.discardLedger });
+  }
   const token = invalidateCaptionSession(reason);
 
   if (opts.cancelRemote !== false && previousVideoId && extensionContextAlive()) {

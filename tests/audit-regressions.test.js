@@ -393,13 +393,17 @@ test("popup-only message handlers reject senders coming from content tabs", asyn
     },
     exportDebugLogs: async () => "logs",
     clearDebugLogs: async () => {},
+    clearAiTranslationCache: async () => ({ clearedVideos: 0, clearedResponses: 0, videoId: "" }),
     currentAiTokenUsage: async () => ({}),
     resetAiTokenUsage: async () => ({})
   };
   vm.createContext(context);
   vm.runInContext(read("background/messages.js"), context, { filename: "background/messages.js" });
 
-  for (const type of ["getDebugLogs", "clearDebugLogs", "getAiTokenUsage", "resetAiTokenUsage"]) {
+  for (const type of [
+    "getDebugLogs", "clearDebugLogs", "clearTranslationCache",
+    "getAiTokenUsage", "resetAiTokenUsage"
+  ]) {
     const reply = await new Promise((resolve) => {
       messageListener({ type }, { tab: { id: 3 } }, resolve);
     });

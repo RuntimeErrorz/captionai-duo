@@ -61,6 +61,7 @@ const aiActiveByTab = new Map();
 const aiControllers = new Map();
 const aiResponseCache = new Map();
 let aiResponseCacheChars = 0;
+let aiResponseCacheGeneration = 0;
 const emptyAiTokenUsage = () => ({
   promptTokens: 0,
   completionTokens: 0,
@@ -360,8 +361,15 @@ async function readAiResponseCache(key) {
   return cloneCachedTranslations(entry.value, true);
 }
 
-async function writeAiResponseCache(key, translations) {
+function currentAiResponseCacheGeneration() {
+  return aiResponseCacheGeneration;
+}
+
+async function writeAiResponseCache(key, translations, expectedGeneration) {
   await aiResponseCacheReady;
+  if (Number.isInteger(expectedGeneration) && expectedGeneration !== aiResponseCacheGeneration) {
+    return;
+  }
   const value = {
     translations: Array.from(translations || [], (item) => ({ ...item })),
     deferredIds: Array.isArray(translations && translations.deferredIds)
@@ -376,6 +384,70 @@ async function writeAiResponseCache(key, translations) {
   aiResponseCacheChars += chars;
   trimAiResponseCache();
   persistAiResponseCache();
+}
+
+function cancelAiTranslationsForVideo(videoId) {
+  const target = String(videoId || "");
+  for (const set of Array.from(aiControllers.values())) {
+    for (const entry of Array.from(set)) {
+      if (!target || entry.videoId === target) entry.controller.abort();
+    }
+  }
+}
+
+async function clearAiTranslationCache(videoIdValue) {
+  const rawVideoId = String(videoIdValue == null ? "" : videoIdValue).trim();
+  const videoId = rawVideoId && /^[A-Za-z0-9_-]{6,32}$/.test(rawVideoId) ? rawVideoId : "";
+  await aiResponseCacheReady;
+  aiResponseCacheGeneration++;
+  const clearedResponses = aiResponseCache.size;
+  aiResponseCache.clear();
+  aiResponseCacheChars = 0;
+  if (sessionStore) {
+    await sessionStore.set({ [AI_RESPONSE_CACHE_KEY]: [], ytdsAiStatus: null }).catch(() => {});
+  }
+  cancelAiTranslationsForVideo(videoId);
+
+  let clearedVideos = 0;
+  const localStore = chrome.storage && chrome.storage.local;
+  if (localStore) {
+    const prefix = YTDS_SHARED.AI_LEDGER_KEY_PREFIX || "aiLedgerV1:";
+    const indexKey = YTDS_SHARED.AI_LEDGER_INDEX_KEY || "aiLedgerIndexV1";
+    const clearRevKey = YTDS_SHARED.AI_CACHE_CLEAR_REVISION_KEY || "aiTranslationCacheRevision";
+    let allKeys = [];
+    if (typeof localStore.getKeys === "function") {
+      allKeys = await localStore.getKeys().catch(() => []);
+    } else {
+      const all = await localStore.get(null).catch(() => ({}));
+      allKeys = Object.keys(all || {});
+    }
+    const targetPrefix = videoId ? `${prefix}${videoId}:` : prefix;
+    const ledgerKeys = allKeys.filter((key) => key.startsWith(targetPrefix));
+    clearedVideos = ledgerKeys.length;
+    if (!videoId) {
+      const toRemove = allKeys.filter((key) => key === indexKey || key.startsWith(prefix));
+      if (toRemove.length) await localStore.remove(toRemove).catch(() => {});
+    } else if (ledgerKeys.length) {
+      await localStore.remove(ledgerKeys).catch(() => {});
+      const gotIndex = await localStore.get({ [indexKey]: {} }).catch(() => ({}));
+      const index = gotIndex && gotIndex[indexKey] && typeof gotIndex[indexKey] === "object"
+        ? { ...gotIndex[indexKey] } : {};
+      let indexChanged = false;
+      for (const key of ledgerKeys) {
+        if (Object.prototype.hasOwnProperty.call(index, key)) {
+          delete index[key];
+          indexChanged = true;
+        }
+      }
+      if (indexChanged) await localStore.set({ [indexKey]: index }).catch(() => {});
+    }
+    const gotRev = await localStore.get({ [clearRevKey]: null }).catch(() => ({}));
+    const prevRev = Math.max(0, Number(gotRev && gotRev[clearRevKey] && gotRev[clearRevKey].rev) || 0);
+    await localStore.set({
+      [clearRevKey]: { rev: prevRev + 1, videoId, at: Date.now() }
+    }).catch(() => {});
+  }
+  return { clearedVideos, clearedResponses, videoId };
 }
 
 function appendDebug(scope, event, data) {
