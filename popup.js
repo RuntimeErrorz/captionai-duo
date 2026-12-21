@@ -223,6 +223,7 @@ function paintCaptionTrackOptions(response) {
   if (!select || !translationSelect || !hint) return;
   const tracks = Array.isArray(response && response.tracks)
     ? response.tracks.map(safeCaptionTrack).filter(Boolean).slice(0, 100) : [];
+  const notYoutube = Boolean(response && response.notYoutube) && tracks.length === 0;
   const wanted = String(response && response.selectedTrackId || "auto");
   const preferredTrackId = String(response && response.preferredTrackId || "");
   const displayedTrackId = wanted === "auto" ? preferredTrackId : wanted;
@@ -230,7 +231,8 @@ function paintCaptionTrackOptions(response) {
   const paintKey = JSON.stringify([
     tracks.map((track) => [track.id, track.label]),
     displayedTrackId,
-    wantedTranslation
+    wantedTranslation,
+    notYoutube
   ]);
   if (paintKey === lastCaptionTrackPaintKey) return;
   lastCaptionTrackPaintKey = paintKey;
@@ -253,12 +255,14 @@ function paintCaptionTrackOptions(response) {
   if (originalOptions.length) {
     select.replaceChildren(...originalOptions);
   } else {
-    const loading = document.createElement("option");
-    loading.value = "";
-    loading.textContent = t("captionTrackLoading", "Reading this video's caption tracks…");
-    loading.disabled = true;
-    loading.selected = true;
-    select.replaceChildren(loading);
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = notYoutube
+      ? t("captionTrackUnavailable", "未检测到视频")
+      : t("captionTrackLoadingShort", "读取中…");
+    placeholder.disabled = true;
+    placeholder.selected = true;
+    select.replaceChildren(placeholder);
   }
   select.disabled = originalOptions.length === 0;
   translationSelect.replaceChildren(...translationOptions);
@@ -274,7 +278,9 @@ function paintCaptionTrackOptions(response) {
     hint.textContent = "";
     hint.hidden = true;
   } else {
-    hint.textContent = t("captionTrackLoading", "Reading this video's caption tracks…");
+    hint.textContent = notYoutube
+      ? t("captionTrackNotYoutube", "仅在 YouTube 视频页可用")
+      : t("captionTrackLoading", "正在读取字幕轨…");
     hint.hidden = false;
   }
   hint.classList.remove("warn");
@@ -314,7 +320,7 @@ async function refreshCaptionTracks() {
     if (response && response.ok) {
       paintCaptionTrackOptions(response);
     } else {
-      paintCaptionTrackOptions({ tracks: [], selectedTrackId: "auto" });
+      paintCaptionTrackOptions({ tracks: [], selectedTrackId: "auto", notYoutube: true });
     }
   } finally {
     captionTrackRefreshInFlight = false;

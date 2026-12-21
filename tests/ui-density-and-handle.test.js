@@ -2,9 +2,12 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const vm = require("node:vm");
+const { loadShared } = require("./helpers");
 
 const root = path.resolve(__dirname, "..");
 const contentCss = fs.readFileSync(path.join(root, "content.css"), "utf8");
+const stateUiSource = fs.readFileSync(path.join(root, "content", "state-ui.js"), "utf8");
 
 function rule(css, selector) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -13,26 +16,205 @@ function rule(css, selector) {
   return match[1];
 }
 
-function pixelValue(declarations, property) {
-  const match = declarations.match(new RegExp(`${property}\\s*:\\s*(\\d+)px`));
-  assert.ok(match, `missing pixel declaration: ${property}`);
-  return Number(match[1]);
+function createDragTestHarness() {
+  const saved = [];
+  const timers = [];
+  const makeEl = (tag) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag || "div").toUpperCase(),
+      id: "",
+      className: "",
+      textContent: "",
+      children: [],
+      parentNode: null,
+      isConnected: false,
+      capturedPointers: [],
+      releasedPointers: [],
+      style: {
+        setProperty(k, v) { this[k] = v; }
+      },
+      classList: {
+        add(...names) { names.forEach((n) => classes.add(n)); },
+        remove(...names) { names.forEach((n) => classes.delete(n)); },
+        toggle(name, force) {
+          if (force === undefined) {
+            if (classes.has(name)) { classes.delete(name); return false; }
+            classes.add(name); return true;
+          }
+          if (force) classes.add(name); else classes.delete(name);
+          return !!force;
+        },
+        contains(name) { return classes.has(name); }
+      },
+      appendChild(child) {
+        child.parentNode = el;
+        child.isConnected = el.isConnected;
+        el.children.push(child);
+        return child;
+      },
+      remove() {
+        el.isConnected = false;
+        if (el.parentNode) {
+          el.parentNode.children = el.parentNode.children.filter((c) => c !== el);
+          el.parentNode = null;
+        }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, eventInit = {}) {
+        const event = {
+          type,
+          button: 0,
+          pointerId: 1,
+          clientX: 0,
+          clientY: 0,
+          currentTarget: el,
+          defaultPrevented: false,
+          propagationStopped: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this.propagationStopped = true; },
+          ...eventInit
+        };
+        for (const fn of (listeners.get(type) || [])) fn(event);
+        return event;
+      },
+      setPointerCapture(id) { el.capturedPointers.push(id); },
+      releasePointerCapture(id) { el.releasedPointers.push(id); },
+      getBoundingClientRect() { return { top: 400, left: 100, width: 800, height: 60 }; }
+    };
+    return el;
+  };
+
+  const player = makeEl("div");
+  player.id = "movie_player";
+  player.isConnected = true;
+  player.getBoundingClientRect = () => ({ top: 0, left: 0, width: 1000, height: 500 });
+
+  const context = {
+    YTDS_SHARED: loadShared(),
+    window: {},
+    location: { href: "https://www.youtube.com/watch?v=abcdefghijk" },
+    Date,
+    Math,
+    Number,
+    String,
+    Set,
+    Map,
+    Array,
+    Object,
+    Promise,
+    Uint32Array,
+    setTimeout(fn) {
+      const id = timers.length + 1;
+      timers.push({ id, fn, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const entry = timers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    document: {
+      documentElement: makeEl("html"),
+      createElement: makeEl,
+      querySelector(sel) {
+        if (sel === "#movie_player" || sel === ".html5-video-player") return player;
+        return null;
+      }
+    },
+    chrome: {
+      runtime: { id: "test-ext" },
+      i18n: { getMessage: () => "" },
+      storage: {
+        sync: {
+          get(_k, cb) { cb({}); },
+          set(obj) { saved.push({ ...obj }); }
+        },
+        onChanged: { addListener() {} }
+      }
+    },
+    captionSession: {},
+    observeSemanticLayout() {},
+    emitDebug() {},
+    stopCueLoop() {},
+    stopPlayerToggle() {}
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(stateUiSource, context, { filename: "content/state-ui.js" });
+  const overlay = vm.runInContext("ensureOverlay()", context);
+  const panel = overlay.children.find((c) => c.className === "ytds-panel");
+  const flushTimers = () => {
+    for (const entry of timers) {
+      if (!entry.cleared) {
+        entry.cleared = true;
+        entry.fn();
+      }
+    }
+  };
+  return { context, overlay, panel, saved, flushTimers };
 }
 
-test("subtitle drag handle has a large target without enlarging its visual grip", () => {
-  const handle = rule(contentCss, ".ytds-handle");
-  assert.ok(pixelValue(handle, "width") >= 44);
-  assert.ok(pixelValue(handle, "height") >= 44);
-  assert.match(handle, /pointer-events\s*:\s*none/);
-
-  const visual = rule(contentCss, ".ytds-handle::before");
-  assert.ok(pixelValue(visual, "width") < pixelValue(handle, "width"));
-  assert.ok(pixelValue(visual, "height") < pixelValue(handle, "height"));
+test("subtitle panel becomes vertically draggable when visible without a corner handle", () => {
+  assert.doesNotMatch(contentCss, /\.ytds-handle\b/, "corner drag handle CSS should be removed");
+  const panel = rule(contentCss, ".ytds-panel");
+  assert.match(panel, /pointer-events\s*:\s*none/);
+  assert.match(panel, /touch-action\s*:\s*none/);
+  assert.match(panel, /user-select\s*:\s*none/);
   assert.match(
     contentCss,
-    /\.ytds-handle\.ytds-dragging\s*\{[^}]*pointer-events\s*:\s*auto/,
-    "the larger transparent target must only intercept input while visible or dragging"
+    /#movie_player:not\(\.ytp-autohide\)\s+#ytds-overlay:not\(\.ytds-empty\)\s+\.ytds-panel[\s\S]*?#ytds-overlay\.ytds-dragging\s+\.ytds-panel\s*\{[^}]*pointer-events\s*:\s*auto[^}]*cursor\s*:\s*move\b/
   );
+});
+
+test("dragging directly on the subtitle panel moves vertically only, suppresses trailing click, and resets on dblclick", () => {
+  const { context, overlay, panel, saved, flushTimers } = createDragTestHarness();
+  assert.equal(overlay.children.some((c) => c.className === "ytds-handle"), false);
+
+  // Horizontal-only movement on the subtitle panel must not enter custom mode or suppress click.
+  panel.dispatch("pointerdown", { pointerId: 7, clientX: 500, clientY: 430 });
+  assert.equal(overlay.classList.contains("ytds-dragging"), true);
+  assert.deepEqual(panel.capturedPointers, [7]);
+
+  panel.dispatch("pointermove", { pointerId: 7, clientX: 640, clientY: 431 });
+  panel.dispatch("pointerup", { pointerId: 7, clientX: 640, clientY: 431 });
+  assert.deepEqual(panel.releasedPointers, [7]);
+  assert.equal(overlay.classList.contains("ytds-dragging"), false);
+  assert.equal(vm.runInContext("settings.posMode", context), "preset");
+  flushTimers();
+  assert.equal(saved.length, 0);
+
+  const bareClick = panel.dispatch("click");
+  assert.equal(bareClick.propagationStopped, false, "bare click on subtitle should reach the player");
+
+  // Vertical drag on the subtitle panel enters custom mode with horizontal center locked.
+  panel.dispatch("pointerdown", { pointerId: 8, clientX: 500, clientY: 430 });
+  panel.dispatch("pointermove", { pointerId: 8, clientX: 720, clientY: 250 });
+  panel.dispatch("pointerup", { pointerId: 8, clientX: 720, clientY: 250 });
+
+  assert.equal(vm.runInContext("settings.posMode", context), "custom");
+  assert.equal(vm.runInContext("settings.posXpct", context), 50);
+  assert.equal(vm.runInContext("settings.posYpct", context), 50);
+  assert.equal(overlay.style.left, "50%");
+  assert.equal(overlay.style.top, "50%");
+
+  const dragClick = panel.dispatch("click");
+  assert.equal(dragClick.propagationStopped, true, "trailing click after a real drag must be suppressed");
+
+  flushTimers();
+  assert.deepEqual(saved, [{ posMode: "custom", posXpct: 50, posYpct: 50 }]);
+
+  // Double-clicking the subtitle panel resets back to preset mode.
+  const dbl = panel.dispatch("dblclick");
+  assert.equal(dbl.propagationStopped, true);
+  assert.equal(vm.runInContext("settings.posMode", context), "preset");
+  assert.deepEqual(saved[saved.length - 1], { posMode: "preset" });
 });
 
 test("grid row ordering and continuous panel surface are gated by ytds-two-lines", () => {

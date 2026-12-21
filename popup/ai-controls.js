@@ -92,6 +92,40 @@ async function clearAiSessionStatus() {
   }
 }
 
+function activateAiConfigTab(tab) {
+  const next = tab === "advanced" ? "advanced" : "basic";
+  const basic = $("aiConfigBasic");
+  const advanced = $("aiConfigAdvanced");
+  if (basic) basic.hidden = next !== "basic";
+  if (advanced) advanced.hidden = next !== "advanced";
+  document.querySelectorAll("#aiConfigTabs .tab").forEach((button) => {
+    const on = button.dataset.aiTab === next;
+    button.classList.toggle("on", on);
+    button.setAttribute("aria-selected", String(on));
+  });
+}
+
+function wireAiConfigTabs() {
+  const tabs = $("aiConfigTabs");
+  if (!tabs) return;
+  tabs.addEventListener("click", (e) => {
+    const button = e.target && e.target.closest ? e.target.closest(".tab") : null;
+    if (!button || !button.dataset.aiTab) return;
+    activateAiConfigTab(button.dataset.aiTab);
+  });
+  tabs.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const buttons = Array.from(tabs.querySelectorAll(".tab"));
+    const index = buttons.indexOf(document.activeElement);
+    if (index < 0 || buttons.length < 2) return;
+    e.preventDefault();
+    const target = buttons[(index + (e.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length];
+    target.focus();
+    activateAiConfigTab(target.dataset.aiTab);
+  });
+  activateAiConfigTab("basic");
+}
+
 function wireAiTuningField([id, normalize, profileField]) {
   $(id).addEventListener("change", async (e) => {
     const value = normalize(e.target.value);
@@ -184,4 +218,5 @@ function wireAiConnectionControls() {
     }
   });
   AI_TUNING_FIELDS.forEach(wireAiTuningField);
+  wireAiConfigTabs();
 }

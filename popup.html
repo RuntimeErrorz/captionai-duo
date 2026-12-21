@@ -22,14 +22,18 @@
     <!-- ============================ 翻译 ============================ -->
     <section class="card caption-track-section" id="panel-caption-tracks"
              data-workspace-panel="translation">
-      <h2 class="card-title" data-i18n="secCaptionTracks">字幕轨道</h2>
+      <div class="card-head caption-track-head">
+        <h2 class="card-title" data-i18n="secCaptionTracks">字幕轨道</h2>
+        <p id="captionTrackHint" class="engine-hint" aria-live="polite"
+           data-i18n="captionTrackLoading">正在读取字幕轨…</p>
+      </div>
       <div class="compact-grid grid-2">
         <div class="field">
           <label for="captionTrackSelect" data-i18n="captionTrackLabel">原文语言</label>
           <select id="captionTrackSelect" aria-label="原文语言"
                   data-i18n-aria="captionTrackLabel">
-            <option value="" disabled selected data-i18n="captionTrackLoading">
-              正在读取当前视频字幕轨…
+            <option value="" disabled selected data-i18n="captionTrackLoadingShort">
+              读取中…
             </option>
           </select>
         </div>
@@ -41,8 +45,6 @@
           </select>
         </div>
       </div>
-      <p id="captionTrackHint" class="engine-hint" aria-live="polite"
-         data-i18n="captionTrackLoading">正在读取当前视频字幕轨…</p>
     </section>
 
     <section class="card" id="panel-translation"
@@ -76,84 +78,100 @@
 
         <div class="section-divider configuration-divider" role="separator"></div>
 
-        <div class="compact-grid grid-2 translation-basics">
-          <div class="field">
-            <label for="targetLang" data-i18n="targetLang">目标语言</label>
-            <select id="targetLang">
-              <option value="zh-CN">中文（简体）</option>
-              <option value="en">English</option>
-              <option value="ja">日本語</option>
-              <option value="ko">한국어</option>
-              <option value="es">Español</option>
-              <option value="fr">Français</option>
-              <option value="de">Deutsch</option>
-              <option value="ru">Русский</option>
-              <option value="pt">Português</option>
-              <option value="it">Italiano</option>
-              <option value="ar">العربية</option>
-              <option value="hi">हिन्दी</option>
-              <option value="id">Indonesia</option>
-              <option value="th">ไทย</option>
-              <option value="vi">Tiếng Việt</option>
-            </select>
+        <div class="tabs ai-config-tabs" id="aiConfigTabs" role="tablist"
+             aria-label="模型配置分类" data-i18n-aria="aiConfigTabsAria">
+          <button class="tab on" id="aiTabBasic" data-ai-tab="basic" type="button"
+                  role="tab" aria-controls="aiConfigBasic" aria-selected="true"
+                  data-i18n="aiConfigTabBasic">基础</button>
+          <button class="tab" id="aiTabAdvanced" data-ai-tab="advanced" type="button"
+                  role="tab" aria-controls="aiConfigAdvanced" aria-selected="false"
+                  data-i18n="aiConfigTabAdvanced">高级</button>
+        </div>
+
+        <div id="aiConfigBasic" class="ai-config-panel" role="tabpanel"
+             aria-labelledby="aiTabBasic">
+          <div class="compact-grid grid-2 translation-basics">
+            <div class="field">
+              <label for="targetLang" data-i18n="targetLang">目标语言</label>
+              <select id="targetLang">
+                <option value="zh-CN">中文（简体）</option>
+                <option value="en">English</option>
+                <option value="ja">日本語</option>
+                <option value="ko">한국어</option>
+                <option value="es">Español</option>
+                <option value="fr">Français</option>
+                <option value="de">Deutsch</option>
+                <option value="ru">Русский</option>
+                <option value="pt">Português</option>
+                <option value="it">Italiano</option>
+                <option value="ar">العربية</option>
+                <option value="hi">हिन्दी</option>
+                <option value="id">Indonesia</option>
+                <option value="th">ไทย</option>
+                <option value="vi">Tiếng Việt</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="aiModel" data-i18n="aiModel">模型</label>
+              <input id="aiModel" type="text" autocomplete="off"
+                     spellcheck="false" placeholder="model-name" />
+            </div>
           </div>
+
           <div class="field">
-            <label for="aiModel" data-i18n="aiModel">模型</label>
-            <input id="aiModel" type="text" autocomplete="off"
-                   spellcheck="false" placeholder="model-name" />
+            <label for="aiBaseUrl" data-i18n="aiBaseUrl">API Base URL</label>
+            <input id="aiBaseUrl" type="text" inputmode="url" autocomplete="off"
+                   spellcheck="false" placeholder="https://api.deepseek.com" />
+          </div>
+
+          <div class="field">
+            <label for="aiApiKey" data-i18n="aiApiKey">API Key</label>
+            <div class="api-key-row">
+              <input id="aiApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-..." />
+              <button id="toggleApiKey" type="button" data-i18n="showApiKey">显示</button>
+              <button id="clearApiKey" type="button" data-i18n="clearApiKey">删除</button>
+            </div>
           </div>
         </div>
 
-        <div class="field">
-          <label for="aiBaseUrl" data-i18n="aiBaseUrl">API Base URL</label>
-          <input id="aiBaseUrl" type="text" inputmode="url" autocomplete="off"
-                 spellcheck="false" placeholder="https://api.deepseek.com" />
-        </div>
+        <div id="aiConfigAdvanced" class="ai-config-panel" role="tabpanel"
+             aria-labelledby="aiTabAdvanced" hidden>
+          <div class="compact-grid grid-2">
+            <div class="field">
+              <label for="aiContextPast" data-i18n="aiContextPast">上文条数</label>
+              <input id="aiContextPast" type="number" min="0" max="20" step="1" inputmode="numeric" />
+            </div>
+            <div class="field">
+              <label for="aiContextFuture" data-i18n="aiContextFuture">下文条数</label>
+              <input id="aiContextFuture" type="number" min="0" max="20" step="1" inputmode="numeric" />
+            </div>
+            <div class="field">
+              <label for="aiPrefetchBatches" data-i18n="aiPrefetchBatches">预加载批数</label>
+              <input id="aiPrefetchBatches" type="number" min="0" max="10" step="1" inputmode="numeric" />
+            </div>
+            <div class="field">
+              <label for="aiRequestItems" data-i18n="aiRequestItems">单次请求条数</label>
+              <input id="aiRequestItems" type="number" min="32" max="320" step="16" inputmode="numeric" />
+            </div>
+            <div class="field">
+              <label for="aiRateLimitRpm" data-i18n="aiRateLimitRpm">每分钟请求上限</label>
+              <input id="aiRateLimitRpm" type="number" min="0" max="600" step="1" inputmode="numeric"
+                     data-i18n-title="aiRateLimitRpmHint" title="0 表示不限制" />
+            </div>
+            <div class="field">
+              <label for="aiMaxConcurrency" data-i18n="aiMaxConcurrency">最大并发请求</label>
+              <input id="aiMaxConcurrency" type="number" min="1" max="16" step="1" inputmode="numeric"
+                     data-i18n-title="aiMaxConcurrencyHint" title="同时进行的翻译请求数上限" />
+            </div>
+          </div>
 
-        <div class="field">
-          <label for="aiApiKey" data-i18n="aiApiKey">API Key</label>
-          <div class="api-key-row">
-            <input id="aiApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-..." />
-            <button id="toggleApiKey" type="button" data-i18n="showApiKey">显示</button>
-            <button id="clearApiKey" type="button" data-i18n="clearApiKey">删除</button>
-          </div>
-        </div>
-
-        <div class="compact-grid grid-2">
           <div class="field">
-            <label for="aiContextPast" data-i18n="aiContextPast">上文条数</label>
-            <input id="aiContextPast" type="number" min="0" max="20" step="1" inputmode="numeric" />
+            <label for="aiExtraBody" data-i18n="aiExtraBody">请求参数（JSON）</label>
+            <textarea id="aiExtraBody" rows="3" autocomplete="off" spellcheck="false"
+                      placeholder='{"enable_thinking":false}'></textarea>
+            <p id="aiExtraBodyMsg" class="engine-hint" role="status"
+               aria-live="polite" hidden></p>
           </div>
-          <div class="field">
-            <label for="aiContextFuture" data-i18n="aiContextFuture">下文条数</label>
-            <input id="aiContextFuture" type="number" min="0" max="20" step="1" inputmode="numeric" />
-          </div>
-          <div class="field">
-            <label for="aiPrefetchBatches" data-i18n="aiPrefetchBatches">预加载批数</label>
-            <input id="aiPrefetchBatches" type="number" min="0" max="10" step="1" inputmode="numeric" />
-          </div>
-          <div class="field">
-            <label for="aiRequestItems" data-i18n="aiRequestItems">单次请求条数</label>
-            <input id="aiRequestItems" type="number" min="32" max="320" step="16" inputmode="numeric" />
-          </div>
-          <div class="field">
-            <label for="aiRateLimitRpm" data-i18n="aiRateLimitRpm">每分钟请求上限</label>
-            <input id="aiRateLimitRpm" type="number" min="0" max="600" step="1" inputmode="numeric"
-                   data-i18n-title="aiRateLimitRpmHint" title="0 表示不限制" />
-          </div>
-          <div class="field">
-            <label for="aiMaxConcurrency" data-i18n="aiMaxConcurrency">最大并发请求</label>
-            <input id="aiMaxConcurrency" type="number" min="1" max="16" step="1" inputmode="numeric"
-                   data-i18n-title="aiMaxConcurrencyHint" title="同时进行的翻译请求数上限" />
-          </div>
-        </div>
-
-        <div class="field">
-          <label for="aiExtraBody" data-i18n="aiExtraBody">请求参数（JSON）</label>
-          <textarea id="aiExtraBody" rows="3" autocomplete="off" spellcheck="false"
-                    placeholder='{"enable_thinking":false}'></textarea>
-          <p id="aiExtraBodyMsg" class="engine-hint" role="status"
-             aria-live="polite" hidden></p>
         </div>
       </div>
       <p class="engine-msg" id="aiStatus" role="status" aria-live="polite" hidden></p>

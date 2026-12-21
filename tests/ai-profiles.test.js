@@ -199,3 +199,72 @@ test("profile order changes locally without switching the active profile", async
   assert.equal(local.aiConfigProfileStoreV1.activeId, "second");
   assert.equal(syncWrites.length, 0);
 });
+
+test("model configuration Basic/Advanced sub-tabs toggle panels and ARIA state", () => {
+  const listeners = {};
+  const makeTab = (id, aiTab) => {
+    const classes = new Set();
+    const attrs = { "aria-selected": "false" };
+    return {
+      id,
+      dataset: { aiTab },
+      focused: false,
+      focus() { this.focused = true; },
+      closest(sel) { return sel === ".tab" ? this : null; },
+      classList: {
+        toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
+        contains(name) { return classes.has(name); }
+      },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k]; }
+    };
+  };
+  const basicTab = makeTab("aiTabBasic", "basic");
+  const advancedTab = makeTab("aiTabAdvanced", "advanced");
+  const tabButtons = [basicTab, advancedTab];
+  const nodes = {
+    aiConfigBasic: { hidden: false },
+    aiConfigAdvanced: { hidden: true },
+    aiConfigTabs: {
+      addEventListener(type, fn) { listeners[type] = fn; },
+      querySelectorAll(sel) { return sel === ".tab" ? tabButtons : []; }
+    }
+  };
+  const context = {
+    YTDS_SHARED: loadShared(),
+    state: {},
+    chrome: {},
+    document: {
+      activeElement: basicTab,
+      querySelectorAll(sel) { return sel === "#aiConfigTabs .tab" ? tabButtons : []; }
+    },
+    $: (id) => nodes[id] || null
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    fs.readFileSync(path.join(__dirname, "..", "popup", "ai-controls.js"), "utf8"),
+    context,
+    { filename: "popup/ai-controls.js" }
+  );
+
+  vm.runInContext("wireAiConfigTabs()", context);
+  assert.equal(nodes.aiConfigBasic.hidden, false);
+  assert.equal(nodes.aiConfigAdvanced.hidden, true);
+  assert.equal(basicTab.getAttribute("aria-selected"), "true");
+  assert.equal(advancedTab.getAttribute("aria-selected"), "false");
+
+  listeners.click({ target: advancedTab });
+  assert.equal(nodes.aiConfigBasic.hidden, true);
+  assert.equal(nodes.aiConfigAdvanced.hidden, false);
+  assert.equal(basicTab.classList.contains("on"), false);
+  assert.equal(advancedTab.classList.contains("on"), true);
+  assert.equal(advancedTab.getAttribute("aria-selected"), "true");
+
+  context.document.activeElement = advancedTab;
+  let prevented = false;
+  listeners.keydown({ key: "ArrowLeft", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(basicTab.focused, true);
+  assert.equal(nodes.aiConfigBasic.hidden, false);
+  assert.equal(nodes.aiConfigAdvanced.hidden, true);
+});

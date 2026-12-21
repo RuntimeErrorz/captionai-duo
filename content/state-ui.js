@@ -74,15 +74,16 @@ let overlay = null;
 let panelEl = null;
 let origEl = null;
 let transEl = null;
-let handleEl = null;
 
-// drag bookkeeping (listeners live on the handle, so they die with overlay)
+// drag bookkeeping (listeners live on panelEl, so they die with overlay)
 let dragging = false;
 let dragPointerId = null;
+let dragTargetEl = null;
 let dragMoved = false;       // true once the pointer actually moved past threshold
 let dragGrabDy = 0;
 let dragStartY = 0;
 let dragSaveTimer = null;
+let dragSuppressClickUntil = 0;
 const DRAG_THRESHOLD = 3;    // px the pointer must move before it counts as a drag
 
 // Video/track/request/display/recovery state is owned by captionSession, which
@@ -372,37 +373,29 @@ function ensureOverlay() {
 
   panelEl.appendChild(transEl);
   panelEl.appendChild(origEl);
+  attachDragListeners(panelEl);
   overlay.appendChild(panelEl);
-  buildHandle();                  // drag grip (its listeners die with overlay)
   player.appendChild(overlay);
   styleOverlay();
   observeSemanticLayout();
   return overlay;
 }
 
-// A small round grip in the overlay's top-left corner. It is the only
-// pointer-events:auto child; all drag listeners are attached to it (plus
-// pointer capture), so removing the overlay removes every listener with no
-// document-level leaks across SPA navigation.
-function buildHandle() {
-  handleEl = document.createElement("div");
-  handleEl.className = "ytds-handle";
-  handleEl.setAttribute("role", "button");
-  handleEl.tabIndex = 0;
-  handleEl.title = t("handleTitle", "上下拖动字幕 · 双击复位");
-  handleEl.setAttribute("aria-label", t("handleAria", "上下拖动字幕，双击复位"));
-  handleEl.innerHTML =
-    '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
-    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
-    '<path d="M12 2v20M12 2l-4 4M12 2l4 4M12 22l-4-4M12 22l4-4"/></svg>';
+function attachDragListeners(el) {
+  el.addEventListener("pointerdown", onHandlePointerDown);
+  el.addEventListener("pointermove", onHandlePointerMove);
+  el.addEventListener("pointerup", onHandlePointerUp);
+  el.addEventListener("pointercancel", onHandlePointerUp);
+  el.addEventListener("click", onDragClick);
+  el.addEventListener("dblclick", onHandleDblClick);
+}
 
-  handleEl.addEventListener("pointerdown", onHandlePointerDown);
-  handleEl.addEventListener("pointermove", onHandlePointerMove);
-  handleEl.addEventListener("pointerup", onHandlePointerUp);
-  handleEl.addEventListener("pointercancel", onHandlePointerUp);
-  handleEl.addEventListener("dblclick", onHandleDblClick);
-
-  overlay.appendChild(handleEl);
+function onDragClick(e) {
+  if (Date.now() <= dragSuppressClickUntil) {
+    dragSuppressClickUntil = 0;
+    e.preventDefault();
+    e.stopPropagation();
+  }
 }
 
 function onHandlePointerDown(e) {
@@ -411,18 +404,19 @@ function onHandlePointerDown(e) {
   if (!player) return;
   dragging = true;
   dragPointerId = e.pointerId;
+  dragTargetEl = e.currentTarget || panelEl;
   dragMoved = false;              // no real movement yet — a bare click won't persist
+  dragSuppressClickUntil = 0;
   dragStartY = e.clientY;
-  // Record only the vertical grab offset. Horizontal position is permanently
-  // locked to the player centre.
+  // Record only the vertical grab offset; horizontal position stays centered.
   if (overlay) {
     const orect = overlay.getBoundingClientRect();
     dragGrabDy = e.clientY - (orect.top + orect.height / 2);
   } else {
     dragGrabDy = 0;
   }
-  handleEl.classList.add("ytds-dragging");
-  try { handleEl.setPointerCapture(e.pointerId); } catch (_e) { /* ignore */ }
+  if (overlay) overlay.classList.add("ytds-dragging");
+  try { if (dragTargetEl) dragTargetEl.setPointerCapture(e.pointerId); } catch (_e) { /* ignore */ }
   e.preventDefault();
   e.stopPropagation();
 }
@@ -431,12 +425,9 @@ function onHandlePointerMove(e) {
   if (!dragging || (dragPointerId != null && e.pointerId !== dragPointerId)) return;
   const player = getPlayer();
   if (!player) return;
-  // Vertical-axis lock: horizontal pointer movement is ignored completely.
-  // Only a real vertical gesture can enter custom-position mode.
+  // Vertical-axis lock: ignore horizontal movement; require threshold to drag.
   if (!dragMoved) {
-    if (Math.abs(e.clientY - dragStartY) < DRAG_THRESHOLD) {
-      return;
-    }
+    if (Math.abs(e.clientY - dragStartY) < DRAG_THRESHOLD) return;
     dragMoved = true;
   }
   const rect = player.getBoundingClientRect();
@@ -452,25 +443,21 @@ function onHandlePointerMove(e) {
 
 function onHandlePointerUp(e) {
   if (!dragging || (dragPointerId != null && e.pointerId !== dragPointerId)) return;
+  const target = dragTargetEl || panelEl;
   dragging = false;
   dragPointerId = null;
-  handleEl.classList.remove("ytds-dragging");
-  try { handleEl.releasePointerCapture(e.pointerId); } catch (_e) { /* ignore */ }
-  // Only persist when a REAL drag happened. A bare click (no movement) must
-  // not flip posMode to custom or move the box, and must not race the
-  // dblclick reset (which clears this timer anyway).
+  dragTargetEl = null;
+  if (overlay) overlay.classList.remove("ytds-dragging");
+  try { if (target) target.releasePointerCapture(e.pointerId); } catch (_e) { /* ignore */ }
+  // Persist only after a real drag; bare clicks must not enter custom mode.
   if (!dragMoved) return;
-  // persist ONCE (coalesced) at the end of the gesture
+  dragSuppressClickUntil = Date.now() + 250;
   if (dragSaveTimer) clearTimeout(dragSaveTimer);
   dragSaveTimer = setTimeout(() => {
     dragSaveTimer = null;
     try {
       if (!extensionContextAlive()) { stopForInvalidatedExtensionContext(); return; }
-      chrome.storage.sync.set({
-        posMode: "custom",
-        posXpct: 50,
-        posYpct: settings.posYpct
-      });
+      chrome.storage.sync.set({ posMode: "custom", posXpct: 50, posYpct: settings.posYpct });
     } catch (_e) { stopForInvalidatedExtensionContext(); }
   }, 60);
 }
@@ -478,14 +465,13 @@ function onHandlePointerUp(e) {
 function onHandleDblClick(e) {
   e.preventDefault();
   e.stopPropagation();
-  // Cancel any pending drag-save timer; otherwise the still-pending write from
-  // the preceding pointerup(s) fires ~60ms later and clobbers this reset back
-  // to a custom position. Also drop any in-progress drag state.
   if (dragSaveTimer) { clearTimeout(dragSaveTimer); dragSaveTimer = null; }
   dragging = false;
   dragPointerId = null;
+  dragTargetEl = null;
   dragMoved = false;
-  if (handleEl) handleEl.classList.remove("ytds-dragging");
+  dragSuppressClickUntil = 0;
+  if (overlay) overlay.classList.remove("ytds-dragging");
   settings.posMode = "preset";
   applyPosition();
   try {
@@ -584,11 +570,13 @@ function removeOverlay() {
     captionSession.semanticReflowFrame = null;
   }
   dragging = false;
-  if (overlay) { overlay.remove(); overlay = null; } // removes handle + its listeners
+  dragPointerId = null;
+  dragTargetEl = null;
+  dragSuppressClickUntil = 0;
+  if (overlay) { overlay.remove(); overlay = null; } // removes panel + its listeners
   panelEl = null;
   origEl = null;
   transEl = null;
-  handleEl = null;
 }
 
 // Hide the container only when there is no VISIBLE content. A line counts as

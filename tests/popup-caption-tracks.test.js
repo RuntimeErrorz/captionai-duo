@@ -196,3 +196,27 @@ test("popup keeps polling so a delayed caption catalog becomes visible without r
 
   context.stopCaptionTrackRefresh();
 });
+
+test("non-YouTube tabs show an unavailable state instead of endless loading", async () => {
+  const context = popupContext();
+  context.setTimeout = () => 1;
+  context.clearTimeout = () => {};
+  context.chrome.tabs = {
+    query: (_query, callback) => callback([{ id: 23 }]),
+    sendMessage: (_tabId, _message, callback) => callback(null)
+  };
+
+  context.startCaptionTrackRefresh();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(context.nodes.captionTrackSelect.disabled, true);
+  assert.equal(context.nodes.captionTrackSelect.options[0].textContent, "未检测到视频");
+  assert.equal(context.nodes.captionTrackHint.hidden, false);
+  assert.equal(context.nodes.captionTrackHint.textContent, "仅在 YouTube 视频页可用");
+
+  context.paintCaptionTrackOptions({ tracks: [], selectedTrackId: "auto" });
+  assert.equal(context.nodes.captionTrackSelect.options[0].textContent, "读取中…");
+  assert.equal(context.nodes.captionTrackHint.textContent, "正在读取字幕轨…");
+
+  context.stopCaptionTrackRefresh();
+});
