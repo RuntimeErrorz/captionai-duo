@@ -85,6 +85,21 @@ new vm.Script(readSourceFiles(BACKGROUND_FILES), { filename: "background-runtime
 new vm.Script(readSourceFiles(POPUP_FILES), { filename: "popup-runtime.js" });
 
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
+const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+assert.equal(manifest.version, pkg.version, "manifest.json and package.json versions must match");
+const enLocale = JSON.parse(fs.readFileSync(path.join(root, "_locales/en/messages.json"), "utf8"));
+const zhLocale = JSON.parse(fs.readFileSync(path.join(root, "_locales/zh_CN/messages.json"), "utf8"));
+assert.deepEqual(Object.keys(zhLocale).sort(), Object.keys(enLocale).sort(),
+  "_locales/en and _locales/zh_CN must define identical keys");
+for (const dir of ["scripts", "scripts/lib", "tests/sim"]) {
+  const fullDir = path.join(root, dir);
+  if (!fs.existsSync(fullDir)) continue;
+  for (const name of fs.readdirSync(fullDir)) {
+    if (name.endsWith(".js")) {
+      execFileSync(process.execPath, ["--check", path.join(fullDir, name)], { stdio: "pipe" });
+    }
+  }
+}
 assert.deepEqual(manifest.content_scripts[0].js, [...MAIN_SHARED_FILES, ...MAIN_FILES]);
 assert.deepEqual(manifest.content_scripts[1].js, [...SHARED_FILES, ...CONTENT_FILES]);
 assert.equal(manifest.background.service_worker, "background.js");
@@ -118,7 +133,7 @@ const mainSharedUses = new Set(Array.from(
   readSourceFiles(MAIN_FILES).matchAll(/YTDS_SHARED\.(\w+)/g), (match) => match[1]
 ));
 for (const name of mainSharedUses) {
-  assert.equal(typeof mainShared[name], "function",
+  assert.equal(name in mainShared, true,
     `MAIN world uses YTDS_SHARED.${name}, which MAIN_SHARED_FILES does not provide`);
 }
 assert.equal(typeof shared.preparePromptContexts, "function");

@@ -93,7 +93,8 @@
     const cues = [];
     if (!json || !Array.isArray(json.events)) return cues;
     const finiteNumber = (value) => {
-      if (value == null || value === "") return NaN;
+      if (value == null || typeof value === "boolean") return NaN;
+      if (typeof value === "string" && value.trim() === "") return NaN;
       const number = Number(value);
       return Number.isFinite(number) ? number : NaN;
     };
@@ -133,7 +134,7 @@
       if (!text) continue;
       const startValue = finiteNumber(event.tStartMs);
       const durationValue = finiteNumber(event.dDurationMs);
-      const start = Number.isFinite(startValue) ? startValue : 0;
+      const start = Number.isFinite(startValue) ? Math.max(0, startValue) : 0;
       const dur = Number.isFinite(durationValue) ? Math.max(0, durationValue) : 0;
       cues.push({ start, dur, text,
         lastOff: start + (hasPartEnd ? lastPartEnd : offset), parts });
@@ -160,7 +161,7 @@
   function timestampMs(value) {
     const rawParts = String(value || "").trim().replace(",", ".").split(":");
     if ((rawParts.length !== 2 && rawParts.length !== 3) ||
-        rawParts.some((part) => !part || /^-/.test(part.trim()))) {
+        rawParts.some((part) => !part.trim() || /^-/.test(part.trim()))) {
       return NaN;
     }
     const parts = rawParts.map(Number);
@@ -280,9 +281,12 @@
     return { cues, usedSession: !!donor };
   }
 
-  window.__ytdsCaptionTrackTransport = Object.freeze({
-    graftSessionParams, hasSessionParams, parseJson3, parseCaptionResponse,
-    fetchCaptionCues, xhrResponseText,
-    hasTlang, trackKindOf, sourceLanguageOf, vidOfUrl
+  Object.defineProperty(window, "__ytdsCaptionTrackTransport", {
+    value: Object.freeze({
+      graftSessionParams, hasSessionParams, parseJson3, parseCaptionResponse,
+      fetchCaptionCues, xhrResponseText,
+      hasTlang, trackKindOf, sourceLanguageOf, vidOfUrl
+    }),
+    writable: false, enumerable: false, configurable: false
   });
 })();

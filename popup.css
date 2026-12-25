@@ -163,7 +163,7 @@ textarea:focus-visible {
   align-items: center;
   gap: 11px;
 }
-#panel-translation { gap: 8px; }
+#panel-translation { gap: 8px; overflow: visible; }
 .ai-settings { display: flex; flex-direction: column; gap: 8px; }
 .ai-config-panel { display: flex; flex-direction: column; gap: 8px; }
 #aiConfigAdvanced .compact-grid { row-gap: 6px; }
@@ -178,9 +178,9 @@ textarea:focus-visible {
 #panel-display { gap: 10px; }
 .layout-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
 .gap-control {
   display: grid;
@@ -331,6 +331,9 @@ textarea[aria-invalid="true"] { border-color: var(--danger); }
   grid-template-columns: minmax(0, 1fr) auto auto auto;
   gap: 6px;
 }
+.ai-profile-switch-row.renaming {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
 .ai-profile-switch-row button {
   padding: .45em .55em;
   color: var(--text);
@@ -409,10 +412,14 @@ textarea[aria-invalid="true"] { border-color: var(--danger); }
   justify-content: flex-start;
 }
 .ai-profile-switch-row .ai-profile-option:hover,
-.ai-profile-switch-row .ai-profile-option:focus,
 .ai-profile-switch-row .ai-profile-option[aria-selected="true"] {
   background: var(--surface-active);
   outline: none;
+}
+.ai-profile-switch-row .ai-profile-option:focus-visible {
+  background: var(--surface-active);
+  outline: 2px solid var(--signal);
+  outline-offset: -2px;
 }
 .ai-profile-switch-row .ai-profile-option.dragging {
   cursor: grabbing;
@@ -471,7 +478,7 @@ textarea[aria-invalid="true"] { border-color: var(--danger); }
 }
 .token-total span,
 .token-grid span { color: var(--muted); font-size: 11.5px; }
-.token-grid span { white-space: nowrap; }
+.token-grid span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .token-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -592,7 +599,7 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 4px; }
 .compact-check { white-space: nowrap; font-size: 13.5px; }
 
 #lineEditor { display: flex; flex-direction: column; gap: 11px; }
-.font-field { grid-template-columns: 32px minmax(0, 1fr); }
+.font-field { grid-template-columns: auto minmax(0, 1fr); }
 .range-grid { gap: 13px; }
 .appearance-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .appearance-grid .field:last-child { grid-column: 1 / -1; }

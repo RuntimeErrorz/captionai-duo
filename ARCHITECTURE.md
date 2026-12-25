@@ -16,7 +16,8 @@ in `manifest.json` in order, and the service worker loads its modules through
   `MAIN_SHARED_FILES` (`shared/youtube-url.js` and `shared.js`). The
   architecture check fails if `inject/*` uses a `YTDS_SHARED` member that set
   does not provide.
-- `content/` contains the isolated-world subtitle runtime: UI state, the explicit
+- `content/` contains the isolated-world subtitle runtime: UI state (`state-ui.js`),
+  YouTube CC auto-enable and timedtext recovery (`cue-recovery.js`), the explicit
   `captionSession` owner for video/track/playback/request/display/fallback state,
   its opaque identity and reset boundary, versioned diagnostics, semantic
   request/retry ownership (`semantic-requests.js`: the only writer of

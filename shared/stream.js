@@ -6,8 +6,8 @@
   if (!internal) throw new Error("CaptionAI shared modules loaded out of order");
 
   function causalCueGroups(cues) {
-    return cues.map((cue, index) => {
-      const idx = Number.isInteger(cue && cue.sourceCueIndex) ? cue.sourceCueIndex : index;
+    return (Array.isArray(cues) ? cues : []).filter(Boolean).map((cue, index) => {
+      const idx = Number.isInteger(cue.sourceCueIndex) ? cue.sourceCueIndex : index;
       return {
         startIdx: idx,
         endIdx: idx,
@@ -31,7 +31,7 @@
   }
 
   function aiSseEvents(value, flush) {
-    const input = String(value || "");
+    const input = String(value || "").replace(/^\uFEFF/, "");
     const events = [];
     const boundaryPattern = /\r?\n\r?\n/g;
     let cursor = 0;
@@ -45,9 +45,11 @@
       if (data) events.push(data);
     }
     let rest = input.slice(cursor);
-    if (flush && rest.trim()) {
-      const data = extractSseData(rest);
-      if (data) events.push(data);
+    if (flush) {
+      if (rest.trim()) {
+        const data = extractSseData(rest);
+        if (data) events.push(data);
+      }
       rest = "";
     }
     return { events, rest };

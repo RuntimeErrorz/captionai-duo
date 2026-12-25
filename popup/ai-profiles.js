@@ -14,6 +14,10 @@ let aiProfileRenameActive = false;
 let aiProfileMenuOpen = false;
 let aiProfileDrag = null;
 let aiProfileSuppressClick = false;
+// In-memory mirrors of local credential & extraBody maps so pagehide can
+// dispatch storage.local.set synchronously without a preceding await.
+let cachedAiApiKeys = {};
+let cachedAiExtraBodyProfiles = {};
 
 function newAiConfigProfileId() {
   try { return crypto.randomUUID(); }
@@ -56,11 +60,16 @@ function normalizeAiConfigProfile(value, index) {
       raw.prefetchBatches == null ? state.aiPrefetchBatches : raw.prefetchBatches
     ),
     requestItems: YTDS_SHARED.normalizeAiRequestItems(
-      raw.requestItems == null ? state.aiRequestItems : raw.requestItems
+      raw.requestItems == null ? state.aiRequestItems : raw.requestItems,
+      state.aiRequestItems
     ),
-    rateLimitRpm: YTDS_SHARED.normalizeAiRateLimitRpm(raw.rateLimitRpm, 0),
+    rateLimitRpm: YTDS_SHARED.normalizeAiRateLimitRpm(
+      raw.rateLimitRpm,
+      state.aiRateLimitRpm == null ? 0 : state.aiRateLimitRpm
+    ),
     maxConcurrency: YTDS_SHARED.normalizeAiMaxConcurrency(
-      raw.maxConcurrency, YTDS_SHARED.DEFAULTS.aiMaxConcurrency
+      raw.maxConcurrency,
+      state.aiMaxConcurrency == null ? YTDS_SHARED.DEFAULTS.aiMaxConcurrency : state.aiMaxConcurrency
     )
   };
   if (!profile.name) profile.name = aiConfigProfileFallbackName(profile, index);
@@ -84,9 +93,10 @@ function persistAiConfigProfileStore() {
   return aiConfigProfilePersist;
 }
 
-function updateActiveAiConfigProfile(patch) {
+function updateActiveAiConfigProfile(patch, expectedProfileId) {
   const profile = activeAiConfigProfile();
   if (!profile || !patch || typeof patch !== "object") return Promise.resolve();
+  if (expectedProfileId && profile.id !== expectedProfileId) return Promise.resolve();
   Object.assign(profile, patch);
   const normalized = normalizeAiConfigProfile(profile, 0);
   Object.assign(profile, normalized, { id: profile.id });
@@ -94,10 +104,24 @@ function updateActiveAiConfigProfile(patch) {
   return persistAiConfigProfileStore();
 }
 
+async function allocateNextAiRevision() {
+  let storedRev = 0;
+  try {
+    const got = await chrome.storage.sync.get({ aiExtraBodyRevision: 0 });
+    storedRev = Math.max(0, Number(got && got.aiExtraBodyRevision) || 0);
+  } catch (_e) { /* use in-memory counter */ }
+  state.aiExtraBodyRevision = Math.max(
+    Math.max(0, Number(state.aiExtraBodyRevision) || 0),
+    storedRev
+  ) + 1;
+  return state.aiExtraBodyRevision;
+}
+
 async function readAiCredentialState() {
   const stored = await chrome.storage.local.get({ aiApiKeys: {} });
   const keys = stored.aiApiKeys && typeof stored.aiApiKeys === "object"
     ? { ...stored.aiApiKeys } : {};
+  cachedAiApiKeys = { ...keys };
   return keys;
 }
 
@@ -108,23 +132,35 @@ async function loadCurrentAiApiKey() {
   return String(scope && keys[scope] || "").trim();
 }
 
-async function saveCurrentAiApiKey(value) {
+function saveCurrentAiApiKey(value) {
+  const profile = activeAiConfigProfile();
+  const expectedProfileId = profile ? profile.id : "";
   const scope = YTDS_SHARED.aiCredentialScope(state.aiBaseUrl);
-  if (!scope) return false;
-  const keys = await readAiCredentialState();
   const key = String(value || "").trim();
-  if (key) keys[scope] = key;
-  else delete keys[scope];
-  await chrome.storage.local.set({ aiApiKeys: keys });
-  await updateActiveAiConfigProfile({ apiKey: key });
-  setKey("aiExtraBodyRevision", Math.max(0, Number(state.aiExtraBodyRevision) || 0) + 1);
-  return true;
+  return serializeAiProfileMutation(async () => {
+    if (!scope) return false;
+    const keys = await readAiCredentialState();
+    const previousKey = String(keys[scope] || "").trim();
+    const currentProfile = activeAiConfigProfile();
+    if (expectedProfileId && currentProfile && currentProfile.id !== expectedProfileId) return false;
+    if (previousKey === key && (!currentProfile || currentProfile.apiKey === key)) return false;
+    if (key) keys[scope] = key;
+    else delete keys[scope];
+    cachedAiApiKeys = { ...keys };
+    await chrome.storage.local.set({ aiApiKeys: keys });
+    await updateActiveAiConfigProfile({ apiKey: key }, expectedProfileId);
+    const rev = await allocateNextAiRevision();
+    setKey("aiExtraBodyRevision", rev);
+    return true;
+  });
 }
 
 async function readAiExtraBodyProfiles() {
   const stored = await chrome.storage.local.get({ aiExtraBodyProfiles: {} });
-  return stored.aiExtraBodyProfiles && typeof stored.aiExtraBodyProfiles === "object"
+  const profiles = stored.aiExtraBodyProfiles && typeof stored.aiExtraBodyProfiles === "object"
     ? { ...stored.aiExtraBodyProfiles } : {};
+  cachedAiExtraBodyProfiles = { ...profiles };
+  return profiles;
 }
 
 function aiExtraBodyErrorMessage(parsed) {
@@ -173,7 +209,10 @@ async function persistCurrentAiExtraBody(value, options) {
   const generation = aiExtraBodySaveGeneration;
   const suppressRevision = !!(options && options.suppressRevision);
   const input = $("aiExtraBody");
-  const scope = YTDS_SHARED.aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
+  const scope = (options && options.scope) ||
+    YTDS_SHARED.aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
+  const expectedProfileId = (options && options.profileId) ||
+    (activeAiConfigProfile() && activeAiConfigProfile().id) || "";
   const parsed = YTDS_SHARED.parseAiExtraBody(value);
   if (!scope || !parsed.ok) {
     input.setAttribute("aria-invalid", "true");
@@ -190,9 +229,10 @@ async function persistCurrentAiExtraBody(value, options) {
     const previous = YTDS_SHARED.parseAiExtraBody(profiles[scope] || "");
     if (parsed.canonical === "{}") delete profiles[scope];
     else profiles[scope] = parsed.canonical;
+    cachedAiExtraBodyProfiles = { ...profiles };
     await chrome.storage.local.set({ aiExtraBodyProfiles: profiles });
     if (generation !== aiExtraBodySaveGeneration) return false;
-    await updateActiveAiConfigProfile({ extraBody: parsed.canonical });
+    await updateActiveAiConfigProfile({ extraBody: parsed.canonical }, expectedProfileId);
     if (generation !== aiExtraBodySaveGeneration) return false;
     const activeEl = typeof document === "object" && document ? document.activeElement : null;
     if (aiExtraBodyQueuedValue == null && activeEl !== input && input.value === value) {
@@ -200,7 +240,8 @@ async function persistCurrentAiExtraBody(value, options) {
     }
     input.setAttribute("aria-invalid", "false");
     if (!suppressRevision && (!previous.ok || previous.canonical !== parsed.canonical)) {
-      setKey("aiExtraBodyRevision", Math.max(0, Number(state.aiExtraBodyRevision) || 0) + 1);
+      const rev = await allocateNextAiRevision();
+      setKey("aiExtraBodyRevision", rev);
     }
     setAiExtraBodyMessage("", "");
     return true;
@@ -213,9 +254,16 @@ async function persistCurrentAiExtraBody(value, options) {
 }
 
 function saveCurrentAiExtraBody(value, options) {
+  // Capture target scope and profileId synchronously so a subsequent
+  // aiBaseUrl/profile switch cannot redirect this save onto the new scope.
+  const capturedOptions = {
+    ...(options && typeof options === "object" ? options : {}),
+    scope: (options && options.scope) || YTDS_SHARED.aiRequestProfileScope(state.aiBaseUrl, state.aiModel),
+    profileId: (options && options.profileId) || (activeAiConfigProfile() && activeAiConfigProfile().id) || ""
+  };
   aiExtraBodySavePending = aiExtraBodySavePending
     .catch(() => false)
-    .then(() => persistCurrentAiExtraBody(value, options));
+    .then(() => persistCurrentAiExtraBody(value, capturedOptions));
   return aiExtraBodySavePending;
 }
 
@@ -241,6 +289,95 @@ function flushAiExtraBodySave(options) {
   return saveCurrentAiExtraBody(value, options);
 }
 
+function flushPendingPopupEditsSync() {
+  if (!aiConfigProfileReady) return;
+  const profile = activeAiConfigProfile();
+  if (!profile) return;
+  const localPatch = {};
+  const syncPatch = {};
+  let profileDirty = false;
+  let needRevision = false;
+
+  // Flush pending debounced #aiExtraBody synchronously from in-memory mirror.
+  if (aiExtraBodySaveTimer) { clearTimeout(aiExtraBodySaveTimer); aiExtraBodySaveTimer = null; }
+  if (aiExtraBodyQueuedValue != null) {
+    const rawExtra = aiExtraBodyQueuedValue;
+    aiExtraBodyQueuedValue = null;
+    const scope = YTDS_SHARED.aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
+    const parsed = YTDS_SHARED.parseAiExtraBody(rawExtra);
+    if (scope && parsed.ok) {
+      const prev = YTDS_SHARED.parseAiExtraBody(cachedAiExtraBodyProfiles[scope] || "");
+      if (!prev.ok || prev.canonical !== parsed.canonical) {
+        if (parsed.canonical === "{}") delete cachedAiExtraBodyProfiles[scope];
+        else cachedAiExtraBodyProfiles[scope] = parsed.canonical;
+        localPatch.aiExtraBodyProfiles = { ...cachedAiExtraBodyProfiles };
+        profile.extraBody = parsed.canonical;
+        profileDirty = true;
+        needRevision = true;
+      }
+    }
+  }
+
+  // Flush dirty API key input synchronously if user closed popup before blur/change.
+  const keyInput = $("aiApiKey");
+  const keyScope = YTDS_SHARED.aiCredentialScope(state.aiBaseUrl);
+  if (keyInput && keyScope) {
+    const trimmedKey = String(keyInput.value || "").trim();
+    const savedKey = String(cachedAiApiKeys[keyScope] || "").trim();
+    if (trimmedKey !== savedKey) {
+      if (trimmedKey) cachedAiApiKeys[keyScope] = trimmedKey;
+      else delete cachedAiApiKeys[keyScope];
+      localPatch.aiApiKeys = { ...cachedAiApiKeys };
+      profile.apiKey = trimmedKey;
+      profileDirty = true;
+      needRevision = true;
+    }
+  }
+
+  // Flush dirty model input synchronously.
+  const modelInput = $("aiModel");
+  if (modelInput) {
+    const trimmedModel = String(modelInput.value || "").trim().slice(0, 160);
+    if (trimmedModel && trimmedModel !== state.aiModel) {
+      state.aiModel = trimmedModel;
+      profile.model = trimmedModel;
+      syncPatch.aiModel = trimmedModel;
+      profileDirty = true;
+    }
+  }
+
+  if (typeof AI_TUNING_FIELDS !== "undefined") {
+    for (const [id, normalize, profileField] of AI_TUNING_FIELDS) {
+      const input = $(id);
+      if (!input) continue;
+      const value = normalize(input.value);
+      if (value !== state[id]) {
+        state[id] = value;
+        profile[profileField] = value;
+        syncPatch[id] = value;
+        profileDirty = true;
+      }
+    }
+  }
+
+  if (profileDirty) {
+    localPatch[AI_CONFIG_PROFILE_STORE_KEY] = {
+      activeId: aiConfigProfileStore.activeId,
+      profiles: aiConfigProfileStore.profiles.map((entry) => ({ ...entry }))
+    };
+  }
+  if (needRevision) {
+    state.aiExtraBodyRevision = Math.max(0, Number(state.aiExtraBodyRevision) || 0) + 1;
+    syncPatch.aiExtraBodyRevision = state.aiExtraBodyRevision;
+  }
+  if (Object.keys(localPatch).length) {
+    try { chrome.storage.local.set(localPatch); } catch (_e) { /* closing */ }
+  }
+  if (Object.keys(syncPatch).length) {
+    try { chrome.storage.sync.set(syncPatch); } catch (_e) { /* closing */ }
+  }
+}
+
 function paintAiProfileRenameMode() {
   const select = $("aiProfileSelect");
   const editor = $("aiProfileNameEditor");
@@ -249,6 +386,8 @@ function paintAiProfileRenameMode() {
   const cancel = $("cancelRenameAiProfile");
   const remove = $("deleteAiProfile");
   if (!select || !editor) return;
+  const row = select.closest && select.closest(".ai-profile-switch-row");
+  if (row && row.classList) row.classList.toggle("renaming", aiProfileRenameActive);
   select.hidden = aiProfileRenameActive;
   editor.hidden = !aiProfileRenameActive;
   create.hidden = aiProfileRenameActive;
@@ -415,6 +554,8 @@ async function materializeAiConfigProfile(profile, forceRevision) {
       ? !previousExtra.ok || previousExtra.canonical !== profile.extraBody || !hadExtra
       : hadExtra);
   if (keyWriteNeeded || extraWriteNeeded || forceRevision) {
+    cachedAiApiKeys = { ...keys };
+    cachedAiExtraBodyProfiles = { ...extras };
     await chrome.storage.local.set({ aiApiKeys: keys, aiExtraBodyProfiles: extras });
   }
 
@@ -439,7 +580,7 @@ async function materializeAiConfigProfile(profile, forceRevision) {
   state.aiRateLimitRpm = profile.rateLimitRpm;
   state.aiMaxConcurrency = profile.maxConcurrency;
   if (changed || materialChanged || forceRevision) {
-    state.aiExtraBodyRevision = Math.max(0, Number(state.aiExtraBodyRevision) || 0) + 1;
+    await allocateNextAiRevision();
     await chrome.storage.sync.set({
       targetLang: state.targetLang,
       aiBaseUrl: state.aiBaseUrl,
@@ -461,6 +602,10 @@ async function initializeAiConfigProfiles(localValue) {
       [AI_CONFIG_PROFILE_STORE_KEY]: null, aiApiKeys: {}, aiExtraBodyProfiles: {}
     });
   const rawStore = local[AI_CONFIG_PROFILE_STORE_KEY];
+  cachedAiApiKeys = local.aiApiKeys && typeof local.aiApiKeys === "object"
+    ? { ...local.aiApiKeys } : {};
+  cachedAiExtraBodyProfiles = local.aiExtraBodyProfiles && typeof local.aiExtraBodyProfiles === "object"
+    ? { ...local.aiExtraBodyProfiles } : {};
   const rawProfiles = rawStore && Array.isArray(rawStore.profiles) ? rawStore.profiles : [];
   const profiles = rawProfiles.map(normalizeAiConfigProfile);
   if (!profiles.length) {
@@ -505,6 +650,10 @@ function serializeAiProfileMutation(task) {
 async function refreshAfterAiProfileSwitch() {
   bindUI();
   paintAiConfigProfileManager();
+  const keyInput = $("aiApiKey");
+  if (keyInput) keyInput.type = "password";
+  const toggleBtn = $("toggleApiKey");
+  if (toggleBtn) toggleBtn.textContent = t("showApiKey", "显示");
   await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
   refreshEngineStatus();
 }
@@ -517,6 +666,7 @@ function switchAiConfigProfile(id) {
     aiConfigProfileStore.activeId = profile.id;
     await persistAiConfigProfileStore();
     await materializeAiConfigProfile(profile, true);
+    if (typeof clearAiSessionStatus === "function") await clearAiSessionStatus();
     await refreshAfterAiProfileSwitch();
   });
 }
@@ -558,15 +708,44 @@ async function finishAiConfigProfileRename(save) {
   const name = String(editor.value).trim().slice(0, 60) ||
     aiConfigProfileFallbackName(profile, 0);
   aiProfileRenameActive = false;
-  if (save) await updateActiveAiConfigProfile({ name });
+  if (save) await updateActiveAiConfigProfile({ name }, profile.id);
   else paintAiConfigProfileManager();
+  const trigger = $("aiProfileSelectButton");
+  if (trigger && typeof trigger.focus === "function") trigger.focus();
+}
+
+async function pruneOrphanedAiProfileScopes() {
+  const activeKeyScopes = new Set(
+    aiConfigProfileStore.profiles
+      .map((profile) => YTDS_SHARED.aiCredentialScope(profile.baseUrl))
+      .filter(Boolean)
+  );
+  const activeRequestScopes = new Set(
+    aiConfigProfileStore.profiles
+      .map((profile) => YTDS_SHARED.aiRequestProfileScope(profile.baseUrl, profile.model))
+      .filter(Boolean)
+  );
+  const [keys, extras] = await Promise.all([readAiCredentialState(), readAiExtraBodyProfiles()]);
+  let changed = false;
+  for (const scope of Object.keys(keys)) {
+    if (!activeKeyScopes.has(scope)) { delete keys[scope]; changed = true; }
+  }
+  for (const scope of Object.keys(extras)) {
+    if (!activeRequestScopes.has(scope)) { delete extras[scope]; changed = true; }
+  }
+  if (changed) {
+    cachedAiApiKeys = { ...keys };
+    cachedAiExtraBodyProfiles = { ...extras };
+    await chrome.storage.local.set({ aiApiKeys: keys, aiExtraBodyProfiles: extras });
+  }
 }
 
 function deleteActiveAiConfigProfile() {
   return serializeAiProfileMutation(async () => {
     if (aiConfigProfileStore.profiles.length <= 1) return;
     if (!confirm(t("aiProfileDeleteConfirm", "确定删除当前配置吗？"))) return;
-    await flushAiExtraBodySave({ suppressRevision: true });
+    cancelPendingAiExtraBodySave();
+    await aiExtraBodySavePending.catch(() => {});
     const index = aiConfigProfileStore.profiles.findIndex(
       (profile) => profile.id === aiConfigProfileStore.activeId
     );
@@ -577,7 +756,9 @@ function deleteActiveAiConfigProfile() {
     ];
     aiConfigProfileStore.activeId = next.id;
     await persistAiConfigProfileStore();
+    await pruneOrphanedAiProfileScopes();
     await materializeAiConfigProfile(next, true);
+    if (typeof clearAiSessionStatus === "function") await clearAiSessionStatus();
     await refreshAfterAiProfileSwitch();
   });
 }

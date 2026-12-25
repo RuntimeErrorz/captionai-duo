@@ -83,3 +83,12 @@ test("jittery provider with tail spikes, mid-stream pauses and truncations keeps
   }
   assert.deepEqual(failures, []);
 });
+
+test("slow thinking-model provider keeps all scheduling and commit invariants", async () => {
+  const failures = [];
+  for (const seed of [301, 302, 303, 304]) {
+    const result = await runSeed(seed, { profile: "slow", rate: 1.5 });
+    if (!result.ok) failures.push(`seed ${seed} ${result.invariant} ${JSON.stringify(result.detail)}`);
+  }
+  assert.deepEqual(failures, []);
+});

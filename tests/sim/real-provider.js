@@ -20,7 +20,7 @@ class RealProvider {
   async fetch(url, init) {
     const headers = init && init.headers || {};
     const trace = String(headers["X-CaptionAI-Trace"] || headers["x-captionai-trace"] || "");
-    const requestId = trace.replace(/\.\d+$/, "");
+    const requestId = trace.replace(/\.\d+(?:-\d+)?$/, "");
     const entry = { requestId, startedAt: Date.now(), firstByteMs: null, totalMs: null, status: null, chars: 0 };
     this.requests++;
     this.log.push(entry);

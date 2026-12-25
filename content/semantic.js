@@ -339,7 +339,7 @@ function canContinueAiInflight(regionIndex, state, targetGroup) {
 
 function commitSemanticResponsePrefix(
   regionIndex, requestStart, requestEnd, commitFloor, limitEnd, translations, guardItems,
-  minimumRunwayItems
+  minimumRunwayItems, requestId
 ) {
   const runwayRequirement = minimumRunwayItems == null ? 0 : minimumRunwayItems;
   if (requestEnd < limitEnd && requestEnd - requestStart + 1 <= runwayRequirement) {
@@ -407,6 +407,7 @@ function commitSemanticResponsePrefix(
   if (typeof recordAiLedgerUnits === "function") recordAiLedgerUnits(units);
   captionSession.semanticLayoutWidth = semanticDisplayWidth();
   emitDebug("semantic-prefix-committed", {
+    ...(requestId ? { requestId: String(requestId) } : {}),
     regionIndex,
     requestStart,
     requestEnd,
@@ -483,7 +484,7 @@ function handleAiTranslationProgress(msg) {
   let nextCursor = commitSemanticResponsePrefix(
     request.regionIndex, previousCursor, Math.min(request.requestEnd, request.limitEnd),
     state.commitFloor, request.limitEnd, pending, request.effectiveGuardItems,
-    SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS
+    SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS, request.requestId
   );
   if ((!Number.isInteger(nextCursor) || nextCursor <= previousCursor) && request.urgent) {
     const recoveredTranslations = YTDS_SHARED.semanticUnitsFromAlignedChunks(
@@ -492,7 +493,7 @@ function handleAiTranslationProgress(msg) {
     const recoveredCursor = commitSemanticResponsePrefix(
       request.regionIndex, previousCursor, Math.min(request.requestEnd, request.limitEnd),
       state.commitFloor, request.limitEnd, recoveredTranslations, request.effectiveGuardItems,
-      SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS
+      SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS, request.requestId
     );
     if (Number.isInteger(recoveredCursor) && recoveredCursor > previousCursor) {
       nextCursor = recoveredCursor;
@@ -567,7 +568,15 @@ function pumpAiCommitRegion(regionIndex, urgent, requestOptions) {
     return;
   }
   const requestStart = state.cursor;
-  if (typeof aiSpanningRequestFor === "function" && aiSpanningRequestFor(regionIndex, requestStart)) return;
+  const spanningRequest = typeof aiSpanningRequestFor === "function"
+    ? aiSpanningRequestFor(regionIndex, requestStart) : null;
+  if (spanningRequest) {
+    if (urgent && !spanningRequest.urgent && Number.isInteger(spanningRequest.regionIndex)) {
+      beginAiRequest(`dsb:${spanningRequest.regionIndex}`, "commit",
+        spanningRequest.requestStart, spanningRequest.requestEnd, true);
+    }
+    return;
+  }
   const commitFloor = state.commitFloor;
   const limitEnd = state.limitEnd;
   const targetTailItems = aiUrgentTargetTailItems();
@@ -745,7 +754,8 @@ function aiRequestBatch(gIdx, _includePredecessor = true, urgent = false, reques
   const shouldReseed = YTDS_SHARED.shouldReseedSemanticCommitState(
     currentMissing, gIdx, state, randomAccessDistance, urgent, captionSession.activeGroupIdx >= 0
   );
-  const liveRequest = captionSession.semanticRequestMeta.get(`dsb:${regionIndex}`);
+  const liveRequest = captionSession.semanticRequestMeta.get(`dsb:${regionIndex}`) ||
+    (typeof aiSpanningRequestFor === "function" ? aiSpanningRequestFor(regionIndex, state.cursor) : null);
   const stalePrefetch = urgent && aiRequestIsStaleForTarget(liveRequest, gIdx);
   const playbackLagging = urgent && aiRequestIsPlaybackLagging(liveRequest, state, gIdx);
   if ((shouldReseed || stalePrefetch || playbackLagging) &&

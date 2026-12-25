@@ -7,6 +7,7 @@ importScripts(
   "shared/schedule.js",
   "shared/jsonl.js",
   "shared/translation.js",
+  "shared/translation-jsonl.js",
   "shared/alignment.js",
   "shared/display.js",
   "shared/stream.js",

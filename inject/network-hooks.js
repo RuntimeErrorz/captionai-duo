@@ -11,6 +11,13 @@
     if (typeof value === "string") return value;
     if (value && typeof value.url === "string") return value.url;
     if (value && typeof value.href === "string") return value.href;
+    if (value && typeof value === "object" && typeof value.toString === "function" &&
+        value.toString !== Object.prototype.toString) {
+      try {
+        const text = String(value.toString());
+        if (text && text !== "[object Object]") return text;
+      } catch (_e) { /* ignore */ }
+    }
     return "";
   }
 
@@ -118,13 +125,17 @@
                       ? response.headers.get("content-type") || "" : "",
                     elapsedMs: Date.now() - startedAt
                   }),
-                  () => playerResponseUnavailable && playerResponseUnavailable(String(url), revision)
+                  (err) => playerResponseUnavailable && playerResponseUnavailable(
+                    String(url), revision, !!(err && err.name === "AbortError")
+                  )
                 );
               } catch (_e) {
-                if (playerResponseUnavailable) playerResponseUnavailable(String(url), revision);
+                if (playerResponseUnavailable) playerResponseUnavailable(String(url), revision, false);
               }
-            }, () => {
-              if (playerResponseUnavailable) playerResponseUnavailable(String(url), revision);
+            }, (err) => {
+              if (playerResponseUnavailable) {
+                playerResponseUnavailable(String(url), revision, !!(err && err.name === "AbortError"));
+              }
             });
           }
           return result;
@@ -141,15 +152,24 @@
           }
         }
       };
-      try { scan(performance.getEntriesByType("resource")); } catch (_e) { /* ignore */ }
+      let observed = false;
       if (typeof PerformanceObserver === "function") {
-        const po = new PerformanceObserver((list) => {
-          try { scan(list.getEntries()); } catch (_e) { /* ignore */ }
-        });
-        po.observe({ type: "resource", buffered: true });
+        try {
+          const po = new PerformanceObserver((list) => {
+            try { scan(list.getEntries()); } catch (_e) { /* ignore */ }
+          });
+          po.observe({ type: "resource", buffered: true });
+          observed = true;
+        } catch (_e) { /* fall back to getEntriesByType */ }
+      }
+      if (!observed) {
+        try { scan(performance.getEntriesByType("resource")); } catch (_e) { /* ignore */ }
       }
     } catch (_e) { /* never throw */ }
   }
 
-  window.__ytdsNetworkHooks = Object.freeze({ install });
+  Object.defineProperty(window, "__ytdsNetworkHooks", {
+    value: Object.freeze({ install }),
+    writable: false, enumerable: false, configurable: false
+  });
 })();

@@ -10,12 +10,16 @@ window.__ytdsContentLoaded = true;
 // Safe wrapper around chrome.i18n.getMessage: returns the localized string,
 // or the supplied fallback if i18n is unavailable / the key is missing, so
 // nothing breaks if a message is absent.
-function t(k, fb) {
+function t(k, fb, substitutions) {
   try {
-    const message = chrome.i18n && chrome.i18n.getMessage(k);
+    const message = chrome.i18n && chrome.i18n.getMessage(k, substitutions);
     if (message) return message;
   } catch (_e) { /* extension context may be invalidated after a reload */ }
-  return fb;
+  if (!Array.isArray(substitutions) || !substitutions.length || typeof fb !== "string") return fb;
+  return fb.replace(/\$(\d+)/g, (match, index) => {
+    const pos = Number(index) - 1;
+    return pos >= 0 && pos < substitutions.length ? String(substitutions[pos]) : match;
+  });
 }
 
 // ---- shared settings model (MUST match popup.js DEFAULTS) ----------------
@@ -222,7 +226,11 @@ function restartAiTranslationSession(reason, options) {
   resetCaptionSessionState(reason, options);
   if (captionSession.sentGroups && captionSession.sentGroups.length) {
     buildSemanticCommitRegions();
-    if (typeof loadAiTranslationLedger === "function") loadAiTranslationLedger();
+    if (typeof loadAiTranslationLedger === "function" &&
+        !(typeof manualTranslationSelected === "function" && manualTranslationSelected()) &&
+        !YTDS_SHARED.isSameLanguage(captionSession.cueSourceLang, settings.targetLang)) {
+      loadAiTranslationLedger();
+    }
   }
   if (captionSession.cueTimer) setTranslation("", "");
   if (captionSession.cueList) cueTick();
@@ -328,17 +336,39 @@ function nextConfigNonce() {
   return captionSession.nonceFallback || 1;
 }
 
+function isVisiblePlayerElement(el) {
+  if (!el || el.isConnected === false) return false;
+  if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+  if (typeof el.getBoundingClientRect === "function") {
+    const rect = el.getBoundingClientRect();
+    if (rect && rect.width === 0 && rect.height === 0) return false;
+  }
+  return true;
+}
+
 function getPlayer() {
-  return document.querySelector("#movie_player") ||
-         document.querySelector(".html5-video-player");
+  const isShorts = typeof location === "object" && location &&
+    /^\/shorts\//.test(String(location.pathname || ""));
+  if (isShorts) {
+    const shortsPlayer = document.querySelector("#shorts-player") ||
+      document.querySelector("ytd-reel-video-renderer[is-active] .html5-video-player");
+    if (shortsPlayer) return shortsPlayer;
+  }
+  const moviePlayer = document.querySelector("#movie_player");
+  if (moviePlayer && isVisiblePlayerElement(moviePlayer)) return moviePlayer;
+  if (typeof document.querySelectorAll === "function") {
+    for (const candidate of document.querySelectorAll(".html5-video-player")) {
+      if (isVisiblePlayerElement(candidate)) return candidate;
+    }
+  }
+  return moviePlayer || document.querySelector(".html5-video-player");
 }
 
 function isPlayerFullscreen() {
-  const player = getPlayer();
+  const hasFullscreen = "fullscreenElement" in document;
+  const player = hasFullscreen ? null : getPlayer();
   return YTDS_SHARED.resolveFullscreenState(
-    "fullscreenElement" in document,
-    document.fullscreenElement,
-    !!(player && player.classList.contains("ytp-fullscreen"))
+    hasFullscreen, document.fullscreenElement, !!(player && player.classList.contains("ytp-fullscreen"))
   );
 }
 
@@ -385,6 +415,7 @@ function attachDragListeners(el) {
   el.addEventListener("pointermove", onHandlePointerMove);
   el.addEventListener("pointerup", onHandlePointerUp);
   el.addEventListener("pointercancel", onHandlePointerUp);
+  el.addEventListener("lostpointercapture", onHandlePointerUp);
   el.addEventListener("click", onDragClick);
   el.addEventListener("dblclick", onHandleDblClick);
 }
@@ -610,7 +641,7 @@ function sanitizeCueList(value) {
     const text = typeof (raw && raw.text) === "string" ? raw.text.trim() : "";
     if (!Number.isFinite(start) || start < 0 || start > MAX_TRACK_TIME_MS ||
         !Number.isFinite(dur) || dur < 0 || dur > 60 * 60 * 1000 ||
-        !text || text.length > MAX_CUE_TEXT_CHARS) return null;
+        !text || text.length > MAX_CUE_TEXT_CHARS) continue;
     totalChars += text.length;
     if (totalChars > MAX_CUE_TOTAL_CHARS) return null;
     const cue = { start, dur, text };
@@ -620,6 +651,8 @@ function sanitizeCueList(value) {
         const partText = typeof (rawPart && rawPart.text) === "string"
           ? rawPart.text.replace(/\s+/g, " ").trim().slice(0, MAX_CUE_TEXT_CHARS) : "";
         if (!partText) continue;
+        totalChars += partText.length;
+        if (totalChars > MAX_CUE_TOTAL_CHARS) return null;
         const part = { text: partText };
         const offsetMs = strictFiniteNumber(rawPart && rawPart.offsetMs);
         if (Number.isFinite(offsetMs) && offsetMs >= 0 && offsetMs <= dur) {
@@ -638,248 +671,43 @@ function sanitizeCueList(value) {
     if (Number.isFinite(lastOff)) cue.lastOff = Math.max(start, Math.min(MAX_TRACK_TIME_MS, lastOff));
     out.push(cue);
   }
-  return out;
+  return out.length ? out : null;
 }
 
 function setOriginal(text) {
+  const next = text || "";
+  if (overlay && overlay.isConnected && origEl && origEl.textContent === next) return;
   if (!ensureOverlay()) return;
-  origEl.textContent = text || "";
+  if (origEl.textContent === next) return;
+  origEl.textContent = next;
   updateEmptyState();
 }
 
 function setTranslation(text, forSource, displayState) {
+  const next = text || "";
+  const wantPending = displayState === "pending";
+  const wantError = displayState === "error" || displayState === "error-retrying";
+  const wantRetrying = displayState === "error-retrying";
+  if (overlay && overlay.isConnected && transEl && transEl.textContent === next &&
+      transEl.classList.contains("ytds-translation-pending") === wantPending &&
+      transEl.classList.contains("ytds-translation-error") === wantError &&
+      transEl.classList.contains("ytds-translation-retrying") === wantRetrying) {
+    return;
+  }
   if (!ensureOverlay()) return;
   const previous = transEl.textContent;
-  transEl.textContent = text || "";
-  transEl.classList.toggle("ytds-translation-pending", displayState === "pending");
-  transEl.classList.toggle("ytds-translation-error",
-    displayState === "error" || displayState === "error-retrying");
-  transEl.classList.toggle("ytds-translation-retrying", displayState === "error-retrying");
+  if (previous !== next) transEl.textContent = next;
+  transEl.classList.toggle("ytds-translation-pending", wantPending);
+  transEl.classList.toggle("ytds-translation-error", wantError);
+  transEl.classList.toggle("ytds-translation-retrying", wantRetrying);
   updateEmptyState();
-  if (previous !== transEl.textContent) {
+  if (previous !== next) {
     emitDebug("translation-painted", {
       cueIdx: captionSession.activeCueIdx,
       groupIdx: captionSession.activeGroupIdx,
       source: forSource || "",
       previousTranslation: previous,
-      translation: transEl.textContent
+      translation: next
     });
   }
-}
-
-// ---- auto-enable YouTube's caption track ---------------------------------
-// The overlay needs the player to actually FETCH a timedtext track (that is
-// how inject.js gets the pot-bearing URL). So when the extension is on we turn
-// YouTube's CC on for the user by clicking the native button; turning the
-// extension off restores it — but only if WE were the ones who turned it on.
-function captionReadinessDebugState(reason) {
-  const video = getVideo();
-  return {
-    reason: String(reason || "unspecified"),
-    documentReadyState: String(document.readyState || ""),
-    playerPresent: !!getPlayer(),
-    videoPresent: !!video,
-    videoReadyState: video ? Number(video.readyState) : -1,
-    videoNetworkState: video ? Number(video.networkState) : -1,
-    videoPaused: video ? !!video.paused : true,
-    videoTimeMs: video ? Math.round((Number(video.currentTime) || 0) * 1000) : 0,
-    captionButton: captionButtonDebugState()
-  };
-}
-
-const MAX_NO_TRACK_RECOVERY_ATTEMPTS = 8;
-
-function stopCaptionEnableRetries() {
-  if (captionSession.captionEnableTimer) {
-    clearTimeout(captionSession.captionEnableTimer);
-    captionSession.captionEnableTimer = null;
-  }
-}
-
-function ensureCaptionsOn(retries, reason) {
-  stopCaptionEnableRetries();
-  if (!settings.enabled || !captionSession.currentVideoId || captionSession.cueList) return;
-  const sessionToken = typeof captureCaptionSession === "function" ? captureCaptionSession() : null;
-  const videoId = captionSession.currentVideoId;
-  const scheduleRetry = () => {
-    if (retries <= 0) return;
-    captionSession.captionEnableTimer = setTimeout(() => {
-      captionSession.captionEnableTimer = null;
-      if (typeof extensionContextAlive === "function" && !extensionContextAlive()) return;
-      if (sessionToken && typeof isCaptionSessionCurrent === "function" && !isCaptionSessionCurrent(sessionToken)) return;
-      if (!settings.enabled || captionSession.currentVideoId !== videoId || captionSession.cueList) return;
-      ensureCaptionsOn(retries - 1, reason);
-    }, 600);
-  };
-  const cc = document.querySelector(".ytp-subtitles-button");
-  if (!cc || cc.getAttribute("aria-pressed") === null) {
-    scheduleRetry();
-    return;                                   // button / state not ready yet
-  }
-  if (cc.getAttribute("aria-disabled") === "true") {
-    // Disabled is often TRANSIENT: on a cold page load YouTube keeps the CC
-    // button disabled until the video's track list arrives, several seconds
-    // after the button exists. Keep retrying within the window; a video with
-    // genuinely no track lets the retries lapse without clicking.
-    scheduleRetry();
-    return;
-  }
-  if (cc.getAttribute("aria-pressed") !== "true") {
-    emitDebug("caption-enable-requested", captionReadinessDebugState(reason));
-    cc.click();
-    captionSession.weEnabledCC = true;
-  }
-}
-
-function restoreCaptionsIfWeEnabled() {
-  stopCaptionEnableRetries();
-  if (!captionSession.weEnabledCC) return;
-  captionSession.weEnabledCC = false;
-  const cc = document.querySelector(".ytp-subtitles-button");
-  if (cc && cc.getAttribute("aria-pressed") === "true") cc.click();
-}
-
-function syncCaptions(reason) {
-  // 20 × 600ms ≈ 12s window: covers slow cold loads where the CC button
-  // stays aria-disabled for several seconds while the track list loads.
-  if (settings.enabled && captionSession.currentVideoId) ensureCaptionsOn(20, reason || "sync");
-  else restoreCaptionsIfWeEnabled();
-}
-
-function captionButtonDebugState() {
-  const cc = document.querySelector(".ytp-subtitles-button");
-  if (!cc) return { present: false, pressed: "", disabled: "" };
-  return {
-    present: true,
-    pressed: String(cc.getAttribute("aria-pressed") || ""),
-    disabled: String(cc.getAttribute("aria-disabled") || "")
-  };
-}
-
-function clearForceReloadTimers() {
-  if (!Array.isArray(captionSession.forceReloadTimers)) {
-    captionSession.forceReloadTimers = [];
-    return;
-  }
-  for (const timer of captionSession.forceReloadTimers) clearTimeout(timer);
-  captionSession.forceReloadTimers = [];
-}
-
-function stopCueRecovery() {
-  if (typeof stopCaptionEnableRetries === "function") stopCaptionEnableRetries();
-  else if (captionSession.captionEnableTimer) {
-    clearTimeout(captionSession.captionEnableTimer);
-    captionSession.captionEnableTimer = null;
-  }
-  clearForceReloadTimers();
-  if (captionSession.cueRecoveryTimer) { clearTimeout(captionSession.cueRecoveryTimer); captionSession.cueRecoveryTimer = null; }
-  captionSession.cueRecoveryAttempt = 0;
-}
-
-function forceCaptionReload(reason) {
-  if (typeof clearForceReloadTimers === "function") {
-    clearForceReloadTimers();
-  } else if (Array.isArray(captionSession.forceReloadTimers)) {
-    for (const timer of captionSession.forceReloadTimers) clearTimeout(timer);
-    captionSession.forceReloadTimers = [];
-  }
-  const trackTimer = (fn, ms) => {
-    const id = setTimeout(() => {
-      if (Array.isArray(captionSession.forceReloadTimers)) {
-        const idx = captionSession.forceReloadTimers.indexOf(id);
-        if (idx >= 0) captionSession.forceReloadTimers.splice(idx, 1);
-      }
-      fn();
-    }, ms);
-    if (Array.isArray(captionSession.forceReloadTimers)) captionSession.forceReloadTimers.push(id);
-  };
-  const cc = document.querySelector(".ytp-subtitles-button");
-  emitDebug("caption-reload-requested", captionReadinessDebugState(reason || "recovery"));
-  if (!cc) { ensureCaptionsOn(6, reason || "recovery"); return; }
-  const sessionToken = captureCaptionSession();
-  const videoId = captionSession.currentVideoId;
-  const initiallyEnabled = cc.getAttribute("aria-pressed") === "true";
-  const ownershipAfterReload = captionSession.weEnabledCC || !initiallyEnabled;
-  const cycleEnabledTrack = () => {
-    if (!isCaptionSessionCurrent(sessionToken) ||
-        captionSession.currentVideoId !== videoId || captionSession.cueList) return;
-    const active = document.querySelector(".ytp-subtitles-button");
-    if (!active || active.getAttribute("aria-pressed") !== "true") return;
-    try { active.click(); } catch (_e) { return; }
-    trackTimer(() => {
-      // Once we clicked CC off, always restore it for this video even if an
-      // incidental session rotation occurred during the 300 ms toggle window.
-      if ((typeof extensionContextAlive === "function" && !extensionContextAlive()) ||
-          (typeof settings === "object" && settings && !settings.enabled) ||
-          captionSession.currentVideoId !== videoId || captionSession.cueList) return;
-      const fresh = document.querySelector(".ytp-subtitles-button");
-      if (fresh && fresh.getAttribute("aria-pressed") !== "true" &&
-          fresh.getAttribute("aria-disabled") !== "true") {
-        try { fresh.click(); } catch (_e) { /* ignore */ }
-      }
-      // A recovery cycle must not claim ownership of CC if the user had
-      // already enabled it before the extension intervened.
-      captionSession.weEnabledCC = ownershipAfterReload;
-      emitDebug("caption-reload-completed",
-        captionReadinessDebugState(reason || "recovery"));
-    }, 300);
-  };
-
-  if (initiallyEnabled) {
-    cycleEnabledTrack();
-  } else {
-    if (cc.getAttribute("aria-disabled") === "true") {
-      ensureCaptionsOn(8, reason || "recovery");
-      return;
-    }
-    try { cc.click(); } catch (_e) { return; }
-    captionSession.weEnabledCC = true;
-    // Turning CC on is not itself a reload when the failed request left the
-    // button off: YouTube can reuse the same stale URL. Once the state settles,
-    // perform the actual off/on cycle that rotates the track credentials.
-    trackTimer(cycleEnabledTrack, 180);
-  }
-}
-
-function scheduleCueRecovery(delayOverride) {
-  if (captionSession.cueRecoveryTimer || !settings.enabled || captionSession.cueList || !captionSession.currentVideoId) return;
-  const btn = captionButtonDebugState();
-  const hasTracks = Array.isArray(captionSession.availableCaptionTracks) &&
-    captionSession.availableCaptionTracks.length > 0;
-  const maxNoTrackAttempts = typeof MAX_NO_TRACK_RECOVERY_ATTEMPTS === "number"
-    ? MAX_NO_TRACK_RECOVERY_ATTEMPTS : 8;
-  if (!hasTracks && (!btn.present || btn.disabled === "true") &&
-      captionSession.cueRecoveryAttempt >= maxNoTrackAttempts) {
-    return;
-  }
-  const requestedDelay = Number(delayOverride);
-  const delay = Number.isFinite(requestedDelay) && requestedDelay > 0
-    ? Math.round(requestedDelay)
-    : Math.min(15000, 2500 + captionSession.cueRecoveryAttempt * 1500);
-  emitDebug("cue-recovery-scheduled", {
-    attempt: captionSession.cueRecoveryAttempt + 1,
-    delayMs: delay,
-    captionButton: btn
-  });
-  captionSession.cueRecoveryTimer = setTimeout(() => {
-    captionSession.cueRecoveryTimer = null;
-    if (!settings.enabled || captionSession.cueList || !captionSession.currentVideoId) { stopCueRecovery(); return; }
-    captionSession.cueRecoveryAttempt++;
-    emitDebug("cue-recovery-attempt", {
-      attempt: captionSession.cueRecoveryAttempt,
-      captionButton: captionButtonDebugState()
-    });
-    ensureCaptionsOn(6, "scheduled-recovery");
-    // Recovery runs only while no cue list exists, so always ask the MAIN
-    // bridge to retry the current video/config.
-    // Reuse the current nonce: a lost bridge message is safely replayed, while
-    // an already-running slow cue fetch is not invalidated by the watchdog.
-    sendConfig("recovery", true);
-    // Every second failed attempt, force YouTube to issue a fresh timedtext
-    // request with a new pot instead of remaining stuck on a stale URL.
-    if (captionSession.cueRecoveryAttempt % 2 === 0) {
-      forceCaptionReload("scheduled-recovery");
-    }
-    scheduleCueRecovery();
-  }, delay);
 }

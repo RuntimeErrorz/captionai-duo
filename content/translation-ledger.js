@@ -185,7 +185,9 @@ function flushAiLedger(ledgerValue) {
       ? got[AI_LEDGER_INDEX_KEY] : {};
     index[key] = { chars, at: Date.now() };
     // Evict least recently written ledgers beyond the count or size budget.
-    const entries = Object.entries(index).sort((a, b) => Number(b[1].at) - Number(a[1].at));
+    const entries = Object.entries(index).sort(
+      (a, b) => (Number(b[1] && b[1].at) || 0) - (Number(a[1] && a[1].at) || 0)
+    );
     const evicted = [];
     let total = 0;
     entries.forEach(([entryKey, entry], position) => {
@@ -257,11 +259,24 @@ function hydrateAiLedgerUnits(units) {
       captionSession.semanticSourceCache.set(key, source);
     }
     if (Array.isArray(chunks) && chunks.length) {
-      captionSession.semanticAlignedChunksCache.set(unitId, chunks.map(([start, end, text, boundary]) => {
+      const normalizedChunks = chunks.map((chunk) => {
+        if (!Array.isArray(chunk) || chunk.length < 3) return null;
+        const [start, end, text, boundary] = chunk;
+        if (!Number.isInteger(start) || !Number.isInteger(end) ||
+            start < first || end > last || end < start) return null;
+        const translationText = String(text || "");
+        if (!translationText) return null;
         const chunkIds = [];
         for (let id = start; id <= end; id++) chunkIds.push(String(id));
-        return { ids: chunkIds, translation: String(text || ""), sentenceBoundaryAfter: boundary === 1 };
-      }).filter((chunk) => chunk.ids.length && chunk.translation));
+        return {
+          ids: chunkIds,
+          translation: translationText,
+          sentenceBoundaryAfter: boundary === 1
+        };
+      }).filter(Boolean);
+      if (normalizedChunks.length) {
+        captionSession.semanticAlignedChunksCache.set(unitId, normalizedChunks);
+      }
     }
     hydrated.push(record);
     members.push(...ids);
@@ -331,7 +346,7 @@ function loadAiTranslationLedger(options) {
       if (typeof repaintActiveAiTranslation === "function") repaintActiveAiTranslation();
     }, AI_LEDGER_STARTUP_WAIT_MS);
   }
-  store.get({ [AI_CACHE_CLEAR_REVISION_KEY]: null }).then((got) => {
+  const revisionRead = store.get({ [AI_CACHE_CLEAR_REVISION_KEY]: null }).then((got) => {
     const state = got && got[AI_CACHE_CLEAR_REVISION_KEY];
     ledger.cacheRevision = Math.max(0, Number(state && state.rev) || 0);
   }).catch(() => {});
@@ -372,7 +387,7 @@ function loadAiTranslationLedger(options) {
     }, AI_LEDGER_LOAD_TIMEOUT_MS);
   });
   const pendingWrites = (captionSession.ledgerWriteChain || Promise.resolve()).catch(() => {});
-  const read = pendingWrites.then(() => store.get(key)).then((got) => {
+  const read = Promise.all([pendingWrites.then(() => store.get(key)), revisionRead]).then(([got]) => {
     const record = got && got[key];
     return record && record.v === 1 && record.groups === groups && Array.isArray(record.units)
       ? record.units : [];

@@ -8,6 +8,7 @@ let playerToggleButton = null;
 let playerControlsObserver = null;
 let playerControlsObserverRoot = null;
 let playerToggleCheckPending = false;
+let playerToggleFrameId = null;
 
 function playerToggleLabel(enabled) {
   return enabled
@@ -73,6 +74,7 @@ function insertPlayerToggle(controls, button) {
 }
 
 function ensurePlayerToggle() {
+  if (typeof videoIdFromLocation === "function" && !videoIdFromLocation()) return null;
   const controls = playerToggleControls();
   if (!controls) return null;
   if (playerToggleButton && playerToggleButton.isConnected &&
@@ -145,8 +147,9 @@ function scheduleEnsurePlayerToggle() {
   }
   if (playerToggleCheckPending) return;
   playerToggleCheckPending = true;
-  requestAnimationFrame(() => {
+  playerToggleFrameId = requestAnimationFrame(() => {
     playerToggleCheckPending = false;
+    playerToggleFrameId = null;
     if (typeof extensionContextAlive === "function" && !extensionContextAlive()) {
       stopPlayerToggle();
       return;
@@ -163,14 +166,16 @@ function observePlayerControls() {
   if (playerControlsObserver) playerControlsObserver.disconnect();
   playerControlsObserverRoot = root;
   playerControlsObserver = new MutationObserver(() => {
+    // O(1) fast path before touching location.href or querying the player DOM.
+    if (playerToggleButton && playerToggleButton.isConnected &&
+        playerToggleButton.parentNode &&
+        playerToggleButton.parentNode.children &&
+        playerToggleButton.parentNode.children[0] === playerToggleButton) {
+      return;
+    }
     if (typeof videoIdFromLocation === "function" && !videoIdFromLocation()) return;
     const controls = playerToggleControls();
     if (!controls) return;
-    if (playerToggleButton && playerToggleButton.isConnected &&
-        playerToggleButton.parentNode === controls &&
-        controls.children && controls.children[0] === playerToggleButton) {
-      return;
-    }
     scheduleEnsurePlayerToggle();
   });
   playerControlsObserver.observe(root, { childList: true, subtree: true });
@@ -188,6 +193,10 @@ function initializePlayerToggle() {
 
 function stopPlayerToggle() {
   playerToggleCheckPending = false;
+  if (playerToggleFrameId != null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(playerToggleFrameId);
+  }
+  playerToggleFrameId = null;
   if (playerControlsObserver) playerControlsObserver.disconnect();
   playerControlsObserver = null;
   playerControlsObserverRoot = null;

@@ -86,7 +86,8 @@ function cuesFromFile(file) {
   }
   const time = (value) => {
     const m = /(\d+):(\d+):(\d+)[,.](\d+)/.exec(value);
-    return m ? ((Number(m[1]) * 60 + Number(m[2])) * 60 + Number(m[3])) * 1000 + Number(m[4]) : NaN;
+    return m ? ((Number(m[1]) * 60 + Number(m[2])) * 60 + Number(m[3])) * 1000 +
+      Number(m[4].padEnd(3, "0").slice(0, 3)) : NaN;
   };
   const cues = [];
   for (const block of text.split(/\r?\n\s*\r?\n/)) {

@@ -508,8 +508,12 @@
     });
     rejectCurrentSource(url, revision, "empty-track", "player timedtext contained no cues");
   }
-  function playerResponseUnavailable(url, revision) {
+  function playerResponseUnavailable(url, revision, transientAbort) {
     if (!sourceStillCurrent(url, revision)) return;
+    if (transientAbort) {
+      awaitPlayerResponse(url, revision);
+      return;
+    }
     awaitingPlayerResponseUrl = "";
     clearPlayerResponseTimer();
     produceCues(true);
@@ -540,7 +544,7 @@
     // post it stamped with the new videoId.
     if (sourceVid !== currentVideoId) return;
     if (!force && producedForUrl && sourceIdentityMatches(producedForUrl)) return;
-    if (quarantinedSourceUrl && sourceIdentityMatches(quarantinedSourceUrl)) return;
+    if (quarantinedSourceUrl && quarantinedSourceUrl === sourceUrl) return;
     if (awaitingPlayerResponseUrl === sourceUrl) return;
     if (awaitingPlayerResponseUrl && sourceIdentityMatches(awaitingPlayerResponseUrl)) return;
     if (cueFetchInFlightUrl && sourceIdentityMatches(cueFetchInFlightUrl)) return;
@@ -610,15 +614,17 @@
     const exactChanged = candidate !== sourceUrl;
     sourceUrl = candidate; sourceVid = vidOfUrl(candidate);
     sourceKey = key; sourceTrackId = nextTrackId;
-    if (exactChanged && identityChanged) {
-      producedForUrl = "";
+    if (exactChanged) {
       quarantinedSourceUrl = "";
-      capturedPlayerCues = null;
-      capturedPlayerCuesUrl = "";
-      lastPublishedUrl = "";
-      lastPublishedNonce = 0;
-      freshSourceRequestedForUrl = "";
-      pendingFreshSourceRequest = false;
+      if (identityChanged) {
+        producedForUrl = "";
+        capturedPlayerCues = null;
+        capturedPlayerCuesUrl = "";
+        lastPublishedUrl = "";
+        lastPublishedNonce = 0;
+        freshSourceRequestedForUrl = "";
+        pendingFreshSourceRequest = false;
+      }
     }
     if (identityChanged) {
       sourceRevision++;
@@ -646,10 +652,23 @@
   function noteTimedtext(url, playerTransport, captureMeta) {
     try {
       if (!isTimedtext(url) || isInternalTimedtext(url)) return false;
+      // Ignore YouTube live stream incremental sequence chunks (sq=<n>) so
+      // they do not reset and thrash batch translation state every few seconds.
+      try {
+        if (new URL(url, location.href).searchParams.has("sq")) return false;
+      } catch (_e) { /* ignore */ }
       const urlVid = trackTransport.vidOfUrl(url, "");
       if (currentVideoId && urlVid && urlVid !== currentVideoId) return false;
       const donor = sourceTrackUrl(url);
-      if (donor && vidOfUrl(donor) === currentVideoId && hasSessionParams(donor)) sessionDonorUrl = donor;
+      const donorUpdated = !!(donor && vidOfUrl(donor) === currentVideoId &&
+        hasSessionParams(donor) && donor !== sessionDonorUrl);
+      if (donorUpdated) {
+        sessionDonorUrl = donor;
+        if (sourceUrl && !hasSessionParams(sourceUrl) && quarantinedSourceUrl === sourceUrl) {
+          quarantinedSourceUrl = "";
+          if (cfg && producedForUrl === "" && !awaitingPlayerResponseUrl) produceCues(true);
+        }
+      }
       postCaptionTracks(false, true);
       rememberObservedCaptionTrack(url);
       const incoming = selectedIncomingTrack(url);
@@ -707,8 +726,24 @@
   }
   // Track-catalog polling only matters while captions can be seen. Hidden
   // tabs pause it; content's navigation config message still resets state.
+  let lastPolledVideoId = "";
+  let lastPolledPlayerResponse = null;
+  function currentPlayerResponseRef() {
+    try {
+      const player = document.getElementById("shorts-player") || document.getElementById("movie_player");
+      if (player && typeof player.getPlayerResponse === "function") return player.getPlayerResponse();
+    } catch (_e) { /* ignore */ }
+    return window.ytInitialPlayerResponse || null;
+  }
   function pollVideoAndTracks() {
-    checkVideoChange();
+    const changed = checkVideoChange();
+    const responseRef = currentPlayerResponseRef();
+    if (!changed && currentVideoId === lastPolledVideoId &&
+        responseRef === lastPolledPlayerResponse && availableCaptionTracks.length > 0) {
+      return;
+    }
+    lastPolledVideoId = currentVideoId;
+    lastPolledPlayerResponse = responseRef;
     postCaptionTracks(false);
   }
   let videoPollTimer = null;
@@ -752,10 +787,12 @@
       if (evt.origin !== location.origin) return;
       const d = evt.data;
       if (!d || d.source !== "ytds-content") return;
-      if (d.type === "caption-tracks-request" &&
-          String(d.videoId || "") === currentVideoId &&
-          (Number(d.nonce) || 0) === reqNonce) {
-        postCaptionTracks(d.force === true, true);
+      if (d.type === "caption-tracks-request") {
+        checkVideoChange();
+        if (String(d.videoId || "") === currentVideoId &&
+            (Number(d.nonce) || 0) === reqNonce) {
+          postCaptionTracks(d.force === true, true);
+        }
       } else if (d.type === "config") {
         if (!Number.isInteger(d.nonce) || d.nonce <= 0) return;
         // Treat the config message as the authoritative nav signal: reset any

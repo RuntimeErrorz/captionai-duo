@@ -7,7 +7,8 @@
   const TIMEDTEXT_MARK = "/api/timedtext";
   const VOLATILE_PARAMS = [
     "fmt", "pot", "potc", "c", "cver", "cplayer", "cbr", "cbrver",
-    "cos", "cosver", "cplatform", "tlang", "expire", "sig", "signature", "sparams"
+    "cos", "cosver", "cplatform", "tlang", "expire", "sig", "signature", "sparams",
+    "xorb", "xobt", "xovt", "hl", "ei", "opi", "exp", "caps"
   ];
   let latestPlayerOptions = new Map();
 
@@ -23,6 +24,20 @@
 
   function playerResponses() {
     const values = [];
+    try {
+      const players = [];
+      const moviePlayer = document.getElementById("movie_player");
+      const shortsPlayer = document.getElementById("shorts-player");
+      if (shortsPlayer) players.push(shortsPlayer);
+      if (moviePlayer && moviePlayer !== shortsPlayer) players.push(moviePlayer);
+      const html5Player = document.querySelector(".html5-video-player");
+      if (html5Player && !players.includes(html5Player)) players.push(html5Player);
+      for (const player of players) {
+        if (player && typeof player.getPlayerResponse === "function") {
+          try { values.push(player.getPlayerResponse()); } catch (_e) { /* ignore */ }
+        }
+      }
+    } catch (_e) { /* ignore */ }
     try { values.push(window.ytInitialPlayerResponse); } catch (_e) { /* ignore */ }
     try {
       const config = window.ytplayer && window.ytplayer.config;
@@ -62,7 +77,8 @@
   function isLanguageCodeLabel(label, language) {
     const left = languageCode(label).toLowerCase();
     const right = languageCode(language).toLowerCase();
-    return !!left && left === right;
+    if (!left || !right) return false;
+    return left === right || left.split("-")[0] === right.split("-")[0];
   }
 
   function trackLabelForSource(source, fallback) {
@@ -111,6 +127,7 @@
     try {
       const url = new URL(value, location.href);
       for (const key of VOLATILE_PARAMS) url.searchParams.delete(key);
+      url.searchParams.sort();
       return url.toString();
     } catch (_e) { return ""; }
   }
@@ -348,11 +365,31 @@
     return -1;
   }
 
+  function buildTrackLabelIndex(responses) {
+    const labels = new Map();
+    for (const response of responses) {
+      for (const raw of captionTracksFrom(response)) {
+        const rawSource = canonicalSource(raw && raw.baseUrl);
+        if (!rawSource) continue;
+        const key = sourceKey(rawSource);
+        const label = trackLabel(raw && raw.name);
+        if (!key || !label) continue;
+        const language = languageCode(raw && raw.languageCode);
+        const existing = labels.get(key);
+        if (!existing || (isLanguageCodeLabel(existing, language) && !isLanguageCodeLabel(label, language))) {
+          labels.set(key, label);
+        }
+      }
+    }
+    return labels;
+  }
+
   function createCatalog(videoId) {
+    const responses = playerResponses();
     let rawTracks = [];
     let allTracks = [];
     let playerResponse = null;
-    for (const response of playerResponses()) {
+    for (const response of responses) {
       const candidateTracks = captionTracksFrom(response);
       const currentTracks = candidateTracks.filter((raw) => {
         const source = canonicalSource(raw && raw.baseUrl);
@@ -371,6 +408,7 @@
     }
     if (!rawTracks.length) return null;
 
+    const labelIndex = buildTrackLabelIndex(responses);
     const tracks = [];
     const sources = Object.create(null);
     const sourceKeys = Object.create(null);
@@ -384,16 +422,9 @@
       const key = sourceKey(source);
       const language = languageCode(raw && raw.languageCode);
       if (!source || !key || !language || seenSources.has(key)) return;
-      try {
-        const sourceVideoId = new URL(source, location.href).searchParams.get("v");
-        if (videoId && sourceVideoId && sourceVideoId !== videoId) return;
-      } catch (_e) { return; }
       seenSources.add(key);
       const kind = raw && raw.kind === "asr" ? "asr" : "manual";
-      // The same track can appear in several player-response surfaces. Some
-      // early responses contain the URL/language but omit name; search all
-      // current responses before falling back to the language code.
-      const label = trackLabelForSource(source, language);
+      const label = labelIndex.get(key) || trackLabel(raw && raw.name) || language;
       const vssId = safeIdPart(raw && raw.vssId);
       const baseId = `track:${language.toLowerCase()}:${kind}:${vssId || hash(key)}`;
       let id = baseId;
@@ -445,12 +476,15 @@
     return false;
   }
 
-  window.__ytdsCaptionTrackCatalog = Object.freeze({
-    scan,
-    observed: observedTrack,
-    mergeObserved: mergeObservedTrack,
-    trackIdForUrl,
-    sourceKey,
-    requestPlayerTrack
+  Object.defineProperty(window, "__ytdsCaptionTrackCatalog", {
+    value: Object.freeze({
+      scan,
+      observed: observedTrack,
+      mergeObserved: mergeObservedTrack,
+      trackIdForUrl,
+      sourceKey,
+      requestPlayerTrack
+    }),
+    writable: false, enumerable: false, configurable: false
   });
 })();

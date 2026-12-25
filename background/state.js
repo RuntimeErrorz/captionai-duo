@@ -56,12 +56,14 @@ const debugSeenSecrets = new Set();
 let debugKnownSecrets = [];
 let debugReady = false;
 let debugFlushTimer = null;
+let debugPersistChain = Promise.resolve();
 let debugSequence = 0;
 const aiActiveByTab = new Map();
 const aiControllers = new Map();
 const aiResponseCache = new Map();
 let aiResponseCacheChars = 0;
 let aiResponseCacheGeneration = 0;
+let aiResponseCachePersist = Promise.resolve();
 const emptyAiTokenUsage = () => ({
   promptTokens: 0,
   completionTokens: 0,
@@ -75,12 +77,19 @@ const emptyAiTokenUsage = () => ({
 });
 let aiTokenUsage = emptyAiTokenUsage();
 let aiTokenUsagePersist = Promise.resolve();
+function parseStrictFiniteNumber(value) {
+  if (value == null || typeof value === "boolean") return NaN;
+  if (typeof value === "string" && value.trim() === "") return NaN;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : NaN;
+}
+
 const aiTokenUsageReady = sessionStore
   ? sessionStore.get({ [AI_TOKEN_USAGE_KEY]: null }).then((got) => {
       const stored = got && got[AI_TOKEN_USAGE_KEY];
       if (!stored || typeof stored !== "object") return;
       for (const key of Object.keys(aiTokenUsage)) {
-        const value = Number(stored[key]);
+        const value = parseStrictFiniteNumber(stored[key]);
         if (Number.isFinite(value)) aiTokenUsage[key] = Math.max(0, Math.round(value));
       }
     }).catch(() => {})
@@ -132,9 +141,10 @@ function sanitizeDebugEntry(entry) {
   const value = entry && typeof entry === "object" ? entry : {};
   const event = String(sanitizeDebugValue(value.event || "event")).slice(0, 96);
   const data = sanitizeDebugValue(value.data == null ? null : value.data);
+  const seq = parseStrictFiniteNumber(value.sequence);
   return {
     protocolVersion: DEBUG_BUNDLE_SCHEMA_VERSION,
-    sequence: Math.max(0, Math.floor(Number(value.sequence) || 0)),
+    sequence: Number.isFinite(seq) ? Math.max(0, Math.floor(seq)) : 0,
     ts: String(sanitizeDebugValue(value.ts || new Date().toISOString())).slice(0, 48),
     scope: String(sanitizeDebugValue(value.scope || "background")).slice(0, 48),
     event,
@@ -144,12 +154,24 @@ function sanitizeDebugEntry(entry) {
 
 const debugEntrySizes = new WeakMap();
 
+function utf8ByteLength(text) {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) { bytes += 4; i++; }
+    else bytes += 3;
+  }
+  return bytes;
+}
+
 function debugEntryCharSize(entry) {
   if (!entry || typeof entry !== "object") return 0;
   const cached = debugEntrySizes.get(entry);
   if (typeof cached === "number") return cached;
   let size = 0;
-  try { size = JSON.stringify(entry).length; } catch (_e) { size = 0; }
+  try { size = utf8ByteLength(JSON.stringify(entry)); } catch (_e) { size = 0; }
   debugEntrySizes.set(entry, size);
   return size;
 }
@@ -164,6 +186,7 @@ const debugHydrated = refreshDebugKnownSecrets().then(async () => {
     } catch (_e) { /* in-memory diagnostics still work */ }
   }
   const hadPending = debugPending.length > 0;
+  const rawStoredJson = storedLogs.length ? JSON.stringify(storedLogs) : "";
   debugSequence = 0;
   debugLogs = [...storedLogs, ...debugPending].map((entry) =>
     sanitizeDebugEntry({ ...entry, sequence: ++debugSequence }));
@@ -171,7 +194,8 @@ const debugHydrated = refreshDebugKnownSecrets().then(async () => {
   debugReady = true;
   debugChars = debugLogs.reduce((n, entry) => n + debugEntryCharSize(entry), 0);
   trimDebugLogs();
-  if (hadPending && debugStore) persistDebugLogs();
+  const changedStored = storedLogs.length > 0 && JSON.stringify(debugLogs) !== rawStoredJson;
+  if ((hadPending || changedStored) && debugStore) persistDebugLogs();
 });
 
 function persistedDebugLogsSlice() {
@@ -189,8 +213,12 @@ function persistedDebugLogsSlice() {
 }
 
 function persistDebugLogs() {
-  if (!debugStore || !debugReady) return;
-  debugStore.set({ ytdsDebugLogs: persistedDebugLogsSlice() }).catch(() => {});
+  if (!debugStore || !debugReady) return Promise.resolve();
+  const snapshot = persistedDebugLogsSlice();
+  debugPersistChain = debugPersistChain.catch(() => {}).then(() =>
+    debugStore.set({ ytdsDebugLogs: snapshot })
+  );
+  return debugPersistChain.catch(() => {});
 }
 
 if (chrome.storage && chrome.storage.onChanged &&
@@ -216,10 +244,10 @@ if (chrome.storage && chrome.storage.onChanged &&
     ]);
     Promise.all([debugHydrated, refreshDebugKnownSecrets()]).then(() => {
       debugLogs = debugLogs.map(sanitizeDebugEntry);
-      debugChars = debugLogs.reduce((n, entry) => n + JSON.stringify(entry).length, 0);
+      debugChars = debugLogs.reduce((n, entry) => n + debugEntryCharSize(entry), 0);
       trimDebugLogs();
-      persistDebugLogs();
-    });
+      return persistDebugLogs();
+    }).catch(() => {});
   });
 }
 
@@ -230,7 +258,7 @@ const aiResponseCacheReady = sessionStore
       for (const entry of entries) {
         if (!entry || typeof entry.key !== "string" ||
             !entry.value || !Array.isArray(entry.value.translations)) continue;
-        const chars = JSON.stringify(entry.value).length;
+        const chars = utf8ByteLength(JSON.stringify(entry.value));
         if (chars > AI_RESPONSE_CACHE_MAX_CHARS) continue;
         aiResponseCache.set(entry.key, { value: entry.value, chars });
         aiResponseCacheChars += chars;
@@ -288,12 +316,15 @@ async function resetAiTokenUsage() {
 }
 
 function persistAiResponseCache() {
-  if (!sessionStore) return;
+  if (!sessionStore) return Promise.resolve();
   const entries = Array.from(aiResponseCache, ([key, entry]) => ({
     key,
     value: entry.value
   }));
-  sessionStore.set({ [AI_RESPONSE_CACHE_KEY]: entries }).catch(() => {});
+  aiResponseCachePersist = aiResponseCachePersist.catch(() => {}).then(() =>
+    sessionStore.set({ [AI_RESPONSE_CACHE_KEY]: entries })
+  );
+  return aiResponseCachePersist.catch(() => {});
 }
 
 function hashCacheText(value, seed) {
@@ -332,9 +363,8 @@ function aiResponseCacheId(config, items, targetLang, sourceLang, contextBefore,
     hashCacheText(canonical, 3339675911).toString(36);
 }
 
-function cloneCachedTranslations(value, cacheHit) {
-  const source = value && Array.isArray(value.translations) ? value.translations : [];
-  const translations = source.map((item) => ({
+function cloneTranslationItem(item) {
+  return {
     ...item,
     ...(Array.isArray(item && item.alignedChunks) ? {
       alignedChunks: item.alignedChunks.map((chunk) => ({
@@ -342,7 +372,12 @@ function cloneCachedTranslations(value, cacheHit) {
         ids: Array.isArray(chunk && chunk.ids) ? chunk.ids.slice() : []
       }))
     } : {})
-  }));
+  };
+}
+
+function cloneCachedTranslations(value, cacheHit) {
+  const source = value && Array.isArray(value.translations) ? value.translations : [];
+  const translations = source.map(cloneTranslationItem);
   Object.defineProperty(translations, "deferredIds", {
     value: Array.isArray(value && value.deferredIds) ? value.deferredIds.slice() : []
   });
@@ -371,11 +406,11 @@ async function writeAiResponseCache(key, translations, expectedGeneration) {
     return;
   }
   const value = {
-    translations: Array.from(translations || [], (item) => ({ ...item })),
+    translations: Array.from(translations || [], cloneTranslationItem),
     deferredIds: Array.isArray(translations && translations.deferredIds)
       ? translations.deferredIds.slice() : []
   };
-  const chars = JSON.stringify(value).length;
+  const chars = utf8ByteLength(JSON.stringify(value));
   if (!value.translations.length || chars > AI_RESPONSE_CACHE_MAX_CHARS) return;
   const previous = aiResponseCache.get(key);
   if (previous) aiResponseCacheChars -= previous.chars;
@@ -404,7 +439,10 @@ async function clearAiTranslationCache(videoIdValue) {
   aiResponseCache.clear();
   aiResponseCacheChars = 0;
   if (sessionStore) {
-    await sessionStore.set({ [AI_RESPONSE_CACHE_KEY]: [], ytdsAiStatus: null }).catch(() => {});
+    aiResponseCachePersist = aiResponseCachePersist.catch(() => {}).then(() =>
+      sessionStore.set({ [AI_RESPONSE_CACHE_KEY]: [], ytdsAiStatus: null })
+    );
+    await aiResponseCachePersist.catch(() => {});
   }
   cancelAiTranslationsForVideo(videoId);
 
@@ -474,10 +512,14 @@ function appendDebug(scope, event, data) {
     });
     serialized = JSON.stringify(entry);
   }
-  debugEntrySizes.set(entry, serialized.length);
-  if (!debugReady) { debugPending.push(entry); return; }
+  const entryBytes = utf8ByteLength(serialized);
+  debugEntrySizes.set(entry, entryBytes);
+  if (!debugReady) {
+    if (debugPending.length < DEBUG_MAX) debugPending.push(entry);
+    return;
+  }
   debugLogs.push(entry);
-  debugChars += serialized.length;
+  debugChars += entryBytes;
   trimDebugLogs();
   if (!debugStore || debugFlushTimer) return;
   debugFlushTimer = setTimeout(() => {
@@ -528,9 +570,18 @@ async function exportDebugLogs() {
 
 async function clearDebugLogs() {
   await debugHydrated;
+  if (debugFlushTimer) {
+    clearTimeout(debugFlushTimer);
+    debugFlushTimer = null;
+  }
   debugLogs = [];
   debugChars = 0;
-  if (debugStore) await debugStore.set({ ytdsDebugLogs: [] }).catch(() => {});
+  if (debugStore) {
+    debugPersistChain = debugPersistChain.catch(() => {}).then(() =>
+      debugStore.set({ ytdsDebugLogs: [] })
+    );
+    await debugPersistChain.catch(() => {});
+  }
 }
 
 function isYoutubeSender(sender) {
@@ -683,8 +734,9 @@ if (chrome.permissions && chrome.permissions.onAdded &&
     if (!granted || !Array.isArray(granted.origins) || !granted.origins.length) return;
     try {
       const stored = await chrome.storage.sync.get({ aiExtraBodyRevision: 0 });
+      const prevRev = parseStrictFiniteNumber(stored.aiExtraBodyRevision);
       await chrome.storage.sync.set({
-        aiExtraBodyRevision: Math.max(0, Number(stored.aiExtraBodyRevision) || 0) + 1
+        aiExtraBodyRevision: (Number.isFinite(prevRev) ? Math.max(0, Math.floor(prevRev)) : 0) + 1
       });
     } catch (_e) { /* the next manual change retries */ }
   });

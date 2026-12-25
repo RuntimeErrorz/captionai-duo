@@ -214,7 +214,9 @@ function aiPrefetchState(state) {
 }
 function cancelAiRegionRequests(regionIndex, preserveFromValue, cancelReason) {
   const wanted = Number(regionIndex);
-  const preserveFrom = Number.isInteger(Number(preserveFromValue)) ? Number(preserveFromValue) : -1;
+  const preserveFrom = preserveFromValue != null && typeof preserveFromValue !== "boolean" &&
+    !(typeof preserveFromValue === "string" && preserveFromValue.trim() === "") &&
+    Number.isInteger(Number(preserveFromValue)) ? Number(preserveFromValue) : -1;
   if (!Number.isInteger(wanted)) return;
   const inflightKey = `dsb:${wanted}`;
   const request = captionSession.semanticRequestMeta.get(inflightKey);
@@ -229,6 +231,25 @@ function cancelAiRegionRequests(regionIndex, preserveFromValue, cancelReason) {
   // Drop both any live owner and any pending retry hold for this region so
   // a freshly reseeded urgent writer is never blocked by an old backoff timer.
   revokeAiRequestKeys((key) => key === inflightKey);
+  // If an earlier region's spanning request was covering this region and is
+  // being replaced as stuck, drop this region from its span (and cancel it
+  // if no other unreached regions remain) so this region can launch its own writer.
+  if (cancelReason === "stuck-writer") {
+    for (const [ownerKey, ownerReq] of Array.from(captionSession.semanticRequestMeta.entries())) {
+      if (!ownerReq || !Array.isArray(ownerReq.spanRegions)) continue;
+      if (!ownerReq.spanRegions.some((span) => span && span.regionIndex === wanted)) continue;
+      ownerReq.spanRegions = ownerReq.spanRegions.filter((span) => span && span.regionIndex !== wanted);
+      if (ownerReq.regionIndex < wanted && ownerReq.spanRegions.length === 0) {
+        if (ownerReq.requestId) sendRuntimeMessage({
+          type: "cancelAiTranslationRequest",
+          videoId: captionSession.cueVideoId,
+          requestId: ownerReq.requestId,
+          reason: cancelReason
+        });
+        releaseAiRequestOwner(ownerKey, ownerReq);
+      }
+    }
+  }
   const state = typeof semanticCommitState === "function" ? semanticCommitState(wanted) : null;
   if (state) {
     aiPrefetchState(state);

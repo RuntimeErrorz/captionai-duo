@@ -41,7 +41,9 @@ function teardownAll(reason) {
 }
 
 function applyStateToDom(sendConfiguration) {
-  document.documentElement.classList.toggle("ytds-active", !!settings.enabled);
+  document.documentElement.classList.toggle(
+    "ytds-active", !!(settings.enabled && captionSession.currentVideoId)
+  );
   if (!settings.enabled) {
     teardownAll();
   } else {
@@ -78,6 +80,9 @@ function onNav() {
   teardownAll("navigation");
   captionSession.currentVideoId = nextVideoId;
   captionSession.weEnabledCC = false;        // fresh video — re-evaluate caption state
+  document.documentElement.classList.toggle(
+    "ytds-active", !!(settings.enabled && captionSession.currentVideoId)
+  );
   emitCaptionStateTransition("content-lifecycle", "navigation", {
     videoId: captionSession.currentVideoId || ""
   });

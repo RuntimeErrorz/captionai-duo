@@ -67,12 +67,16 @@
         Math.ceil(sourceWidth / sourceLimit),
         Math.ceil(translationWidth / translationLimit));
       const maximumPages = chunk.ids.length;
+      const memberTexts = chunk.cues.length
+        ? chunk.cues.map((cue) => String(cue && cue.text || ""))
+        : Array.from({ length: chunk.ids.length }, () => "x");
+      let previousWorst = Infinity;
       for (let requested = Math.min(maximumPages, minimumPages);
            requested <= maximumPages; requested++) {
         const localPlan = semanticDisplayPlan(
           text.source,
           text.translation,
-          chunk.cues.map((cue) => String(cue && cue.text || "")),
+          memberTexts,
           requested,
           sourceMeasure,
           translationMeasure,
@@ -106,11 +110,14 @@
           localPages[page].ids.push(chunk.ids[ordinal]);
         }
         if (localPages.some((page) => !page.ids.length)) continue;
-        const stillOverflows = localPages.some((page) =>
-          sourceMeasure(page.source) > sourceLimit ||
-          translationMeasure(page.translation) > translationLimit
-        );
-        if (!stillOverflows) return localPages;
+        const worstRatio = localPages.reduce((worst, page) => Math.max(
+          worst,
+          sourceMeasure(page.source) / sourceLimit,
+          translationMeasure(page.translation) / translationLimit
+        ), 0);
+        if (worstRatio <= 1) return localPages;
+        if (worstRatio >= previousWorst - 1e-6) break;
+        previousWorst = worstRatio;
       }
       return null;
     };
@@ -201,13 +208,28 @@
     return ranges.some((range) => position > range.start && position < range.end);
   }
 
-  function displaySegmentBoundaries(text, locale, granularity, getBoundary) {
+  const DISPLAY_SEGMENTERS = new Map();
+  function cachedDisplaySegmenter(locale, granularity) {
     if (typeof Intl !== "object" || typeof Intl.Segmenter !== "function") return null;
+    const key = `${locale || ""}|${granularity}`;
+    let segmenter = DISPLAY_SEGMENTERS.get(key);
+    if (!segmenter) {
+      if (DISPLAY_SEGMENTERS.size >= 16) {
+        const oldest = DISPLAY_SEGMENTERS.keys().next().value;
+        if (oldest !== undefined) DISPLAY_SEGMENTERS.delete(oldest);
+      }
+      segmenter = new Intl.Segmenter(locale || undefined, { granularity });
+      DISPLAY_SEGMENTERS.set(key, segmenter);
+    }
+    return segmenter;
+  }
+
+  function displaySegmentBoundaries(text, locale, granularity, getBoundary) {
+    const segmenter = cachedDisplaySegmenter(locale, granularity);
+    if (!segmenter) return null;
     try {
       const boundaries = new Set();
-      const segments = new Intl.Segmenter(locale || undefined, {
-        granularity
-      }).segment(text);
+      const segments = segmenter.segment(text);
       for (const segment of segments) {
         const end = getBoundary(segment, segment.index + segment.segment.length);
         if (end > 0 && end < text.length) boundaries.add(end);
@@ -328,12 +350,11 @@
     const text = String(value || "").replace(/\s+/g, " ").trim();
     if (!text) return { text, slices: [] };
     const protectedRanges = displayProtectedRanges(text);
-    if (typeof Intl === "object" && typeof Intl.Segmenter === "function") {
+    const sentenceSegmenter = cachedDisplaySegmenter(locale, "sentence");
+    if (sentenceSegmenter) {
       try {
         const slices = [];
-        const segments = new Intl.Segmenter(locale || undefined, {
-          granularity: "sentence"
-        }).segment(text);
+        const segments = sentenceSegmenter.segment(text);
         let start = 0;
         for (const segment of segments) {
           const rawEnd = segment.index + segment.segment.length;
@@ -532,9 +553,11 @@
   ) {
     if (!previous || !next || !previousUnit || previousUnit !== nextUnit ||
         semanticBoundaryOpen !== true) return false;
-    const time = Number(timeMs);
-    const previousEnd = Number(previous.end);
-    const nextStart = Number(next.start);
+    const parseFinite = typeof internal.__parseFiniteNumber === "function"
+      ? internal.__parseFiniteNumber : Number;
+    const time = parseFinite(timeMs);
+    const previousEnd = parseFinite(previous.end);
+    const nextStart = parseFinite(next.start);
     if (![time, previousEnd, nextStart].every(Number.isFinite)) return false;
     const gap = nextStart - previousEnd;
     return gap >= 0 && gap < SEMANTIC_DISPLAY_MAX_CUE_GAP_MS &&
@@ -566,7 +589,7 @@
       let cueIndex = null;
       for (const id of members) {
         const group = groups[id];
-        const value = Number(group && group.startIdx);
+        const value = parseFinite(group && group.startIdx);
         if (!Number.isInteger(value)) return null;
         if (cueIndex == null) cueIndex = value;
         else if (cueIndex !== value) return null;
@@ -577,8 +600,8 @@
       if (!members.length) return Number.POSITIVE_INFINITY;
       const first = groups[members[0]];
       const last = groups[members[members.length - 1]];
-      const start = Number(first && first.start);
-      const end = Number(last && last.end);
+      const start = parseFinite(first && first.start);
+      const end = parseFinite(last && last.end);
       return Number.isFinite(start) && Number.isFinite(end)
         ? Math.max(0, end - start) : Number.POSITIVE_INFINITY;
     };
@@ -589,13 +612,14 @@
       const previous = groups[leftLast];
       const next = groups[rightFirst];
       if (!previous || !next || previous.hardAfter === true) return false;
-      const previousEnd = Number(previous.end);
-      const nextStart = Number(next.start);
+      const previousEnd = parseFinite(previous.end);
+      const nextStart = parseFinite(next.start);
       if (![previousEnd, nextStart].every(Number.isFinite)) return false;
       // Atom construction normally makes adjacent boundaries exact. Allow a
-      // small rounding tolerance, but never bridge a real subtitle pause.
+      // small rounding or overlap tolerance, but never bridge a real pause.
       const gap = nextStart - previousEnd;
-      return gap >= 0 && gap <= SEMANTIC_DISPLAY_CONTIGUITY_TOLERANCE_MS;
+      return gap >= -SEMANTIC_DISPLAY_CONTIGUITY_TOLERANCE_MS &&
+        gap <= SEMANTIC_DISPLAY_CONTIGUITY_TOLERANCE_MS;
     };
 
     const clusters = [];

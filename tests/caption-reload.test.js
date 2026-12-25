@@ -7,10 +7,10 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
-const source = fs.readFileSync(path.join(root, "content", "state-ui.js"), "utf8");
-const start = source.indexOf("function forceCaptionReload");
+const source = fs.readFileSync(path.join(root, "content", "cue-recovery.js"), "utf8");
+const start = source.indexOf("function clearForceReloadTimers");
 const end = source.indexOf("function scheduleCueRecovery", start);
-const forceReloadSource = source.slice(start, end);
+const forceReloadSource = "function queryCaptionButton(){return document.querySelector('.ytp-subtitles-button');}\n" + source.slice(start, end);
 
 test("confirmed failure rotates the track even when YouTube left CC off", () => {
   let pressed = "false";

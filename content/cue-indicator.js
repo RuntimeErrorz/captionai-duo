@@ -2,9 +2,7 @@
 // Owns loading indicator rendering and cue ingestion dispatch.
 "use strict";
 
-function clearPendingTimer() {
-  captionSession.pendingIndicatorKey = "";
-}
+function clearPendingTimer() {}
 
 function pendingTranslationScopeKey(gIdx) {
   return YTDS_SHARED.pendingTranslationScopeKey(gIdx, captionSession.semanticGroupToBatch);
@@ -16,16 +14,11 @@ function pendingTranslationScopeKey(gIdx) {
 function armPendingTranslationIndicator(gIdx) {
   const scopeKey = pendingTranslationScopeKey(gIdx);
   if (!scopeKey) return;
-  captionSession.pendingIndicatorKey = scopeKey;
   if (captionSession.activeGroupIdx < 0 || captionSession.activeCueIdx < 0 || !captionSession.cueList ||
       pendingTranslationScopeKey(captionSession.activeGroupIdx) !== scopeKey) {
-    captionSession.pendingIndicatorKey = "";
     return;
   }
-  if (captionSession.transCache.has(groupKey(captionSession.activeGroupIdx))) {
-    captionSession.pendingIndicatorKey = "";
-    return;
-  }
+  if (captionSession.transCache.has(groupKey(captionSession.activeGroupIdx))) return;
   const source = sourceForDisplayedCue(
     captionSession.activeCueIdx, captionSession.cueList[captionSession.activeCueIdx]
   );

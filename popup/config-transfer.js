@@ -56,12 +56,15 @@ function normalizeBackupSettings(value) {
     settings.aiMaxConcurrency, YTDS_SHARED.DEFAULTS.aiMaxConcurrency
   );
 
+  const fontKeys = YTDS_SHARED.FONT_STACKS
+    ? new Set(Object.keys(YTDS_SHARED.FONT_STACKS))
+    : new Set(["system", "roboto", "noto", "arial", "georgia", "times", "mono", "cjk"]);
   const enumValues = {
     order: new Set(["trans-top", "orig-top"]),
     position: new Set(["top", "center", "bottom"]),
     posMode: new Set(["preset", "custom"]),
-    origFont: new Set(["system", "roboto", "noto", "arial", "georgia", "times", "mono", "cjk"]),
-    transFont: new Set(["system", "roboto", "noto", "arial", "georgia", "times", "mono", "cjk"])
+    origFont: fontKeys,
+    transFont: fontKeys
   };
   for (const [key, allowed] of Object.entries(enumValues)) {
     if (!allowed.has(settings[key])) settings[key] = YTDS_SHARED.DEFAULTS[key];
@@ -83,12 +86,14 @@ function normalizeBackupSettings(value) {
   return settings;
 }
 
+const FORBIDDEN_BACKUP_MAP_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
 function normalizeBackupStringMap(value, valueLimit, canonicalJson) {
-  const result = {};
+  const result = Object.create(null);
   const entries = Object.entries(configPlainObject(value)).slice(0, 100);
   for (const [rawKey, rawValue] of entries) {
     const key = configBoundedString(rawKey, 2048).trim();
-    if (!key || typeof rawValue !== "string") continue;
+    if (!key || FORBIDDEN_BACKUP_MAP_KEYS.has(key) || typeof rawValue !== "string") continue;
     if (canonicalJson) {
       const parsed = YTDS_SHARED.parseAiExtraBody(rawValue);
       if (parsed.ok && parsed.canonical !== "{}") result[key] = parsed.canonical;
@@ -97,7 +102,7 @@ function normalizeBackupStringMap(value, valueLimit, canonicalJson) {
       if (text) result[key] = text;
     }
   }
-  return result;
+  return Object.assign({}, result);
 }
 
 function normalizeBackupProfileStore(value, fallbackSettings = state) {
@@ -223,23 +228,27 @@ async function readCurrentConfigBackup() {
   return createConfigBackup(sync, local);
 }
 
-async function restoreConfigBackup(backupValue) {
-  const backup = normalizeConfigBackup(backupValue);
-  if (typeof cancelPendingSyncPatch === "function") cancelPendingSyncPatch();
-  if (typeof cancelPendingAiExtraBodySave === "function") cancelPendingAiExtraBodySave();
-  await Promise.all([
-    typeof aiExtraBodySavePending !== "undefined" ? aiExtraBodySavePending.catch(() => {}) : null,
-    typeof aiConfigProfilePersist !== "undefined" ? aiConfigProfilePersist.catch(() => {}) : null
-  ]);
-  const current = await chrome.storage.sync.get({ aiExtraBodyRevision: 0 });
-  backup.settings.aiExtraBodyRevision = Math.max(
-    Number(current.aiExtraBodyRevision) || 0,
-    backup.settings.aiExtraBodyRevision
-  ) + 1;
+function restoreConfigBackup(backupValue) {
+  const run = async () => {
+    const backup = normalizeConfigBackup(backupValue);
+    if (typeof cancelPendingSyncPatch === "function") cancelPendingSyncPatch();
+    if (typeof cancelPendingAiExtraBodySave === "function") cancelPendingAiExtraBodySave();
+    await Promise.all([
+      typeof aiExtraBodySavePending !== "undefined" ? aiExtraBodySavePending.catch(() => {}) : null,
+      typeof aiConfigProfilePersist !== "undefined" ? aiConfigProfilePersist.catch(() => {}) : null
+    ]);
+    const current = await chrome.storage.sync.get({ aiExtraBodyRevision: 0 });
+    backup.settings.aiExtraBodyRevision = Math.max(
+      Number(current.aiExtraBodyRevision) || 0,
+      backup.settings.aiExtraBodyRevision
+    ) + 1;
 
-  // Materialize local secrets/profiles before updating sync so storage.onChanged
-  // listeners in content/background never observe a new revision with stale local keys.
-  await chrome.storage.local.set(backup.local);
-  await chrome.storage.sync.set(backup.settings);
-  return backup;
+    // Materialize local secrets/profiles before updating sync so storage.onChanged
+    // listeners in content/background never observe a new revision with stale local keys.
+    await chrome.storage.local.set(backup.local);
+    await chrome.storage.sync.set(backup.settings);
+    return backup;
+  };
+  return typeof serializeAiProfileMutation === "function"
+    ? serializeAiProfileMutation(run) : run();
 }

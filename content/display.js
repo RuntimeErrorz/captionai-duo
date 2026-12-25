@@ -236,12 +236,13 @@ function aiTranslationErrorState(value) {
 function aiTranslationErrorText(value) {
   const details = YTDS_SHARED.aiErrorDescriptor(value);
   const code = [details.code, details.providerCode].filter(Boolean).join(" / ");
-  const base = String(t("translationError", "Translation failed [$1]")).replace(/\$1/g, code);
+  const rawBase = String(t("translationError", "Translation failed [$1]", [code]));
+  const base = rawBase.includes("$1") ? rawBase.replace(/\$1/g, () => code) : rawBase;
   // A reasoning model that used its whole output limit gets an actionable
   // hint instead of the provider-level message.
   const message = details.code === "AI_OUTPUT_EXHAUSTED"
     ? String(t("translationErrorOutputExhausted",
-      "the model used its whole output limit thinking; turn thinking off in the extra request parameters"))
+      "the model used its whole output limit thinking; turn thinking off in Request parameters (JSON)"))
     : details.code === "AI_PROVIDER_FILTERED"
       ? String(t("translationErrorProviderFiltered",
         "the provider's content filter blocked this passage; another model may translate it"))
@@ -250,12 +251,19 @@ function aiTranslationErrorText(value) {
   if (!value || !value.retrying) return summary;
   const attempt = Number(value.retryAttempt);
   const maxAttempts = Number(value.retryMaxAttempts);
-  const retryLabel = Number.isInteger(attempt) && attempt > 0 &&
-    Number.isInteger(maxAttempts) && maxAttempts > 0
-    ? String(t("translationErrorRetryingCount", "Retrying ($1/$2)…"))
-      .replace(/\$1/g, String(attempt))
-      .replace(/\$2/g, String(maxAttempts))
-    : String(t("translationErrorRetrying", "Retrying…"));
+  let retryLabel;
+  if (Number.isInteger(attempt) && attempt > 0 &&
+      Number.isInteger(maxAttempts) && maxAttempts > 0) {
+    const rawRetry = String(t(
+      "translationErrorRetryingCount", "Retrying ($1/$2)…",
+      [String(attempt), String(maxAttempts)]
+    ));
+    retryLabel = rawRetry.includes("$1") || rawRetry.includes("$2")
+      ? rawRetry.replace(/\$1/g, () => String(attempt)).replace(/\$2/g, () => String(maxAttempts))
+      : rawRetry;
+  } else {
+    retryLabel = String(t("translationErrorRetrying", "Retrying…"));
+  }
   return `${summary} · ${retryLabel}`;
 }
 

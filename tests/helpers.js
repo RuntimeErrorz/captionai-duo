@@ -12,6 +12,7 @@ const SHARED_FILES = Object.freeze([
   "shared/schedule.js",
   "shared/jsonl.js",
   "shared/translation.js",
+  "shared/translation-jsonl.js",
   "shared/alignment.js",
   "shared/display.js",
   "shared/stream.js",
@@ -20,6 +21,7 @@ const SHARED_FILES = Object.freeze([
 
 const CONTENT_FILES = Object.freeze([
   "content/state-ui.js",
+  "content/cue-recovery.js",
   "content/player-toggle.js",
   "content/diagnostics.js",
   "content/session.js",

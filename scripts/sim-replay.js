@@ -64,13 +64,15 @@ if (args.extraBody) {
   catch (_e) { throw new Error(`--extra-body is not a JSON object: ${args.extraBody}`); }
 }
 if (!args.cuesFile) throw new Error("--cues-file <captions.srt | json3> is required");
-if (!["fake", "gemini"].includes(args.provider)) throw new Error("--provider is fake or gemini");
+if (!["fake", "gemini", "real", "openai", "deepseek"].includes(args.provider)) {
+  throw new Error("--provider is fake, real, openai, deepseek, or gemini");
+}
 const log = (...parts) => console.log(new Date().toISOString().slice(11, 19), ...parts);
 
 (async () => {
   const keyEnv = args.keyEnv || "CAPTIONAI_E2E_API_KEY";
   if (!/^[A-Z][A-Z0-9_]*$/.test(keyEnv)) throw new Error("--key-env must be an environment variable name");
-  const secret = args.provider === "gemini" ? String(process.env[keyEnv] || "").trim()
+  const secret = args.provider !== "fake" ? String(process.env[keyEnv] || "").trim()
     : "replay-fake-key-not-a-secret";
   if (!secret) throw new Error(`set ${keyEnv} to replay against a real provider`);
   const fake = args.provider === "fake" ? await startFakeProvider() : null;

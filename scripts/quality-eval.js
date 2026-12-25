@@ -53,13 +53,23 @@ const targetLang = committed.targetLang || "zh-CN";
 // ---- provenance from the extension's own debug log ------------------------------
 function provenance(entries) {
   const classes = [];
+  const byRequestId = new Map();
   const byUnit = new Map();
   for (const entry of entries || []) {
     const d = entry && entry.data || {};
     if (entry.event === "batch-start") {
-      classes.push({ start: d.requestStart, end: d.requestEnd, requestClass: d.requestClass || "", items: d.itemCount });
+      const info = {
+        requestId: d.requestId || "",
+        start: d.requestStart,
+        end: d.requestEnd,
+        requestClass: d.requestClass || "",
+        items: d.itemCount
+      };
+      classes.push(info);
+      if (info.requestId) byRequestId.set(info.requestId, info);
     } else if (entry.event === "semantic-prefix-committed") {
-      const request = classes.findLast((c) => c.start <= d.requestStart && d.requestStart <= c.end) || {};
+      const request = (d.requestId && byRequestId.get(d.requestId)) ||
+        classes.findLast((c) => c.start <= d.requestStart && d.requestStart <= c.end) || {};
       for (const unit of d.units || []) {
         const last = Math.max(...unit.members);
         byUnit.set(unit.unitId, {

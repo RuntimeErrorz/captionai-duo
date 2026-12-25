@@ -208,7 +208,12 @@ function baseGlobals(clock, owner, random) {
     Uint8Array, Uint32Array, TextEncoder, TextDecoder, AbortController, DOMException,
     structuredClone, queueMicrotask, encodeURIComponent, decodeURIComponent, isFinite, isNaN,
     parseInt, parseFloat,
-    crypto: { getRandomValues: (array) => { for (let i = 0; i < array.length; i++) array[i] = ((i + 1) * 2654435761) >>> 0; return array; } },
+    crypto: {
+      getRandomValues: (array) => {
+        for (let i = 0; i < array.length; i++) array[i] = Math.floor(random() * 4294967296) >>> 0;
+        return array;
+      }
+    },
     Date: simDateClass(clock),
     ...timerApi(clock, owner)
   };
@@ -283,6 +288,7 @@ class World {
         getManifest: () => manifest
       },
       tabs: {
+        onRemoved: listenerSet(),
         sendMessage: (tabId, message, optionsOrCallback, maybeCallback) => {
           const callback = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
           world.deliverToContent(message, callback);

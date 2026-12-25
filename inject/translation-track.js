@@ -41,5 +41,8 @@
     }
   }
 
-  window.__ytdsCaptionTranslationTrack = Object.freeze({ normalizeSelection, fetchTrack });
+  Object.defineProperty(window, "__ytdsCaptionTranslationTrack", {
+    value: Object.freeze({ normalizeSelection, fetchTrack }),
+    writable: false, enumerable: false, configurable: false
+  });
 })();

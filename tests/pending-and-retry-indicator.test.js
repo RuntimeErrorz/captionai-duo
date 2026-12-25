@@ -152,6 +152,7 @@ function createPlaybackHarness(options = {}) {
 
   const files = [
     "content/state-ui.js",
+    "content/cue-recovery.js",
     "content/session.js",
     "content/semantic-policy.js",
     "content/cue-playback.js",

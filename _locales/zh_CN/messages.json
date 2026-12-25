@@ -123,6 +123,7 @@
   "strokeOpacity": { "message": "描边不透明度" },
   "strokeWidth": { "message": "描边宽度" },
   "resetAll": { "message": "重置" },
+  "resetConfirm": { "message": "重置将恢复全部默认设置，并清除已保存的配置方案与 API 密钥。确定继续吗？" },
   "secExport": { "message": "导出字幕" },
   "exportBi": { "message": "双语" },
   "exportOrig": { "message": "原文" },
@@ -135,7 +136,7 @@
   "exportDone": { "message": "已下载字幕" },
   "exportSourceAi": { "message": "AI 译文" },
   "exportNoTrans": { "message": "AI 译文尚未完整缓存，请播放或预加载完整视频后再试。" },
-  "exportNoCues": { "message": "没有可下载的字幕,先播放几秒让字幕加载,再试一次。" },
+  "exportNoCues": { "message": "没有可下载的字幕，先播放几秒让字幕加载，再试一次。" },
   "exportNotYoutube": { "message": "请在 YouTube 视频页面使用导出。" },
-  "exportFailed": { "message": "导出失败,刷新页面后重试。" }
+  "exportFailed": { "message": "导出失败，刷新页面后重试。" }
 }

@@ -7,9 +7,9 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
-const stateUiSource = fs.readFileSync(path.join(root, "content", "state-ui.js"), "utf8");
+const stateUiSource = fs.readFileSync(path.join(root, "content", "cue-recovery.js"), "utf8");
 const start = stateUiSource.indexOf("function syncCaptions");
-const recoverySource = stateUiSource.slice(start);
+const recoverySource = "const MAX_NO_TRACK_RECOVERY_ATTEMPTS = 8;\nfunction queryCaptionButton(){return document.querySelector('.ytp-subtitles-button');}\nfunction stopCaptionEnableRetries(){if(captionSession.captionEnableTimer){clearTimeout(captionSession.captionEnableTimer);captionSession.captionEnableTimer=null;}}\n" + stateUiSource.slice(start);
 
 function createTestHarness(initialVideoId = "") {
   const calls = [];

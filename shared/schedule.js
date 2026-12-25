@@ -67,7 +67,8 @@
 
   function median(list) {
     const sorted = list.slice().sort((a, b) => a - b);
-    return sorted[Math.floor(sorted.length / 2)];
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
   }
 
   function upperQuartile(list) {
@@ -98,8 +99,12 @@
     const now = parseFinite(input && input.now);
     const lastProgressAt = parseFinite(input && input.lastProgressAt);
     if (!Number.isFinite(now) || !Number.isFinite(lastProgressAt) || lastProgressAt <= 0) return false;
-    const gapMs = UNIT_ITEMS * 1000 / Math.max(1, estimate.itemsPerSecond);
-    const limitMs = Math.max(OVERDUE_FACTOR * Math.max(MIN_PROGRESS_GAP_MS, gapMs), estimate.firstMs);
+    const rawRate = parseFinite(estimate.itemsPerSecond);
+    const rawFirst = parseFinite(estimate.firstMs);
+    const itemsPerSecond = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : PRIOR_ITEMS_PER_SECOND;
+    const firstMs = Number.isFinite(rawFirst) && rawFirst > 0 ? rawFirst : PRIOR_FIRST_MS;
+    const gapMs = UNIT_ITEMS * 1000 / Math.max(1, itemsPerSecond);
+    const limitMs = Math.max(OVERDUE_FACTOR * Math.max(MIN_PROGRESS_GAP_MS, gapMs), firstMs);
     return now - lastProgressAt < limitMs;
   }
 
@@ -109,9 +114,11 @@
   // (expectedOnly): its output can no longer be shown in time.
   function scheduleFirstOverdue(input) {
     const estimate = input && input.estimate || scheduleLatencyEstimate(null);
+    const rawFirst = parseFinite(estimate.firstMs);
+    const firstMs = Number.isFinite(rawFirst) && rawFirst > 0 ? rawFirst : PRIOR_FIRST_MS;
     const elapsed = parseFinite(input && input.now) - parseFinite(input && input.startedAt);
     const factor = input && input.expectedOnly ? 1 : OVERDUE_FACTOR;
-    return Number.isFinite(elapsed) && elapsed >= factor * estimate.firstMs;
+    return Number.isFinite(elapsed) && elapsed >= factor * firstMs;
   }
 
   // Is this writer stuck: overdue for its first progress, or a producing

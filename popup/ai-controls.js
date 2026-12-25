@@ -2,12 +2,13 @@
 "use strict";
 
 const AI_STATUS_FRESH_MS = 10 * 60 * 1000;
+let engineStatusGeneration = 0;
 
 // Numeric AI tuning fields: input id / sync key, normalizer, profile field.
 const AI_TUNING_FIELDS = Object.freeze([
   ["aiContextPast", (value) => YTDS_SHARED.normalizeAiContextCount(value, state.aiContextPast), "contextPast"],
   ["aiContextFuture", (value) => YTDS_SHARED.normalizeAiContextCount(value, state.aiContextFuture), "contextFuture"],
-  ["aiPrefetchBatches", (value) => YTDS_SHARED.normalizeAiPrefetchBatches(value), "prefetchBatches"],
+  ["aiPrefetchBatches", (value) => YTDS_SHARED.normalizeAiPrefetchBatches(value, state.aiPrefetchBatches), "prefetchBatches"],
   ["aiRequestItems", (value) => YTDS_SHARED.normalizeAiRequestItems(value, state.aiRequestItems), "requestItems"],
   ["aiRateLimitRpm", (value) => YTDS_SHARED.normalizeAiRateLimitRpm(value, state.aiRateLimitRpm), "rateLimitRpm"],
   ["aiMaxConcurrency", (value) => YTDS_SHARED.normalizeAiMaxConcurrency(value, state.aiMaxConcurrency), "maxConcurrency"]
@@ -60,23 +61,31 @@ function aiStatusSummary(kind) {
 async function refreshEngineStatus() {
   const el = $("aiStatus");
   if (!el) return;
+  const gen = ++engineStatusGeneration;
   el.hidden = true;
   el.classList.remove("warn");
   const grant = $("aiGrantPermission");
   if (grant) grant.hidden = true;
 
+  const baseInput = $("aiBaseUrl");
+  const modelInput = $("aiModel");
   const baseUrl = YTDS_SHARED.normalizeAiBaseUrl(state.aiBaseUrl);
-  if (!baseUrl || !String(state.aiModel || "").trim()) {
+  const inputBaseInvalid = baseInput && !YTDS_SHARED.normalizeAiBaseUrl(baseInput.value.trim());
+  const inputModelInvalid = modelInput && !String(modelInput.value || "").trim();
+  if (!baseUrl || !String(state.aiModel || "").trim() || inputBaseInvalid || inputModelInvalid) {
     showEngineWarning(el, t("aiBaseMissing", "请输入有效的 API Base URL 和模型名。"), false);
     return;
   }
-  if (!await hasAiHostPermission(baseUrl)) {
+  const permitted = await hasAiHostPermission(baseUrl);
+  if (gen !== engineStatusGeneration) return;
+  if (!permitted) {
     showEngineWarning(el, t("aiPermissionMissing", "需要授权扩展访问这个 API 地址。"), true);
     return;
   }
   try {
     if (!chrome.storage.session) return;
     const got = await chrome.storage.session.get(["ytdsAiStatus"]);
+    if (gen !== engineStatusGeneration) return;
     const status = got && got.ytdsAiStatus;
     if (!status || Date.now() - Number(status.ts || 0) >= AI_STATUS_FRESH_MS) return;
     const code = status.errorCode ? YTDS_SHARED.aiErrorDescriptor(status).code : "";
@@ -102,6 +111,7 @@ function activateAiConfigTab(tab) {
     const on = button.dataset.aiTab === next;
     button.classList.toggle("on", on);
     button.setAttribute("aria-selected", String(on));
+    button.tabIndex = on ? 0 : -1;
   });
 }
 
@@ -127,65 +137,92 @@ function wireAiConfigTabs() {
 }
 
 function wireAiTuningField([id, normalize, profileField]) {
-  $(id).addEventListener("change", async (e) => {
+  $(id).addEventListener("change", (e) => {
     const value = normalize(e.target.value);
     e.target.value = String(value);
-    setKey(id, value);
-    await updateActiveAiConfigProfile({ [profileField]: value });
+    if (value === state[id]) return;
+    const profileId = activeAiConfigProfile() && activeAiConfigProfile().id;
+    serializeAiProfileMutation(async () => {
+      await updateActiveAiConfigProfile({ [profileField]: value }, profileId);
+      setKey(id, value);
+    });
   });
 }
 
 function wireAiConnectionControls() {
-  $("targetLang").addEventListener("change", async (e) => {
+  $("targetLang").addEventListener("change", (e) => {
     const value = YTDS_SHARED.normalizeTargetLang(e.target.value);
-    setKey("targetLang", value);
-    await updateActiveAiConfigProfile({ targetLang: value });
+    if (value === state.targetLang) return;
+    const profileId = activeAiConfigProfile() && activeAiConfigProfile().id;
+    serializeAiProfileMutation(async () => {
+      await updateActiveAiConfigProfile({ targetLang: value }, profileId);
+      setKey("targetLang", value);
+    });
   });
 
-  $("aiBaseUrl").addEventListener("change", async (e) => {
-    const value = e.target.value.trim();
+  $("aiBaseUrl").addEventListener("change", (e) => {
+    const input = e.target;
+    const value = input.value.trim();
     const normalized = YTDS_SHARED.normalizeAiBaseUrl(value);
     if (!normalized) {
+      if (typeof input.setAttribute === "function") input.setAttribute("aria-invalid", "true");
       const el = $("aiStatus");
       if (el) showEngineWarning(el, t("aiBaseMissing", "请输入有效的 API Base URL 和模型名。"), false);
       return;
     }
-    const hadPermission = await hasAiHostPermission(normalized);
-    // Queue the URL write before opening the permission prompt so closing the
-    // popup while the prompt is open cannot lose the new endpoint URL.
+    if (typeof input.setAttribute === "function") input.setAttribute("aria-invalid", "false");
+    // For optional local http:// origins, request permission synchronously
+    // inside the change gesture before any await can expire transient activation.
+    const needsLocalPrompt = normalized.startsWith("http://");
+    const permissionRequest = needsLocalPrompt
+      ? requestAiHostPermission(normalized) : hasAiHostPermission(normalized);
+    const profileId = activeAiConfigProfile() && activeAiConfigProfile().id;
     const extraFlush = flushAiExtraBodySave({ suppressRevision: true });
-    setKey("aiBaseUrl", normalized);
-    e.target.value = state.aiBaseUrl;
-    const permissionRequest = !hadPermission
-      ? requestAiHostPermission(normalized) : Promise.resolve(true);
-    await extraFlush;
-    const [apiKey, extraBody] = await Promise.all([
-      loadCurrentAiApiKey(), loadCurrentAiExtraBody()
-    ]);
-    await updateActiveAiConfigProfile({
-      baseUrl: state.aiBaseUrl, apiKey, extraBody
+    serializeAiProfileMutation(async () => {
+      await extraFlush;
+      // Persist the new endpoint into local profile before updating sync so
+      // closing the popup during a permission prompt never reverts the URL.
+      state.aiBaseUrl = normalized;
+      input.value = state.aiBaseUrl;
+      const [apiKey, extraBody] = await Promise.all([
+        loadCurrentAiApiKey(), loadCurrentAiExtraBody()
+      ]);
+      await updateActiveAiConfigProfile({
+        baseUrl: state.aiBaseUrl, apiKey, extraBody
+      }, profileId);
+      setKey("aiBaseUrl", normalized);
+      await clearAiSessionStatus();
+      await permissionRequest;
+      refreshEngineStatus();
     });
-    const granted = await permissionRequest;
-    if (!hadPermission && granted) await clearAiSessionStatus();
-    refreshEngineStatus();
   });
   $("aiGrantPermission").addEventListener("click", async () => {
     if (await requestAiHostPermission(state.aiBaseUrl)) await clearAiSessionStatus();
     refreshEngineStatus();
   });
-  $("aiModel").addEventListener("change", async (e) => {
-    const model = e.target.value.trim().slice(0, 160);
+  $("aiModel").addEventListener("change", (e) => {
+    const input = e.target;
+    const model = input.value.trim().slice(0, 160);
     if (!model) {
+      if (typeof input.setAttribute === "function") input.setAttribute("aria-invalid", "true");
       const el = $("aiStatus");
       if (el) showEngineWarning(el, t("aiBaseMissing", "请输入有效的 API Base URL 和模型名。"), false);
       return;
     }
-    await flushAiExtraBodySave({ suppressRevision: true });
-    setKey("aiModel", model);
-    e.target.value = state.aiModel;
-    const extraBody = await loadCurrentAiExtraBody();
-    await updateActiveAiConfigProfile({ model: state.aiModel, extraBody });
-    refreshEngineStatus();
+    if (typeof input.setAttribute === "function") input.setAttribute("aria-invalid", "false");
+    if (model === state.aiModel) { input.value = model; return; }
+    const profileId = activeAiConfigProfile() && activeAiConfigProfile().id;
+    const extraFlush = flushAiExtraBodySave({ suppressRevision: true });
+    serializeAiProfileMutation(async () => {
+      await extraFlush;
+      state.aiModel = model;
+      input.value = state.aiModel;
+      const extraBody = await loadCurrentAiExtraBody();
+      await updateActiveAiConfigProfile({ model: state.aiModel, extraBody }, profileId);
+      setKey("aiModel", model);
+      await clearAiSessionStatus();
+      refreshEngineStatus();
+    });
   });
   $("aiApiKey").addEventListener("change", async (e) => {
     if (await saveCurrentAiApiKey(e.target.value)) {

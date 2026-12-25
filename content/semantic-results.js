@@ -104,7 +104,8 @@ function commitAcceptedAiResponse(ctx, resp, finalStart, finalTranslations, canR
   const { request, state, regionIndex, requestStart, requestEnd } = ctx;
   let nextCursor = commitSemanticResponsePrefix(
     regionIndex, finalStart, requestEnd, state.commitFloor, request.limitEnd,
-    finalTranslations, request.effectiveGuardItems, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS
+    finalTranslations, request.effectiveGuardItems, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS,
+    ctx.requestId
   );
   if (!Number.isInteger(nextCursor)) return null;
   if (nextCursor === finalStart && canRecoverAlignedChunks) {
@@ -113,7 +114,8 @@ function commitAcceptedAiResponse(ctx, resp, finalStart, finalTranslations, canR
     );
     const recoveredCursor = commitSemanticResponsePrefix(
       regionIndex, finalStart, requestEnd, state.commitFloor, request.limitEnd,
-      recoveredTranslations, request.effectiveGuardItems, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS
+      recoveredTranslations, request.effectiveGuardItems, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS,
+      ctx.requestId
     );
     if (Number.isInteger(recoveredCursor) && recoveredCursor > finalStart) {
       nextCursor = recoveredCursor;

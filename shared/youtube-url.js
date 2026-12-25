@@ -24,7 +24,7 @@
   function isYoutubePageUrl(href) {
     try {
       const u = new URL(href);
-      return u.protocol === "https:" && !u.port &&
+      return u.protocol === "https:" && !u.port && !u.username && !u.password &&
         (u.hostname === "www.youtube.com" || u.hostname === "youtube.com");
     } catch (_e) {
       return false;
@@ -38,7 +38,7 @@
   // first candidate with an id is authoritative (background passes tab.url
   // first); a restored/home URL without an id is safe to fall through.
   function videoIdMatchesPageUrls(videoId, hrefs) {
-    if (!/^[A-Za-z0-9_-]{6,32}$/.test(String(videoId || ""))) return false;
+    if (typeof videoId !== "string" || !/^[A-Za-z0-9_-]{6,32}$/.test(videoId)) return false;
     const youtubeUrls = Array.isArray(hrefs) ? hrefs.filter(isYoutubePageUrl) : [];
     if (!youtubeUrls.length) return false;
     const currentUrlId = youtubeUrls.map(videoIdFromUrl).find(Boolean);
@@ -48,7 +48,7 @@
   function isAllowedTimedtextUrl(value) {
     try {
       const u = new URL(value, "https://www.youtube.com/");
-      return u.protocol === "https:" && !u.port &&
+      return u.protocol === "https:" && !u.port && !u.username && !u.password &&
         (u.hostname === "www.youtube.com" || u.hostname === "youtube.com") &&
         u.pathname === "/api/timedtext";
     } catch (_e) {

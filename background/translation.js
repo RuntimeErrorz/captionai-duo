@@ -68,7 +68,7 @@ function aiFallbackPrefixItems(value) {
   return items.slice(0, Math.max(1, count));
 }
 
-const AI_MAX_OUTPUT_TOKENS = 4096;
+const AI_BATCH_OUTPUT_TOKENS = 4096;
 const AI_ERROR_SNIPPET_CHARS = 6000;
 
 function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourceLang) {
@@ -130,6 +130,39 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
   // Returns a stream status to stop with, DONE after the completion marker,
   // or null to keep reading.
   const DONE = Symbol("done");
+  const finishAcceptedUnit = (accepted, rewoundUnit) => {
+    if (rewoundUnit) {
+      pendingProgress = accepted.translations;
+      if (publishUnitsImmediately) publishPending();
+    } else if (publishUnitsImmediately) {
+      // Accelerated prompts explicitly require a completed unit to be
+      // final and never revised. Publish it as soon as its JSONL line
+      // closes; waiting for the next unit would add an entire semantic
+      // sentence of latency to the playback waterline.
+      pendingProgress = accepted.translations;
+      publishPending();
+    } else {
+      // Keep the newest unit provisional until another ordered record
+      // confirms that the model will not revise it with overlapping ids.
+      // A malformed correction can then rewind the whole suspect unit
+      // before either streaming progress or the final response commits it.
+      publishPending();
+      pendingProgress = accepted.translations;
+    }
+    if (trace && trace.debug) appendDebug("background", "semantic-jsonl-unit", {
+      requestId: trace.requestId || "",
+      unitId: accepted.unitId,
+      ids: accepted.ids
+    });
+    if (commitGuardLocal >= 0 && state.cursor > commitGuardLocal) {
+      // This unit reaches the uncommitted runway. Everything before it
+      // is final; it and anything after are requested again from the
+      // new cursor, so the rest of this stream would be discarded.
+      publishPending();
+      return status(true, "commit-guard-reached");
+    }
+    return null;
+  };
   const acceptRecord = (record, objectText) => {
     const prefixRecord = YTDS_SHARED.aiJsonlLeadingRecordPrefix(state, record);
     const accepted = YTDS_SHARED.pushAiJsonlTranslationRecord(state, record);
@@ -168,7 +201,6 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
       const snapTranslations = state.translations.slice();
       const snapCursor = state.cursor;
       const snapDone = state.done;
-      const snapPendingIds = Array.isArray(state.pendingMarkerIds) ? state.pendingMarkerIds.slice() : [];
       const snapPendingChunks = Array.isArray(state.pendingMarkerChunks) ? state.pendingMarkerChunks.slice() : [];
       const snapPendingTrimmedCount = state.pendingTrimmedCount;
       const rewound = YTDS_SHARED.rewindAiJsonlOverlappingUnit(state, record);
@@ -176,10 +208,7 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
         pendingProgress = [];
         const retryAccepted = YTDS_SHARED.pushAiJsonlTranslationRecord(state, record);
         if (retryAccepted && retryAccepted.ok) {
-          if (retryAccepted.type === "unit") {
-            pendingProgress = retryAccepted.translations;
-            if (publishUnitsImmediately) publishPending();
-          }
+          if (retryAccepted.type === "unit") return finishAcceptedUnit(retryAccepted, true);
           return null;
         }
         // Only restore the rewound unit if it was already published to onProgress
@@ -189,7 +218,6 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
           state.translations = snapTranslations;
           state.cursor = snapCursor;
           state.done = snapDone;
-          state.pendingMarkerIds = snapPendingIds;
           state.pendingMarkerChunks = snapPendingChunks;
           state.pendingTrimmedCount = snapPendingTrimmedCount;
         }
@@ -210,33 +238,7 @@ function createAiJsonlStreamObserver(items, targetLang, onProgress, trace, sourc
       return DONE;
     }
     if (accepted.type === "unit") {
-      if (publishUnitsImmediately) {
-        // Accelerated prompts explicitly require a completed unit to be
-        // final and never revised. Publish it as soon as its JSONL line
-        // closes; waiting for the next unit would add an entire semantic
-        // sentence of latency to the playback waterline.
-        pendingProgress = accepted.translations;
-        publishPending();
-      } else {
-        // Keep the newest unit provisional until another ordered record
-        // confirms that the model will not revise it with overlapping ids.
-        // A malformed correction can then rewind the whole suspect unit
-        // before either streaming progress or the final response commits it.
-        publishPending();
-        pendingProgress = accepted.translations;
-      }
-      if (trace && trace.debug) appendDebug("background", "semantic-jsonl-unit", {
-        requestId: trace.requestId || "",
-        unitId: accepted.unitId,
-        ids: accepted.ids
-      });
-      if (commitGuardLocal >= 0 && state.cursor > commitGuardLocal) {
-        // This unit reaches the uncommitted runway. Everything before it
-        // is final; it and anything after are requested again from the
-        // new cursor, so the rest of this stream would be discarded.
-        publishPending();
-        return status(true, "commit-guard-reached");
-      }
+      return finishAcceptedUnit(accepted, false);
     }
     return null;
   };
@@ -372,7 +374,7 @@ async function aiSegmentBatchFetch(
   // One output budget for every request: a smaller cap does not make the
   // first byte arrive sooner, it only cuts a response short and forces a
   // continuation request for the rest of the window.
-  const maxOutputTokens = AI_MAX_OUTPUT_TOKENS;
+  const maxOutputTokens = AI_BATCH_OUTPUT_TOKENS;
   if (trace && trace.debug) appendDebug("background", "prompt-context-budget", {
     requestId: trace.requestId || "",
     currentChars: preparedContext.currentChars,
@@ -517,7 +519,7 @@ Translate every segment completely into the requested target language, preservin
       role: "user",
       content: `Source language code: ${sourceLang || "unknown"}\nTarget language code: ${targetLang}\nTranslate every segment of CURRENT_CUES into ${targetLang}. Never copy source text verbatim.\nPAST_CONTEXT:\n${JSON.stringify(pastRows)}\nCURRENT_CUES:\n${JSON.stringify(currentRows)}\nFUTURE_CONTEXT:\n${JSON.stringify(futureRows)}\nReturn JSON only.`
     }
-  ], signal, AI_MAX_OUTPUT_TOKENS, 0, trace);
+  ], signal, AI_BATCH_OUTPUT_TOKENS, 0, trace);
   appendRawCompletionDebug(
     trace, "semantic-fallback-raw-response", "json", completion.raw
   );
@@ -560,16 +562,28 @@ function joinInflightBatch(entry, subscriber) {
   if (subscriber.signal && subscriber.signal.aborted) {
     return Promise.reject(makeBatchCancelledError());
   }
+  // Replay already-emitted progress BEFORE subscribing/promoting so promoting
+  // a provisional unit never delivers out-of-order or duplicate chunks.
+  if (subscriber.onProgress && Array.isArray(entry.emittedProgress) && entry.emittedProgress.length) {
+    for (const batch of entry.emittedProgress.slice()) {
+      if (subscriber.signal && subscriber.signal.aborted) {
+        return Promise.reject(makeBatchCancelledError());
+      }
+      try { subscriber.onProgress(batch); } catch (_e) { /* stale content frame */ }
+    }
+  }
+  if (subscriber.signal && subscriber.signal.aborted) {
+    return Promise.reject(makeBatchCancelledError());
+  }
   entry.subscribers.add(subscriber);
   if (subscriber.urgent) entry.promote();
   if (typeof subscriber.onRegisterPromote === "function") {
     subscriber.onRegisterPromote(() => entry.promote());
   }
-  if (subscriber.onProgress && Array.isArray(entry.emittedProgress) && entry.emittedProgress.length) {
-    for (const batch of entry.emittedProgress) {
-      if (subscriber.signal && subscriber.signal.aborted) break;
-      try { subscriber.onProgress(batch); } catch (_e) { /* stale content frame */ }
-    }
+  if (subscriber.signal && subscriber.signal.aborted) {
+    entry.subscribers.delete(subscriber);
+    if (!entry.subscribers.size && entry.controller) entry.controller.abort();
+    return Promise.reject(makeBatchCancelledError());
   }
   return new Promise((resolve, reject) => {
     let settled = false;

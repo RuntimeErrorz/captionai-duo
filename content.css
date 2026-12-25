@@ -1,7 +1,7 @@
 /* content.css — overlay + native caption suppression */
 
-/* When the extension is active, visually hide YouTube's own caption layer.
-   We keep it in the DOM (display stays) so we can still read its text. */
+/* When the extension is active, visually hide YouTube's native caption layer
+   while keeping its DOM intact so the player continues fetching timedtext. */
 html.ytds-active .ytp-caption-window-container,
 html.ytds-active .caption-window {
   opacity: 0 !important;

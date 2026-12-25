@@ -32,15 +32,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === "settingsPatch") {
     const patch = msg.patch && typeof msg.patch === "object" ? msg.patch : {};
+    let styleChanged = false;
     let needDisplayReflow = false;
     for (const [key, value] of Object.entries(patch)) {
       if (!LIVE_STYLE_KEYS.has(key)) continue;
-      if (AI_REFLOW_KEYS.has(key) && settings[key] !== value) {
-        needDisplayReflow = true;
+      if (settings[key] !== value) {
+        styleChanged = true;
+        if (AI_REFLOW_KEYS.has(key)) needDisplayReflow = true;
       }
       settings[key] = value;
     }
-    if (overlay) styleOverlay();
+    if (styleChanged && overlay) styleOverlay();
     if (needDisplayReflow) scheduleAiDisplayReflow(true);
     sendResponse({ ok: true });
     return;
@@ -84,6 +86,7 @@ function buildSrt(cues, variant) {
       body = [top, bottom].filter(Boolean).join("\n");
     }
     if (!body) continue;
+    body = body.replace(/\r?\n(?:[ \t]*\r?\n)+/g, "\n");
     n++;
     let end = (c.end != null)
       ? c.end
@@ -101,10 +104,17 @@ function buildSrt(cues, variant) {
 }
 
 function videoTitle() {
-  const el = document.querySelector(
-    "h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string"
-  );
-  if (el && el.textContent.trim()) return el.textContent.trim();
+  const candidates = typeof document.querySelectorAll === "function"
+    ? Array.from(document.querySelectorAll(
+      "h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string"
+    ))
+    : [document.querySelector(
+      "h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string"
+    )].filter(Boolean);
+  for (const el of candidates) {
+    if (typeof el.closest === "function" && el.closest("[hidden]")) continue;
+    if (el && el.textContent && el.textContent.trim()) return el.textContent.trim();
+  }
   return (document.title || "").replace(/\s*-\s*YouTube\s*$/i, "").trim();
 }
 
@@ -112,9 +122,16 @@ function srtFilename(variant) {
   const vid = captionSession.cueVideoId || captionSession.currentVideoId || "";
   let title = videoTitle() || vid || "youtube";
   title = title.replace(/[\\/:*?"<>|\n\r\t]+/g, "_").replace(/\s+/g, " ").trim().slice(0, 80);
+  let transTag = settings.targetLang;
+  if (typeof manualTranslationSelected === "function" && manualTranslationSelected()) {
+    const selectedId = captionSession.selectedTranslationTrackId;
+    const track = Array.isArray(captionSession.availableCaptionTracks) &&
+      captionSession.availableCaptionTracks.find((item) => item && item.id === selectedId);
+    if (track && track.languageCode) transTag = track.languageCode;
+  }
   const tag = variant === "orig" ? "orig"
-            : variant === "trans" ? settings.targetLang
-            : settings.targetLang + "+orig";
+            : variant === "trans" ? transTag
+            : transTag + "+orig";
   return title + (vid ? " [" + vid + "]" : "") + "." + tag + ".srt";
 }
 
@@ -243,9 +260,19 @@ async function handleExport(variant) {
     const manualCues = v === "trans"
       ? manualList.map((cue) => ({ ...cue, trans: cue.text }))
       : captionSession.cueList.map((cue) => {
-          const mid = cue.start + Math.max(0, (cue.end - cue.start) / 2);
-          const trans = typeof manualTranslationTextAt === "function"
-            ? (manualTranslationTextAt(mid) || manualTranslationTextAt(cue.start)) : "";
+          const cueEnd = cue.end != null ? cue.end : cue.start + (cue.dur || 0);
+          const overlapping = manualList
+            .filter((item) => {
+              const itemEnd = item.end != null ? item.end : item.start + (item.dur || 0);
+              return itemEnd > cue.start && item.start < cueEnd;
+            })
+            .map((item) => String(item.text || "").trim())
+            .filter(Boolean);
+          let trans = overlapping.join(" ");
+          if (!trans && typeof manualTranslationTextAt === "function") {
+            const mid = cue.start + Math.max(0, (cueEnd - cue.start) / 2);
+            trans = manualTranslationTextAt(mid) || manualTranslationTextAt(cue.start);
+          }
           return { ...cue, trans };
         });
     const built = buildSrt(manualCues, v);

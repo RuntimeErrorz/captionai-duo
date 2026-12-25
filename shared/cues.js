@@ -34,8 +34,10 @@
   const PAUSE_SOFT_MULTIPLE = 2;
   const PAUSE_HARD_MULTIPLE = 4;
   function semanticPauseThresholds(pausesValue, softFloorValue, hardFloorValue) {
-    const softFloor = Math.max(0, parseFinite(softFloorValue) || 900);
-    const hardFloor = Math.max(softFloor, parseFinite(hardFloorValue) || 4000);
+    const parsedSoft = parseFinite(softFloorValue);
+    const parsedHard = parseFinite(hardFloorValue);
+    const softFloor = Math.max(0, Number.isFinite(parsedSoft) ? parsedSoft : 900);
+    const hardFloor = Math.max(softFloor, Number.isFinite(parsedHard) ? parsedHard : 4000);
     const pauses = (Array.isArray(pausesValue) ? pausesValue : [])
       .map(parseFinite).filter((value) => Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
     if (pauses.length < 20) return { softMs: softFloor, hardMs: hardFloor, rhythmMs: 0 };
@@ -45,9 +47,12 @@
   }
 
   function semanticPauseKind(value, softMsValue, hardMsValue) {
-    const pauseMs = Math.max(0, Number(value) || 0);
-    const softMs = Math.max(0, Number(softMsValue) || 900);
-    const hardMs = Math.max(softMs, Number(hardMsValue) || 4000);
+    const parsedPause = parseFinite(value);
+    const parsedSoft = parseFinite(softMsValue);
+    const parsedHard = parseFinite(hardMsValue);
+    const pauseMs = Math.max(0, Number.isFinite(parsedPause) ? parsedPause : 0);
+    const softMs = Math.max(0, Number.isFinite(parsedSoft) ? parsedSoft : 900);
+    const hardMs = Math.max(softMs, Number.isFinite(parsedHard) ? parsedHard : 4000);
     if (pauseMs >= hardMs) return "hard";
     if (pauseMs >= softMs) return "soft";
     return "none";
@@ -60,19 +65,19 @@
     let previous = list[0];
     const norm = (value) => String(value || "").toLocaleLowerCase()
       .replace(/^[\s.,!?;:'"“”‘’]+|[\s.,!?;:'"“”‘’]+$/g, "");
-    const startOf = (cue) => Number(cue && (cue.start != null ? cue.start : cue.startMs));
+    const startOf = (cue) => parseFinite(cue && (cue.start != null ? cue.start : cue.startMs));
     const endOf = (cue) => {
-      const direct = Number(cue && (cue.end != null ? cue.end : cue.endMs));
+      const direct = parseFinite(cue && (cue.end != null ? cue.end : cue.endMs));
       if (Number.isFinite(direct)) return direct;
       const start = startOf(cue);
-      const duration = Number(cue && cue.dur);
+      const duration = parseFinite(cue && cue.dur);
       return Number.isFinite(start) && Number.isFinite(duration) ? start + duration : start;
     };
 
+    let priorWords = merged.split(/\s+/).filter(Boolean);
     for (let i = 1; i < list.length; i++) {
       const cue = list[i];
       const words = String(cue.text || "").split(/\s+/).filter(Boolean);
-      const priorWords = merged.split(/\s+/).filter(Boolean);
       let overlap = 0;
       const cueStart = startOf(cue);
       const previousEnd = endOf(previous);
@@ -94,13 +99,21 @@
           }
         }
       }
-      const novel = words.slice(overlap).join(" ");
+      const novelWords = words.slice(overlap);
+      const novel = novelWords.join(" ");
       if (novel) {
         const punctuation = /^[,.;:!?。，；：！？、)）\]】}」』]/.test(novel);
         const cjkJoin = /[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]$/.test(merged) &&
           /^[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/.test(novel);
         merged = `${merged}${punctuation || cjkJoin ? "" : " "}${novel}`
           .replace(/\s+/g, " ").trim();
+        if ((punctuation || cjkJoin) && priorWords.length) {
+          priorWords[priorWords.length - 1] += novelWords[0];
+          for (let k = 1; k < novelWords.length; k++) priorWords.push(novelWords[k]);
+        } else {
+          for (let k = 0; k < novelWords.length; k++) priorWords.push(novelWords[k]);
+        }
+        if (priorWords.length > 48) priorWords = priorWords.slice(-24);
       }
       previous = cue;
     }
@@ -115,8 +128,12 @@
   const WORD_SEGMENTER = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
     ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
 
+  const UNSPACED_SCRIPT_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+
   function lexicalMatches(value, whitespaceDelimited) {
-    if (whitespaceDelimited || /\s/u.test(value)) return Array.from(value.matchAll(/\S+/gu));
+    if (whitespaceDelimited || /\s/u.test(value) || !UNSPACED_SCRIPT_PATTERN.test(value)) {
+      return Array.from(value.matchAll(/\S+/gu));
+    }
     if (WORD_SEGMENTER) {
       const segments = Array.from(WORD_SEGMENTER.segment(value));
       const visible = segments.filter((segment) => /\S/u.test(segment.segment));
@@ -170,13 +187,14 @@
         part.word === matches[index][0] && Number.isFinite(part.offsetMs) && part.offsetMs >= 0
       );
 
-      const start = Number(cue.start);
-      const rawEnd = Number(cue.end);
-      const duration = Number(cue.dur);
-      const naturalEnd = Number.isFinite(rawEnd) ? rawEnd
+      const start = parseFinite(cue.start);
+      const rawEnd = parseFinite(cue.end);
+      const duration = parseFinite(cue.dur);
+      const naturalEnd = Number.isFinite(rawEnd)
+        ? (Number.isFinite(start) ? Math.max(start, rawEnd) : rawEnd)
         : Number.isFinite(start) && Number.isFinite(duration) ? start + Math.max(0, duration)
         : start;
-      const nextStart = Number(list[cueIndex + 1] && list[cueIndex + 1].start);
+      const nextStart = parseFinite(list[cueIndex + 1] && list[cueIndex + 1].start);
       // YouTube rolling cues usually overlap because each cue remains in the
       // two-line caption window after its text has been spoken. The next cue's
       // start is the actual replacement boundary for this cue's source text.
@@ -232,7 +250,7 @@
         const timedEnd = Number.isFinite(durationMs) && durationMs > 0
           ? Math.min(end, atomStart + durationMs) : nextStart;
         const atomEnd = index + 1 < starts.length
-          ? Math.max(atomStart, Math.min(nextStart, timedEnd)) : end;
+          ? Math.max(atomStart, Math.min(nextStart, timedEnd)) : Math.max(atomStart, end);
         atoms.push({
           ...cue,
           parts: undefined,
@@ -351,8 +369,9 @@
     const guardItems = Math.max(0, Math.floor(Number(guardItemsValue) || 0));
     const minimumRunwayItems = Math.max(0,
       Math.floor(Number(minimumRunwayItemsValue) || 0));
-    const rawCommitFloor = commitFloorValue == null ? cursor : Math.floor(Number(commitFloorValue));
-    const commitFloor = Math.max(cursor, Math.min(requestEnd, rawCommitFloor));
+    const rawCommitFloor = commitFloorValue == null ? cursor : Math.floor(parseFinite(commitFloorValue));
+    const commitFloor = Number.isFinite(rawCommitFloor)
+      ? Math.max(cursor, Math.min(requestEnd, rawCommitFloor)) : cursor;
     if (!Number.isInteger(cursor) || !Number.isInteger(requestEnd) ||
         !Number.isInteger(regionEnd) || cursor < 0 || requestEnd < cursor ||
         regionEnd < requestEnd) {
@@ -363,17 +382,19 @@
       cursor, requestEnd, regionEnd, guardItems, minimumRunwayItems
     );
     const ordered = Array.isArray(translations) ? translations : [];
-    // A unit with a member before the cursor straddles it: its earlier part
-    // was committed by another unit, so its translation would repeat it.
+    // A unit with a member outside [cursor, requestEnd] straddles the window
+    // boundary: committing only its in-window fragment would repeat or truncate it.
     const straddling = new Set();
     for (const item of ordered) {
-      const id = Number(item && item.id);
-      if (Number.isInteger(id) && id < cursor && item.unitId) straddling.add(String(item.unitId));
+      const id = parseFinite(item && item.id);
+      if (Number.isInteger(id) && (id < cursor || id > requestEnd) && item.unitId) {
+        straddling.add(String(item.unitId));
+      }
     }
     const units = [];
     const unitById = new Map();
     for (const item of ordered) {
-      const id = Number(item && item.id);
+      const id = parseFinite(item && item.id);
       if (!Number.isInteger(id) || id < cursor || id > requestEnd || !item.translation) continue;
       if (item.unitId && straddling.has(String(item.unitId))) continue;
       const unitId = String(item.unitId || `semantic-${id}-${id}`);
@@ -408,7 +429,7 @@
         // its boundary, provide context but can never become committed output.
         // A recovered alignment chunk touches the guard when its sentence does.
         const sentenceStart = unit.items.reduce((lowest, item) => {
-          const value = Number(item && item.sentenceStart);
+          const value = parseFinite(item && item.sentenceStart);
           return Number.isInteger(value) ? Math.min(lowest, value) : lowest;
         }, first);
         if (last < commitFloor || sentenceStart < commitFloor) continue;
@@ -445,14 +466,14 @@
     currentMissing, targetGroup, state, maxDistance, urgent, playbackActive
   ) {
     if (!currentMissing || !state) return false;
-    const target = Number(targetGroup);
-    const cursor = Number(state.cursor);
-    const commitFloor = Number(state.commitFloor);
-    const limitEnd = Number(state.limitEnd);
-    const distance = Math.max(1, Math.floor(Number(maxDistance) || 1));
+    const target = parseFinite(targetGroup);
+    const cursor = parseFinite(state.cursor);
+    const commitFloor = parseFinite(state.commitFloor);
+    const limitEnd = parseFinite(state.limitEnd);
+    const distance = Math.max(1, Math.floor(parseFinite(maxDistance) || 1));
     if (![target, cursor, commitFloor, limitEnd].every(Number.isFinite)) return false;
     const outsideIsland = target < commitFloor || target >= cursor + distance || target > limitEnd;
-    const targetThrough = Number(state.targetThrough);
+    const targetThrough = parseFinite(state.targetThrough);
     const isIdle = !Number.isFinite(targetThrough) || targetThrough < cursor;
     return outsideIsland && (!!urgent || (!playbackActive && isIdle));
   }
@@ -537,7 +558,8 @@
     const planningState = planningWindowItems > windowItems
       ? { ...state, windowItems: planningWindowItems } : state;
     const initialUrgentItems = windowedUrgent
-      ? urgentWindowItems : count(value.urgentRequestItems, maxRequestItems);
+      ? (urgentWindowItems > 0 ? urgentWindowItems : windowItems)
+      : count(value.urgentRequestItems, maxRequestItems);
     const requestPlan = semanticCommitRequestPlan(
       planningState, requestStart, guardItems, maxRequestItems, requestUrgent,
       initialUrgentItems, urgentTailItems
@@ -558,9 +580,9 @@
   }
 
   function pendingTranslationScopeKey(groupIndex, groupToBatch) {
-    const group = Math.floor(Number(groupIndex));
+    const group = Math.floor(parseFinite(groupIndex));
     if (!Number.isInteger(group) || group < 0) return "";
-    const batch = Array.isArray(groupToBatch) ? Number(groupToBatch[group]) : NaN;
+    const batch = Array.isArray(groupToBatch) ? parseFinite(groupToBatch[group]) : NaN;
     return Number.isInteger(batch) && batch >= 0
       ? `ai-batch:${batch}` : `ai-group:${group}`;
   }
@@ -622,7 +644,7 @@
     const cursor = commitStateInt(cursorValue, state.cursor);
     state.cursor = cursor;
     state.commitFloor = Math.max(cursor, commitStateInt(commitFloorValue, cursor));
-    state.limitEnd = Math.max(cursor - 1, commitStateInt(limitEndValue, state.limitEnd));
+    state.limitEnd = Math.max(state.commitFloor - 1, commitStateInt(limitEndValue, state.limitEnd));
     state.targetThrough = cursor - 1;
     state.urgentTarget = cursor - 1;
     state.lookaheadThrough = cursor - 1;
@@ -642,6 +664,9 @@
     state.limitEnd = end;
     state.targetThrough = end;
     state.urgentTarget = end;
+    state.recoveryWindowItems = false;
+    delete state.deferralShrunk;
+    state.noProgressRange = "";
     return true;
   }
 
@@ -665,9 +690,10 @@
     if (!state) return false;
     const through = commitStateInt(throughValue, -Infinity);
     const before = state.targetThrough;
+    const beforeUrgent = state.urgentTarget;
     state.targetThrough = Math.max(state.targetThrough, through);
     if (urgentTargetValue != null) state.urgentTarget = commitStateInt(urgentTargetValue, state.urgentTarget);
-    return state.targetThrough !== before || urgentTargetValue != null;
+    return state.targetThrough !== before || state.urgentTarget !== beforeUrgent;
   }
 
   function commitStateExtendLookahead(state, throughValue) {

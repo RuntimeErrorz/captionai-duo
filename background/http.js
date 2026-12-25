@@ -131,8 +131,13 @@ async function readSseResponse(response, firstByteMs, started, onTextDelta, mark
       if (part.done) break;
     }
   } catch (err) {
-    markStopped(err && err.errorCode || "sse-error");
-    try { await reader.cancel("sse-error"); } catch (_e) { /* already closed */ }
+    // Only mark extension-initiated parse aborts as stopped; a reader.read()
+    // rejection may come from a mid-stream Chromium net::ERR_* failure or an
+    // already-recorded timeout/cancellation whose reason must be preserved.
+    if (err && err.errorCode === "AI_SSE_INVALID_JSON") {
+      markStopped(err.errorCode);
+      try { await reader.cancel("sse-error"); } catch (_e) { /* already closed */ }
+    }
     throw err;
   } finally {
     try { reader.releaseLock(); } catch (_e) { /* already released */ }
@@ -174,16 +179,22 @@ async function fetchAiStreamWithTimeout(
     if (externalSignal.aborted) { markStopped("cancelled"); controller.abort(); }
     else externalSignal.addEventListener("abort", abortFromExternal, { once: true });
   }
+  const resolvedConnectMs = Math.min(timeoutMs, Math.max(50, Number(connectTimeoutMs) || timeoutMs));
   const timer = setTimeout(() => {
-    timedOut = true;
-    markStopped("timeout");
+    if (!response) {
+      connectTimedOut = true;
+      markStopped("connect-timeout");
+    } else {
+      timedOut = true;
+      markStopped("timeout");
+    }
     controller.abort();
   }, timeoutMs);
-  const connectTimer = setTimeout(() => {
+  const connectTimer = resolvedConnectMs < timeoutMs ? setTimeout(() => {
     connectTimedOut = true;
     markStopped("connect-timeout");
     controller.abort();
-  }, Math.min(timeoutMs, Math.max(50, Number(connectTimeoutMs) || timeoutMs)));
+  }, resolvedConnectMs) : null;
   try {
     response = await fetch(url, { ...options, signal: controller.signal });
     clearTimeout(connectTimer);
@@ -259,7 +270,9 @@ function sendTranslationBatchProgress(sender, payload) {
 
 async function getAiConfig() {
   const [stored, local] = await Promise.all([
-    chrome.storage.sync.get(null),
+    chrome.storage.sync.get([
+      "aiBaseUrl", "aiModel", "aiRateLimitRpm", "aiContextPast", "aiContextFuture"
+    ]),
     chrome.storage.local.get({ aiExtraBodyProfiles: {} })
   ]);
   const rawBaseUrl = stored.aiBaseUrl === undefined ? YTDS_SHARED.AI_DEFAULT_BASE_URL : stored.aiBaseUrl;
@@ -317,6 +330,7 @@ function aiCompletionRequestOptions(config, apiKey, messages, maxTokens, tempera
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   return {
     method: "POST",
+    credentials: "omit",
     headers,
     body: JSON.stringify(YTDS_SHARED.aiChatCompletionBody(
       config, messages, maxTokens || 2048, temperature == null ? 0.2 : temperature,
@@ -340,11 +354,11 @@ function recordAiAttemptResult(attemptInfo, result) {
 }
 
 function aiAttemptNetworkError(cause, cancelled, attemptInfo, attempts) {
-  const aborted = !!(cause && (cause.name === "AbortError" || cause.timedOut));
+  const aborted = !!(cause && (cause.name === "AbortError" || cause.timedOut || cause.connectTimedOut));
   const err = new Error(aborted
     ? (cancelled ? "AI request cancelled" : "AI request timed out")
     : "AI request failed");
-  err.netfail = true;
+  err.netfail = !cancelled;
   err.cancelled = cancelled;
   err.timeout = aborted && !cancelled;
   err.connectTimeout = !!(cause && cause.connectTimedOut && !cancelled);
@@ -536,6 +550,12 @@ async function aiRawCompletion(
     }
     if ([408, 429, 500, 502, 503, 504].includes(res.status) &&
         attempt + 1 < AI_MAX_ATTEMPTS) {
+      // If a 429 explicitly asks for a backoff longer than our per-attempt cap,
+      // release the worker slot and surface retryAfterMs to the content scheduler
+      // instead of burning RPM quota retrying prematurely.
+      if (res.status === 429 && finalRetryAfterMs(res) > AI_RETRY_AFTER_ATTEMPT_MAX_MS) {
+        break;
+      }
       const delayMs = retryDelayMs(res, attempt);
       attemptInfo.retryStatus = res.status;
       attemptInfo.retryDelayMs = delayMs;

@@ -10,11 +10,12 @@
   // Inside a JSON array string, a closing quote is followed (after optional
   // horizontal space) by a structural delimiter or end-of-line. A quote
   // followed immediately by text (e.g. `">>`) is an unescaped interior quote.
-  function isInteriorStringQuote(source, quoteIndex) {
+  function isInteriorStringQuote(source, quoteIndex, allowColon) {
     let next = quoteIndex + 1;
     while (next < source.length && (source[next] === " " || source[next] === "\t")) next++;
     if (next >= source.length) return false;
     const ch = source[next];
+    if (allowColon && ch === ":") return false;
     return ch !== "," && ch !== "]" && ch !== "}" && ch !== "\r" && ch !== "\n";
   }
 
@@ -24,6 +25,7 @@
     let repaired = "";
     let inString = false;
     let escaped = false;
+    const containerStack = [];
     for (let index = 0; index < source.length; index++) {
       const char = source[index];
       if (inString) {
@@ -42,7 +44,8 @@
         } else if (char === "\\") {
           escaped = true;
         } else if (char === '"') {
-          if (isInteriorStringQuote(source, index)) {
+          const inObject = containerStack[containerStack.length - 1] === "{";
+          if (isInteriorStringQuote(source, index, inObject)) {
             repaired += '\\"';
           } else {
             repaired += char;
@@ -69,6 +72,12 @@
         if (source[next] === "," || source[next] === "]" || source[next] === "}") continue;
         repaired += char;
       } else {
+        if (char === "{" || char === "[") containerStack.push(char);
+        else if (char === "}" || char === "]") {
+          if (containerStack[containerStack.length - 1] === (char === "}" ? "{" : "[")) {
+            containerStack.pop();
+          }
+        }
         repaired += char;
       }
     }
@@ -173,7 +182,7 @@
       if (inString) {
         if (escaped) escaped = false;
         else if (char === "\\") escaped = true;
-        else if (char === '"' && !(brackets.length >= 2 && brackets[brackets.length - 1] === "[" &&
+        else if (char === '"' && !(brackets.length >= 1 && brackets[brackets.length - 1] === "[" &&
             isInteriorStringQuote(input, index))) {
           inString = false;
         }
@@ -359,6 +368,9 @@
         depth--;
         if (depth === 0) return [];
         if (depth === 1) {
+          let look = index + 1;
+          while (look < text.length && /\s/.test(text[look])) look++;
+          if (look < text.length && text[look] !== "," && text[look] !== "]") return chunks;
           const raw = text.slice(chunkStart, index + 1);
           if (/^\[\s*\]$/.test(raw)) continue;
           const parsed = parseArray(raw);

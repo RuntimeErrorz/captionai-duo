@@ -272,7 +272,10 @@ function setCaptionTrackSelection(value) {
   // The translation track is independent. Keep its loaded timeline when only
   // the original language changes.
   clearCaptionTrackPresentation(false);
-  if (settings.enabled) sendConfig("caption-track-selection");
+  if (settings.enabled) {
+    sendConfig("caption-track-selection");
+    if (typeof scheduleCueRecovery === "function") scheduleCueRecovery(INITIAL_CUE_RECOVERY_MS);
+  }
   return captionTrackResponse();
 }
 

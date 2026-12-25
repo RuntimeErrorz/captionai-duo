@@ -116,7 +116,8 @@
       // Complete aligned responses may group tuple leaves under `segments`.
       // Keep the outer grouping for semantic-unit boundaries while rejecting
       // keyed chunk objects at the leaf parser below.
-      const liftContainers = (container) => {
+      const liftContainers = (container, depth = 0) => {
+        if (depth > 16) return [];
         const children = Array.isArray(container) ? container :
           Array.isArray(container && container.chunks) ? container.chunks : [];
         const out = [];
@@ -131,7 +132,7 @@
               !hasOwn(child, "start") && !hasOwn(child, "end") &&
               !hasOwn(child, "translation") && Array.isArray(child.chunks)) {
             flush();
-            out.push(...liftContainers(child));
+            out.push(...liftContainers(child, depth + 1));
           } else {
             leaves.push(child);
           }
@@ -209,7 +210,8 @@
 
       const firstItem = items[cursor] || {};
       const lastItem = items[cursor + ids.length - 1] || {};
-      const durationMs = Number(lastItem.endMs) - Number(firstItem.startMs);
+      const parseNum = internal.__parseFiniteNumber || Number;
+      const durationMs = parseNum(lastItem.endMs) - parseNum(firstItem.startMs);
       const sourceChars = items.slice(cursor, cursor + ids.length)
         .reduce((sum, item) => sum + String(item && item.text || "").length, 0);
       if (ids.length > 1 && aiUnitOversized(durationMs, sourceChars)) {

@@ -211,7 +211,12 @@
       try { parsed = JSON.parse(source); }
       catch (_e) { return aiExtraBodyError("invalidJson"); }
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const isPlainObject = (node) => {
+      if (!node || typeof node !== "object" || Array.isArray(node)) return false;
+      const proto = Object.getPrototypeOf(node);
+      return proto === null || Object.prototype.toString.call(node) === "[object Object]";
+    };
+    if (!isPlainObject(parsed)) {
       return aiExtraBodyError("rootObject");
     }
 
@@ -225,6 +230,7 @@
       if (!node || typeof node !== "object") throw { code: "invalidValue" };
       if (depth > AI_EXTRA_BODY_MAX_DEPTH) throw { code: "tooDeep" };
       if (Array.isArray(node)) return node.map((entry) => copy(entry, depth + 1, false));
+      if (!isPlainObject(node)) throw { code: "invalidValue" };
       const out = Object.create(null);
       for (const key of Object.keys(node).sort()) {
         keyCount++;
@@ -317,11 +323,14 @@
   // untrusted provider response cannot become an unbounded caption.
   function aiErrorMessage(value, fallback) {
     const root = value && typeof value === "object" ? value : null;
-    const raw = root
+    let raw = root
       ? (root.errorMessage || root.message || root.error || root.reason)
       : value;
-    const source = raw == null || raw === "" ? fallback : raw;
-    if (source == null || source === "") return "";
+    if (raw && typeof raw === "object") {
+      raw = raw.message || raw.error || raw.reason || "";
+    }
+    const source = raw == null || raw === "" || typeof raw === "object" ? fallback : raw;
+    if (source == null || source === "" || typeof source === "object") return "";
     const sanitize = internal.sanitizeDiagnosticValue;
     const safe = typeof sanitize === "function"
       ? sanitize(String(source), { maxStringChars: 600 })
@@ -339,11 +348,6 @@
     if (typeof value === "string" && value.trim() === "") return NaN;
     const num = Number(value);
     return Number.isFinite(num) ? num : NaN;
-  }
-
-  function nonNegativeTokenCount(value) {
-    const count = parseFiniteNumber(value);
-    return Number.isFinite(count) ? Math.max(0, Math.round(count)) : 0;
   }
 
   function firstTokenCount(...candidates) {
@@ -409,7 +413,8 @@
   // boundary carry no additional information for the model.
   function compactAiPromptCueRows(itemsValue) {
     return (Array.isArray(itemsValue) ? itemsValue : []).filter(Boolean).map((item, index) => {
-      const pauseAfterMs = Math.max(0, Math.round(Number(item.pauseAfterMs) || 0));
+      const pause = parseFiniteNumber(item.pauseAfterMs);
+      const pauseAfterMs = Number.isFinite(pause) ? Math.max(0, Math.round(pause)) : 0;
       const boundary = item.hardAfter ? "h" : item.softAfter ? "s" : "";
       const row = [index, String(item.text || "")];
       if (pauseAfterMs || boundary) row.push(pauseAfterMs);
@@ -431,8 +436,11 @@
     const endpointKind = aiEndpointKind(config.baseUrl);
     const parsedExtra = parseAiExtraBody(config.extraBody || {});
     const usesThinking = parsedExtra.ok && extraObjectUsesThinking(parsedExtra.value);
+    const parsedMaxTokens = parseFiniteNumber(maxTokens);
     const resolvedMaxTokens = Math.max(
-      1, Math.min(AI_MAX_OUTPUT_TOKENS, Math.round(parseFiniteNumber(maxTokens) || AI_DEFAULT_OUTPUT_TOKENS))
+      1, Math.min(AI_MAX_OUTPUT_TOKENS, Math.round(
+        Number.isFinite(parsedMaxTokens) ? parsedMaxTokens : AI_DEFAULT_OUTPUT_TOKENS
+      ))
     );
     const resolvedTemperature = parseFiniteNumber(temperature);
     const body = {
@@ -475,11 +483,13 @@
     return parsed.ok && extraObjectUsesThinking(parsed.value);
   }
 
-  function normalizeAiPrefetchBatches(value) {
+  function normalizeAiPrefetchBatches(value, fallbackValue) {
     const count = parseFiniteNumber(value);
+    const parsedFallback = parseFiniteNumber(fallbackValue);
+    const fallback = Number.isFinite(parsedFallback) ? parsedFallback : DEFAULTS.aiPrefetchBatches;
     return Number.isFinite(count)
       ? Math.max(0, Math.min(10, Math.round(count)))
-      : DEFAULTS.aiPrefetchBatches;
+      : Math.max(0, Math.min(10, Math.round(fallback)));
   }
 
   function normalizeAiRequestItems(value, fallbackValue) {
@@ -541,7 +551,7 @@
       if (previousKey === key || (key.length >= 4 && previousKey && previousKey.includes(key))) continue;
       // Rolling ASR cues commonly grow by repeating the preceding text and
       // appending new words. Keep the newer, more informative form once.
-      if (previousKey && key.length >= 4 && key.includes(previousKey)) {
+      if (previousKey && previousKey.length >= 4 && key.includes(previousKey)) {
         out[out.length - 1] = entry;
       } else {
         out.push(entry);
@@ -596,7 +606,7 @@
       past,
       future,
       currentChars,
-      usedChars: maxSourceChars - remaining,
+      usedChars: Math.max(currentChars, maxSourceChars - remaining),
       maxSourceChars,
       droppedPast: Math.max(0, pastCandidates.length - past.length),
       droppedFuture: Math.max(0, futureCandidates.length - future.length)

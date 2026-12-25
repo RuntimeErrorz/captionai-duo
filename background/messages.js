@@ -30,8 +30,22 @@ function aiFailureStatusKind(err) {
 const AI_CONTEXT_MAX_ITEMS = 20;
 const AI_SLOT_BUSY_RETRY_MS = 1500;
 
+function messageFiniteNumber(value) {
+  if (typeof parseStrictFiniteNumber === "function") return parseStrictFiniteNumber(value);
+  if (value == null || typeof value === "boolean") return NaN;
+  if (typeof value === "string" && value.trim() === "") return NaN;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : NaN;
+}
+
 function isExtensionPageSender(sender) {
-  return !(sender && sender.tab);
+  if (!sender || sender.tab) return false;
+  const runtimeId = chrome.runtime && chrome.runtime.id;
+  if (runtimeId && sender.id && sender.id !== runtimeId) return false;
+  if (sender.url && chrome.runtime && typeof chrome.runtime.getURL === "function") {
+    if (!String(sender.url).startsWith(chrome.runtime.getURL(""))) return false;
+  }
+  return true;
 }
 
 function respondAsync(promise, sendResponse, wrap) {
@@ -57,8 +71,9 @@ function handleDebugLog(msg, sender, sendResponse) {
     sendResponse({ ok: false, error: "invalid debug message" });
     return false;
   }
+  const eventName = String(msg.event || "event").slice(0, 96);
   if (serialized.length > DEBUG_MESSAGE_MAX_CHARS) {
-    appendDebug("content", msg.event, {
+    appendDebug("content", eventName, {
       truncated: true,
       originalChars: serialized.length,
       keys: msg.data && typeof msg.data === "object"
@@ -67,7 +82,7 @@ function handleDebugLog(msg, sender, sendResponse) {
     sendResponse({ ok: true, truncated: true });
     return false;
   }
-  appendDebug("content", msg.event, msg.data);
+  appendDebug("content", eventName, msg.data);
   sendResponse({ ok: true });
   return false;
 }
@@ -137,7 +152,10 @@ function parseTranslateBatch(msg, sender) {
     commitGuardLocal: Number.isInteger(msg.commitGuardLocal) &&
       msg.commitGuardLocal > 0 && msg.commitGuardLocal < items.length
       ? msg.commitGuardLocal : -1,
-    focusGeneration: Math.max(0, Math.floor(Number(msg.focusGeneration) || 0))
+    focusGeneration: (() => {
+      const gen = messageFiniteNumber(msg.focusGeneration);
+      return Number.isFinite(gen) ? Math.max(0, Math.floor(gen)) : 0;
+    })()
   };
 }
 
@@ -146,10 +164,10 @@ function batchStartDiagnostics(msg, batch) {
     videoId: batch.videoId,
     videoTimeMs: msg.videoTimeMs,
     targetLang: batch.targetLang,
-    coreStart: Number(msg.coreStart),
-    coreEnd: Number(msg.coreEnd),
-    requestStart: Number(msg.requestStart),
-    requestEnd: Number(msg.requestEnd),
+    coreStart: messageFiniteNumber(msg.coreStart),
+    coreEnd: messageFiniteNumber(msg.coreEnd),
+    requestStart: messageFiniteNumber(msg.requestStart),
+    requestEnd: messageFiniteNumber(msg.requestEnd),
     bypassCache: !!msg.bypassCache,
     urgent: batch.urgent,
     requestId: batch.requestId,
@@ -349,6 +367,8 @@ const RUNTIME_MESSAGE_HANDLERS = Object.freeze({
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  const runtimeId = chrome.runtime && chrome.runtime.id;
+  if (runtimeId && sender && sender.id && sender.id !== runtimeId) return undefined;
   const type = msg && typeof msg.type === "string" ? msg.type : "";
   const handler = Object.prototype.hasOwnProperty.call(RUNTIME_MESSAGE_HANDLERS, type)
     ? RUNTIME_MESSAGE_HANDLERS[type] : null;

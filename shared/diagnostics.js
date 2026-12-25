@@ -6,10 +6,10 @@
   if (!internal) throw new Error("CaptionAI shared modules loaded out of order");
   const REDACTED = "[REDACTED]";
   const SECRET_KEY_NAMES = new Set([
-    "authorization", "proxyauthorization", "apikey", "xapikey", "password",
-    "secret", "token", "accesstoken", "refreshtoken", "idtoken", "cookie",
-    "setcookie", "credentials", "credential", "aiapikeys",
-    "aiconfigprofilestorev1"
+    "authorization", "proxyauthorization", "apikey", "xapikey", "xgoogapikey",
+    "aiapikey", "password", "secret", "token", "accesstoken", "refreshtoken",
+    "idtoken", "cookie", "setcookie", "credentials", "credential", "aiapikeys",
+    "aiconfigprofilestorev1", "pot", "sig", "signature"
   ]);
 
   function compactDiagnosticKey(value) {
@@ -63,13 +63,19 @@
     let text = String(value || "");
     for (const secret of secrets) text = replaceAllLiteral(text, secret, REDACTED);
     text = text
-      .replace(/https?:\/\/[^\s"'<>]+/gi, (match) => sanitizeDiagnosticUrl(match))
-      .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
+      .replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+        const trailing = match.match(/[),.;:\]]+$/);
+        const rawUrl = trailing ? match.slice(0, -trailing[0].length) : match;
+        return sanitizeDiagnosticUrl(rawUrl) + (trailing ? trailing[0] : "");
+      })
+      .replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
+      .replace(/\b((?:proxy-)?authorization|x-(?:goog-)?api-key|api-key)\s*:\s*[^\r\n,;]+/gi,
+        "$1: [REDACTED]")
       .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, REDACTED)
       .replace(/\bAIza[A-Za-z0-9_-]{12,}\b/g, REDACTED)
-      .replace(/([?&#](?:x[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|password|key)=)(?!%5BREDACTED%5D|\[REDACTED\])[^&#\s]*/gi,
+      .replace(/([?&#](?:x[_-]?goog[_-]?api[_-]?key|x[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|password|key|pot|sig|signature)=)(?!%5BREDACTED%5D|\[REDACTED\])[^&#\s]*/gi,
         "$1[REDACTED]")
-      .replace(/(["'](?:x[_-]?api[_-]?key|api[_-]?key|proxy[_-]?authorization|authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|token|set[_-]?cookie|cookie|secret|password|credentials?)["']\s*:\s*["'])[^"']*/gi,
+      .replace(/(\\*["'](?:x[_-]?goog[_-]?api[_-]?key|x[_-]?api[_-]?key|ai[_-]?api[_-]?key|api[_-]?key|proxy[_-]?authorization|authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|token|set[_-]?cookie|cookie|secret|password|credentials?)\\*["']\s*:\s*\\*["'])(?:\\.|[^"'\\])*/gi,
         "$1[REDACTED]");
     if (text.length > maxStringChars) {
       return `${text.slice(0, maxStringChars)}…[TRUNCATED:${text.length}]`;
@@ -119,7 +125,8 @@
             result.stack = sanitizeDiagnosticString(current.stack, secrets, maxStringChars);
           }
         }
-        const keys = Object.keys(current).slice(0, maxKeys);
+        const allKeys = Object.keys(current);
+        const keys = allKeys.slice(0, maxKeys);
         const headerName = typeof current.name === "string" &&
           isDiagnosticSecretKey(current.name);
         for (const key of keys) {
@@ -129,8 +136,8 @@
           result[safeKey] = headerName && compactDiagnosticKey(key) === "value"
             ? REDACTED : visit(current[key], depth + 1, key);
         }
-        if (Object.keys(current).length > maxKeys) {
-          result.__truncatedKeys = Object.keys(current).length - maxKeys;
+        if (allKeys.length > maxKeys) {
+          result.__truncatedKeys = allKeys.length - maxKeys;
         }
       }
       seen.delete(current);

@@ -160,7 +160,7 @@ function distributeAiSpanResponse(request, resp) {
     const spanGuard = YTDS_SHARED.semanticEffectiveGuardItems(spanItems, SEMANTIC_COMMIT_GUARD_ITEMS);
     const nextCursor = commitSemanticResponsePrefix(
       span.regionIndex, span.start, span.end, state.commitFloor, span.regionEnd,
-      translations, spanGuard, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS
+      translations, spanGuard, SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS, request.requestId
     );
     if (Number.isInteger(nextCursor) && nextCursor > span.start) {
       YTDS_SHARED.commitStateAdvance(state, nextCursor, aiConfiguredRequestItems());

@@ -528,7 +528,11 @@ async function main() {
     const intended = playback.reduce((sum, s) => sum + s.rate * s.wallMs / 1000, 0);
     const played = playback.reduce((sum, s) => sum + s.playedSeconds, 0);
     if (args.scenario === "quality" && intended > 0 && played < 0.5 * intended) {
-      report.failures.push(`video played ${Math.round(played)} s of the intended ${Math.round(intended)} s`);
+      report.failures.push({
+        name: "insufficient-playback",
+        played: Math.round(played),
+        intended: Math.round(intended)
+      });
     }
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const serialized = JSON.stringify({ report, committed, bundle }, null, 1);

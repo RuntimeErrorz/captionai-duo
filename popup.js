@@ -15,8 +15,17 @@ let captionTrackRefreshSerial = 0;
 let captionTrackRefreshTimer = null;
 let captionTrackRefreshActive = false;
 let captionTrackRefreshInFlight = false;
+let lastOriginalTrackOptionsKey = "";
+let lastTranslationTrackOptionsKey = "";
 let lastCaptionTrackPaintKey = "";
 const CAPTION_TRACK_REFRESH_INTERVAL_MS = 350;
+const POPUP_LIVE_STYLE_KEYS = new Set([
+  "order", "rowGap", "position", "posMode", "posXpct", "posYpct",
+  "showOriginal", "origFont", "origSize", "origFullscreenSize", "origColor", "origBg",
+  "origBgOpacity", "origStroke", "origStrokeOpacity", "origStrokeWidth",
+  "showTranslation", "transFont", "transSize", "transFullscreenSize", "transColor", "transBg",
+  "transBgOpacity", "transStroke", "transStrokeOpacity", "transStrokeWidth"
+]);
 
 // ---- i18n ----------------------------------------------------------------
 // Safe wrapper: returns the localized message, or the fallback if the key is
@@ -106,7 +115,7 @@ function pushLivePatch(key, val) {
 
 function setKey(key, val, continuous) {
   state[key] = val;
-  pushLivePatch(key, val);
+  if (POPUP_LIVE_STYLE_KEYS.has(key)) pushLivePatch(key, val);
   if (continuous) {
     pendingSyncPatch[key] = val;
     if (syncSaveTimer) clearTimeout(syncSaveTimer);
@@ -119,13 +128,11 @@ function setKey(key, val, continuous) {
 
 // ---- segmented controls --------------------------------------------------
 function paintSegs() {
-  const sync = (sel, val) =>
-    document.querySelectorAll(sel + " button").forEach((b) => {
-      const on = b.dataset.val === val;
-      b.classList.toggle("on", on);
-      b.setAttribute("aria-pressed", String(on)); // expose state to screen readers
-    });
-  sync("#order", state.order);
+  document.querySelectorAll("#order button").forEach((b) => {
+    const on = b.dataset.val === state.order;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on)); // expose state to screen readers
+  });
 }
 
 // ---- export (SRT download) -----------------------------------------------
@@ -228,53 +235,55 @@ function paintCaptionTrackOptions(response) {
   const preferredTrackId = String(response && response.preferredTrackId || "");
   const displayedTrackId = wanted === "auto" ? preferredTrackId : wanted;
   const wantedTranslation = String(response && response.selectedTranslationTrackId || "ai");
-  const paintKey = JSON.stringify([
-    tracks.map((track) => [track.id, track.label]),
-    displayedTrackId,
-    wantedTranslation,
-    notYoutube
-  ]);
+  const optionsKey = JSON.stringify([tracks.map((track) => [track.id, track.label]), notYoutube]);
+  const paintKey = JSON.stringify([optionsKey, displayedTrackId, wantedTranslation]);
   if (paintKey === lastCaptionTrackPaintKey) return;
   lastCaptionTrackPaintKey = paintKey;
-  const originalOptions = [];
-  const ai = document.createElement("option");
-  ai.value = "ai";
-  ai.textContent = t("translationTrackAi", "AI 翻译");
-  const translationOptions = [ai];
-  for (const track of tracks) {
-    const label = track.label;
-    const originalOption = document.createElement("option");
-    originalOption.value = track.id;
-    originalOption.textContent = label;
-    originalOptions.push(originalOption);
-    const translationOption = document.createElement("option");
-    translationOption.value = track.id;
-    translationOption.textContent = label;
-    translationOptions.push(translationOption);
+  if (optionsKey !== lastOriginalTrackOptionsKey) {
+    lastOriginalTrackOptionsKey = optionsKey;
+    const originalOptions = [];
+    for (const track of tracks) {
+      const originalOption = document.createElement("option");
+      originalOption.value = track.id;
+      originalOption.textContent = track.label;
+      originalOptions.push(originalOption);
+    }
+    if (originalOptions.length) {
+      select.replaceChildren(...originalOptions);
+    } else {
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = notYoutube
+        ? t("captionTrackUnavailable", "未检测到视频")
+        : t("captionTrackLoadingShort", "读取中…");
+      placeholder.disabled = true;
+      placeholder.selected = true;
+      select.replaceChildren(placeholder);
+    }
   }
-  if (originalOptions.length) {
-    select.replaceChildren(...originalOptions);
-  } else {
-    const placeholder = document.createElement("option");
-    placeholder.value = "";
-    placeholder.textContent = notYoutube
-      ? t("captionTrackUnavailable", "未检测到视频")
-      : t("captionTrackLoadingShort", "读取中…");
-    placeholder.disabled = true;
-    placeholder.selected = true;
-    select.replaceChildren(placeholder);
+  if (optionsKey !== lastTranslationTrackOptionsKey) {
+    lastTranslationTrackOptionsKey = optionsKey;
+    const ai = document.createElement("option");
+    ai.value = "ai";
+    ai.textContent = t("translationTrackAi", "AI 翻译");
+    const translationOptions = [ai];
+    for (const track of tracks) {
+      const translationOption = document.createElement("option");
+      translationOption.value = track.id;
+      translationOption.textContent = track.label;
+      translationOptions.push(translationOption);
+    }
+    translationSelect.replaceChildren(...translationOptions);
   }
-  select.disabled = originalOptions.length === 0;
-  translationSelect.replaceChildren(...translationOptions);
-  // Auto mode normally carries a preferred track. If YouTube omits its
-  // default marker, keep the control usable and deterministic instead of
-  // setting a non-existent select value (which renders as a blank field).
-  const fallbackTrackId = originalOptions.length ? originalOptions[0].value : "";
-  select.value = originalOptions.some((option) => option.value === displayedTrackId)
+  select.disabled = tracks.length === 0;
+  translationSelect.disabled = notYoutube;
+  const fallbackTrackId = tracks.length ? tracks[0].id : "";
+  select.value = tracks.some((track) => track.id === displayedTrackId)
     ? displayedTrackId : fallbackTrackId;
-  translationSelect.value = translationOptions.some((option) => option.value === wantedTranslation)
+  translationSelect.value = wantedTranslation === "ai" ||
+      tracks.some((track) => track.id === wantedTranslation)
     ? wantedTranslation : "ai";
-  if (originalOptions.length) {
+  if (tracks.length) {
     hint.textContent = "";
     hint.hidden = true;
   } else {
@@ -331,7 +340,6 @@ async function refreshCaptionTracks() {
 function activateWorkspace(workspace, scrollToTop) {
   const allowed = new Set(["translation", "display", "tools"]);
   activeWorkspace = allowed.has(workspace) ? workspace : "translation";
-  document.body.dataset.workspace = activeWorkspace;
   document.querySelectorAll("[data-workspace-panel]").forEach((panel) => {
     panel.hidden = panel.dataset.workspacePanel !== activeWorkspace;
   });
@@ -441,6 +449,7 @@ async function onImportConfigFile(event) {
     state = { ...restored.settings };
     aiConfigProfileReady = false;
     await initializeAiConfigProfiles(restored.local);
+    if (typeof clearAiSessionStatus === "function") await clearAiSessionStatus();
     bindUI();
     await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
     const apiKeyInput = $("aiApiKey");
@@ -518,7 +527,10 @@ const compactTokenFormatter = new Intl.NumberFormat(undefined, {
 });
 
 function normalizeTokenCount(value) {
-  return Math.max(0, Math.round(Number(value) || 0));
+  if (value == null || typeof value === "boolean") return 0;
+  if (typeof value === "string" && value.trim() === "") return 0;
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
 }
 
 function paintTokenCount(id, value) {
@@ -539,7 +551,7 @@ function paintAiTokenUsage(value) {
   paintTokenCount("tokenCacheMiss", usage.cacheMissTokens);
   paintTokenCount("tokenReasoning", usage.reasoningTokens);
   paintTokenCount("tokenRequests",
-    (Number(usage.reportedRequests) || 0) + (Number(usage.unreportedRequests) || 0)
+    normalizeTokenCount(usage.reportedRequests) + normalizeTokenCount(usage.unreportedRequests)
   );
 }
 
@@ -556,6 +568,12 @@ async function onResetTokenUsage() {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "session" && changes.ytdsAiTokenUsageV1) {
     paintAiTokenUsage(changes.ytdsAiTokenUsageV1.newValue);
+  }
+  if (area === "sync" && changes.aiExtraBodyRevision) {
+    const nextRev = Number(changes.aiExtraBodyRevision.newValue);
+    if (Number.isFinite(nextRev) && nextRev > (Number(state.aiExtraBodyRevision) || 0)) {
+      state.aiExtraBodyRevision = Math.floor(nextRev);
+    }
   }
 });
 
@@ -601,15 +619,13 @@ async function onExportClick() {
     showExportMsg(t("exportFailed", "导出失败，刷新页面后重试。"), "err");
   } finally {
     btn.disabled = false;
-    btn.textContent = label;
+    paintExportSeg();
   }
 }
 
 // ---- per-line tab editor -------------------------------------------------
 function bindLineControls() {
   const m = LINE[activeLine];
-  $("lineShowLabel").textContent =
-    t("lineShow", activeLine === "trans" ? "显示译文" : "显示原文");
   $("lineShow").checked = !!state[m.show];
   $("lineFont").value = state[m.font];
   $("lineSize").value = state[m.size];
@@ -631,6 +647,7 @@ function bindLineControls() {
     const on = b.dataset.line === activeLine;
     b.classList.toggle("on", on);
     b.setAttribute("aria-selected", String(on)); // expose tab state to screen readers
+    b.tabIndex = on ? 0 : -1;
     if (on) activeTabId = b.id;
   });
   // point the panel at whichever tab is now active
@@ -692,18 +709,18 @@ function wire() {
 
   $("captionTrackSelect").addEventListener("change", async (e) => {
     captionTrackRefreshSerial++;
-    lastCaptionTrackPaintKey = "";
     const tab = await getActiveTab();
     if (tab && tab.id != null) {
-      await sendToTab(tab.id, { type: "setCaptionTrack", trackId: e.target.value });
+      const resp = await sendToTab(tab.id, { type: "setCaptionTrack", trackId: e.target.value });
+      if (resp && resp.ok) paintCaptionTrackOptions(resp);
     }
   });
   $("translationTrackSelect").addEventListener("change", async (e) => {
     captionTrackRefreshSerial++;
-    lastCaptionTrackPaintKey = "";
     const tab = await getActiveTab();
     if (tab && tab.id != null) {
-      await sendToTab(tab.id, { type: "setTranslationTrack", trackId: e.target.value });
+      const resp = await sendToTab(tab.id, { type: "setTranslationTrack", trackId: e.target.value });
+      if (resp && resp.ok) paintCaptionTrackOptions(resp);
     }
   });
 
@@ -714,8 +731,22 @@ function wire() {
   });
 
   // tabs
+  const lineTabs = $("lineTabs");
   document.querySelectorAll("#lineTabs .tab").forEach((b) =>
     b.addEventListener("click", () => { activeLine = b.dataset.line; bindLineControls(); }));
+  if (lineTabs) {
+    lineTabs.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      const buttons = Array.from(lineTabs.querySelectorAll(".tab"));
+      const index = buttons.indexOf(document.activeElement);
+      if (index < 0 || buttons.length < 2) return;
+      e.preventDefault();
+      const target = buttons[(index + (e.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length];
+      activeLine = target.dataset.line;
+      bindLineControls();
+      target.focus();
+    });
+  }
 
   // per-line controls write to the ACTIVE line's keys
   $("lineShow").addEventListener("change", (e) => setKey(LINE[activeLine].show, e.target.checked));
@@ -754,28 +785,41 @@ function wire() {
   $("exportBtn").addEventListener("click", onExportClick);
 
   // reset all
-  $("reset").addEventListener("click", async () => {
-    cancelPendingSyncPatch();
-    cancelPendingAiExtraBodySave();
-    await Promise.all([
-      aiExtraBodySavePending.catch(() => {}),
-      aiConfigProfilePersist.catch(() => {})
-    ]);
-    aiProfileRenameActive = false;
-    setAiProfileMenuOpen(false);
-    const revision = Math.max(0, Number(state.aiExtraBodyRevision) || 0) + 1;
-    state = { ...DEFAULTS, aiExtraBodyRevision: revision };
-    await chrome.storage.local.remove(["aiExtraBodyProfiles", AI_CONFIG_PROFILE_STORE_KEY]);
-    await chrome.storage.sync.set(state);
-    aiConfigProfileReady = false;
-    await initializeAiConfigProfiles();
-    bindUI();
-    await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
-    const apiKeyInput = $("aiApiKey");
-    if (apiKeyInput) apiKeyInput.type = "password";
-    const toggleApiKey = $("toggleApiKey");
-    if (toggleApiKey) toggleApiKey.textContent = t("showApiKey", "显示");
-    refreshEngineStatus();
+  $("reset").addEventListener("click", () => {
+    const resetBtn = $("reset");
+    if (resetBtn && resetBtn.disabled) return;
+    if (!confirm(t("resetConfirm", "重置将恢复全部默认设置，并清除已保存的配置方案与 API 密钥。确定继续吗？"))) {
+      return;
+    }
+    if (resetBtn) resetBtn.disabled = true;
+    serializeAiProfileMutation(async () => {
+      try {
+        cancelPendingSyncPatch();
+        cancelPendingAiExtraBodySave();
+        await Promise.all([
+          aiExtraBodySavePending.catch(() => {}),
+          aiConfigProfilePersist.catch(() => {})
+        ]);
+        aiProfileRenameActive = false;
+        setAiProfileMenuOpen(false);
+        const revision = await allocateNextAiRevision();
+        state = { ...DEFAULTS, aiExtraBodyRevision: revision };
+        await chrome.storage.local.remove(["aiApiKeys", "aiExtraBodyProfiles", AI_CONFIG_PROFILE_STORE_KEY]);
+        await chrome.storage.sync.set(state);
+        if (typeof clearAiSessionStatus === "function") await clearAiSessionStatus();
+        aiConfigProfileReady = false;
+        await initializeAiConfigProfiles();
+        bindUI();
+        await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
+        const apiKeyInput = $("aiApiKey");
+        if (apiKeyInput) apiKeyInput.type = "password";
+        const toggleApiKey = $("toggleApiKey");
+        if (toggleApiKey) toggleApiKey.textContent = t("showApiKey", "显示");
+        refreshEngineStatus();
+      } finally {
+        if (resetBtn) resetBtn.disabled = false;
+      }
+    });
   });
 }
 
@@ -783,16 +827,16 @@ function wire() {
 applyI18n();                       // localize static markup before first paint
 window.addEventListener("pagehide", () => {
   stopCaptionTrackRefresh();
+  if (typeof flushPendingPopupEditsSync === "function") flushPendingPopupEditsSync();
   flushSyncPatch();
-  flushAiExtraBodySave();
 });
 chrome.storage.sync.get(null, (got) => {
+  if (chrome.runtime && chrome.runtime.lastError) got = {};
   got = got || {};
   state = { ...DEFAULTS, ...got };
   state.targetLang = YTDS_SHARED.normalizeTargetLang(state.targetLang);
-  const normalizedBase = YTDS_SHARED.normalizeAiBaseUrl(state.aiBaseUrl);
-  if (normalizedBase) state.aiBaseUrl = normalizedBase;
-  state.aiModel = String(state.aiModel || "").trim();
+  state.aiBaseUrl = YTDS_SHARED.normalizeAiBaseUrl(state.aiBaseUrl) || DEFAULTS.aiBaseUrl;
+  state.aiModel = String(state.aiModel || "").trim() || DEFAULTS.aiModel;
   state.aiContextPast =
     YTDS_SHARED.normalizeAiContextCount(state.aiContextPast, DEFAULTS.aiContextPast);
   state.aiContextFuture =
@@ -809,6 +853,7 @@ chrome.storage.sync.get(null, (got) => {
     aiApiKeys: {}, aiExtraBodyProfiles: {},
     [AI_CONFIG_PROFILE_STORE_KEY]: null
   }, async (local) => {
+    if (chrome.runtime && chrome.runtime.lastError) local = {};
     await initializeAiConfigProfiles(local);
     bindUI();
     await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);

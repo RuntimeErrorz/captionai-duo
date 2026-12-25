@@ -91,7 +91,11 @@ function registerAiNetworkDiagnostics() {
     appendDebug("background", "ai-network-error", failure);
   }, filter);
 
-  const forget = (details) => aiNetworkTraceByRequest.delete(details.requestId);
+  const forget = (details) => {
+    const trace = aiNetworkTraceByRequest.get(details.requestId);
+    aiNetworkTraceByRequest.delete(details.requestId);
+    if (trace) aiNetworkStoppedTraces.delete(trace.traceId);
+  };
   if (chrome.webRequest.onCompleted) {
     chrome.webRequest.onCompleted.addListener(forget, filter);
   }

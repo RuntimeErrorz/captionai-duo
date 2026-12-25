@@ -24,6 +24,15 @@ function aiFirstByteHistoryKey(config) {
   return `${config && config.endpoint || ""}\n${config && config.model || ""}`;
 }
 
+const AI_LATENCY_HISTORY_MAX_KEYS = 64;
+function setBoundedHistory(map, key, history) {
+  if (!map.has(key) && map.size >= AI_LATENCY_HISTORY_MAX_KEYS) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, history);
+}
+
 function recordAiFirstByte(config, firstByteMs) {
   const value = Number(firstByteMs);
   if (!Number.isFinite(value) || value <= 0) return;
@@ -31,7 +40,7 @@ function recordAiFirstByte(config, firstByteMs) {
   const history = AI_FIRST_BYTE_HISTORY.get(key) || [];
   history.push(value);
   if (history.length > AI_FIRST_BYTE_HISTORY_SIZE) history.shift();
-  AI_FIRST_BYTE_HISTORY.set(key, history);
+  setBoundedHistory(AI_FIRST_BYTE_HISTORY, key, history);
 }
 
 // The whole-request deadline follows the same measured-latency rule as the
@@ -52,7 +61,7 @@ function recordAiCompleteResponse(config, totalMs) {
   const history = AI_TOTAL_HISTORY.get(key) || [];
   history.push(value);
   if (history.length > AI_FIRST_BYTE_HISTORY_SIZE) history.shift();
-  AI_TOTAL_HISTORY.set(key, history);
+  setBoundedHistory(AI_TOTAL_HISTORY, key, history);
 }
 
 function aiTotalTimeoutMs(config) {
@@ -180,14 +189,20 @@ function pumpAiRateQueue(key, state, rpmValue) {
 
   if (state.queue.length === 0) {
     if (state.cleanupTimer == null && Number.isFinite(state.lastStartedAt)) {
+      const scheduleCleanup = (delayMs) => {
+        state.cleanupTimer = setTimeout(() => {
+          state.cleanupTimer = null;
+          if (state.active != null || state.queue.length > 0) return;
+          const elapsed = Date.now() - state.lastStartedAt;
+          if (elapsed >= AI_RATE_WINDOW_MS) {
+            AI_REQUEST_RATE_STATE.delete(key);
+          } else {
+            scheduleCleanup(Math.max(10, AI_RATE_WINDOW_MS - elapsed));
+          }
+        }, delayMs);
+      };
       // Keep the start history until it can no longer count against the window.
-      state.cleanupTimer = setTimeout(() => {
-        state.cleanupTimer = null;
-        if (state.active == null && state.queue.length === 0 &&
-            Date.now() - state.lastStartedAt >= AI_RATE_WINDOW_MS) {
-          AI_REQUEST_RATE_STATE.delete(key);
-        }
-      }, AI_RATE_WINDOW_MS);
+      scheduleCleanup(AI_RATE_WINDOW_MS);
     }
     return;
   }
@@ -307,9 +322,11 @@ function registerAiController(
 ) {
   const tabId = sender && sender.tab && sender.tab.id;
   if (!Number.isInteger(tabId)) return () => {};
+  const parsedGen = typeof parseStrictFiniteNumber === "function"
+    ? parseStrictFiniteNumber(focusGeneration) : Number(focusGeneration);
   const entry = {
     videoId: String(videoId || ""),
-    focusGeneration: Math.max(0, Math.floor(Number(focusGeneration) || 0)),
+    focusGeneration: Number.isFinite(parsedGen) ? Math.max(0, Math.floor(parsedGen)) : 0,
     requestId: String(requestId || ""),
     urgent: !!urgent,
     controller,
