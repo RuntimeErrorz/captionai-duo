@@ -432,7 +432,12 @@ function onHandlePointerMove(e) {
   const rect = player.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
   const cy = e.clientY - dragGrabDy;
-  const ypct = clampPct(((cy - rect.top) / rect.height) * 100);
+  const centerPct = ((cy - rect.top) / rect.height) * 100;
+  const halfHeight = overlay ? overlay.getBoundingClientRect().height / 2 : 0;
+  const anchor = customPositionAnchor(centerPct);
+  const anchoredY = anchor === "top" ? cy - halfHeight
+    : anchor === "bottom" ? cy + halfHeight : cy;
+  const ypct = clampPct(((anchoredY - rect.top) / rect.height) * 100);
   settings.posMode = "custom";
   settings.posXpct = 50;
   settings.posYpct = ypct;
@@ -480,6 +485,11 @@ function onHandleDblClick(e) {
 }
 
 const PRESET_POSITIONS = new Set(["bottom", "center", "top"]);
+const CUSTOM_ANCHOR_TOP_MAX_PCT = 40;
+const CUSTOM_ANCHOR_BOTTOM_MIN_PCT = 60;
+const customPositionAnchor = (yPct) =>
+  yPct < CUSTOM_ANCHOR_TOP_MAX_PCT ? "top" : yPct > CUSTOM_ANCHOR_BOTTOM_MIN_PCT ? "bottom" : "center";
+const formatPct = (value) => `${Math.round(value * 1000) / 1000}%`;
 
 // Apply ONLY positioning (shared by styleOverlay + live drag feedback).
 function applyPosition() {
@@ -487,11 +497,12 @@ function applyPosition() {
   if (settings.posMode === "custom") {
     overlay.classList.remove("ytds-pos-bottom", "ytds-pos-center", "ytds-pos-top");
     const y = clampPct(settings.posYpct);
-    // Custom dragging is vertical-only; normalize legacy horizontal offsets.
+    const anchor = customPositionAnchor(y);
+    // Anchor to the nearest edge so wrapped lines grow inward instead of clipping.
     overlay.style.left = "50%";
-    overlay.style.top = y + "%";
-    overlay.style.bottom = "auto";
-    overlay.style.transform = "translate(-50%, -50%)";
+    overlay.style.top = anchor === "bottom" ? "auto" : formatPct(y);
+    overlay.style.bottom = anchor === "bottom" ? formatPct(100 - y) : "auto";
+    overlay.style.transform = anchor === "center" ? "translate(-50%, -50%)" : "translateX(-50%)";
   } else {
     // preset: hand control back to the CSS classes
     overlay.style.left = "";

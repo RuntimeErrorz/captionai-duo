@@ -217,6 +217,50 @@ test("dragging directly on the subtitle panel moves vertically only, suppresses 
   assert.deepEqual(saved[saved.length - 1], { posMode: "preset" });
 });
 
+test("custom drag anchors to bottom in lower region, top in upper region, and center in middle", () => {
+  const { context, overlay, panel, saved, flushTimers } = createDragTestHarness();
+  // Player height is 500px; overlay rect is top: 400, height: 60 (center: 430, halfHeight: 30).
+
+  // Lower region (> 60%): drag center to y=420 (84%) -> bottom edge at y=450 (90%) -> bottom: 10%.
+  panel.dispatch("pointerdown", { pointerId: 10, clientX: 500, clientY: 430 });
+  panel.dispatch("pointermove", { pointerId: 10, clientX: 500, clientY: 420 });
+  panel.dispatch("pointerup", { pointerId: 10, clientX: 500, clientY: 420 });
+  assert.equal(vm.runInContext("settings.posYpct", context), 90);
+  assert.equal(overlay.style.top, "auto");
+  assert.equal(overlay.style.bottom, "10%");
+  assert.equal(overlay.style.transform, "translateX(-50%)");
+
+  // Upper region (< 40%): drag center to y=80 (16%) -> top edge at y=50 (10%) -> top: 10%.
+  panel.dispatch("pointerdown", { pointerId: 11, clientX: 500, clientY: 430 });
+  panel.dispatch("pointermove", { pointerId: 11, clientX: 500, clientY: 80 });
+  panel.dispatch("pointerup", { pointerId: 11, clientX: 500, clientY: 80 });
+  assert.equal(vm.runInContext("settings.posYpct", context), 10);
+  assert.equal(overlay.style.top, "10%");
+  assert.equal(overlay.style.bottom, "auto");
+  assert.equal(overlay.style.transform, "translateX(-50%)");
+
+  // Middle region (40%..60%): drag center to y=260 (52%) -> center-anchored at top: 52%.
+  panel.dispatch("pointerdown", { pointerId: 12, clientX: 500, clientY: 430 });
+  panel.dispatch("pointermove", { pointerId: 12, clientX: 500, clientY: 260 });
+  panel.dispatch("pointerup", { pointerId: 12, clientX: 500, clientY: 260 });
+  assert.equal(vm.runInContext("settings.posYpct", context), 52);
+  assert.equal(overlay.style.top, "52%");
+  assert.equal(overlay.style.bottom, "auto");
+  assert.equal(overlay.style.transform, "translate(-50%, -50%)");
+
+  // Extreme bottom drag clamps the bottom edge to 98% (2% margin) instead of clipping half off-screen.
+  panel.dispatch("pointerdown", { pointerId: 13, clientX: 500, clientY: 430 });
+  panel.dispatch("pointermove", { pointerId: 13, clientX: 500, clientY: 495 });
+  panel.dispatch("pointerup", { pointerId: 13, clientX: 500, clientY: 495 });
+  assert.equal(vm.runInContext("settings.posYpct", context), 98);
+  assert.equal(overlay.style.top, "auto");
+  assert.equal(overlay.style.bottom, "2%");
+  assert.equal(overlay.style.transform, "translateX(-50%)");
+
+  flushTimers();
+  assert.deepEqual(saved.at(-1), { posMode: "custom", posXpct: 50, posYpct: 98 });
+});
+
 test("grid row ordering and continuous panel surface are gated by ytds-two-lines", () => {
   // Grid row 2 placement must only apply when both lines are present,
   // so single-line captions do not create an empty row 1 track or unwanted row gap.
