@@ -224,7 +224,7 @@ class Checker {
     this.paints.push({ t: now, text: String(text || "").slice(0, 60), displayState: displayState || "",
       group: sessionView.activeGroupIdx, cue: sessionView.activeCueIdx });
     if (this.paints.length > 12) this.paints.shift();
-    if (this.truth.real || displayState === "error") return;
+    if (this.truth.real || displayState === "error" || displayState === "error-retrying") return;
     const tags = tagsOf(text);
     if (!tags.length) return;
     const session = context.__sim.session;

@@ -525,6 +525,12 @@ function scheduleAiBatchRetry(
   const scheduledFocusGeneration = captionSession.semanticFocusGeneration;
   const scheduledSessionToken = captureCaptionSession();
   if (!localWait) captionSession.semanticRetryCounts.set(key, attempt + 1);
+  const visibleError = captionSession.semanticVisibleErrors &&
+    captionSession.semanticVisibleErrors.get(regionIndex);
+  if (visibleError) {
+    visibleError.retryAttempt = localWait ? 0 : attempt + 1;
+    visibleError.retryMaxAttempts = localWait ? 0 : maxAttempts;
+  }
   const retryHold = holdAiRequestKey(inflightKey);
   emitDebug("batch-retry", {
     start, end, attempt: attempt + 1, delayMs, rateLimited,

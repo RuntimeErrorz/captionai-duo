@@ -229,6 +229,10 @@ function aiSemanticDisplayClusters(units) {
   );
 }
 
+function aiTranslationErrorState(value) {
+  return value && value.retrying ? "error-retrying" : "error";
+}
+
 function aiTranslationErrorText(value) {
   const details = YTDS_SHARED.aiErrorDescriptor(value);
   const code = [details.code, details.providerCode].filter(Boolean).join(" / ");
@@ -242,7 +246,17 @@ function aiTranslationErrorText(value) {
       ? String(t("translationErrorProviderFiltered",
         "the provider's content filter blocked this passage; another model may translate it"))
       : YTDS_SHARED.aiErrorMessage(value, "");
-  return message && message !== code ? `${base} — ${message}` : base;
+  const summary = message && message !== code ? `${base} — ${message}` : base;
+  if (!value || !value.retrying) return summary;
+  const attempt = Number(value.retryAttempt);
+  const maxAttempts = Number(value.retryMaxAttempts);
+  const retryLabel = Number.isInteger(attempt) && attempt > 0 &&
+    Number.isInteger(maxAttempts) && maxAttempts > 0
+    ? String(t("translationErrorRetryingCount", "Retrying ($1/$2)…"))
+      .replace(/\$1/g, String(attempt))
+      .replace(/\$2/g, String(maxAttempts))
+    : String(t("translationErrorRetrying", "Retrying…"));
+  return `${summary} · ${retryLabel}`;
 }
 
 function aiUpdateDisplayError(regionIndex, request, runtimeError, response) {
@@ -274,6 +288,17 @@ function aiUpdateDisplayError(regionIndex, request, runtimeError, response) {
   });
 }
 
+function aiRegionIsRetrying(regionIndex) {
+  if (!Number.isInteger(regionIndex)) return false;
+  if (captionSession.semanticExhaustedRegions &&
+      captionSession.semanticExhaustedRegions.has(regionIndex)) return false;
+  const inflightKey = `dsb:${regionIndex}`;
+  if (captionSession.transInflight && captionSession.transInflight.has(inflightKey)) return true;
+  if (captionSession.semanticRequestMeta && captionSession.semanticRequestMeta.has(inflightKey)) return true;
+  if (captionSession.semanticRequestHolds && captionSession.semanticRequestHolds.has(inflightKey)) return true;
+  return false;
+}
+
 // The error to show for a visible group: its region gave up for good, or the
 // failed request covered this very group. A request's error is never shown at
 // a group it was not translating (a real log showed a prefetch failure at
@@ -290,7 +315,8 @@ function aiDisplayErrorFor(groupIndex) {
   if (!visible) return null;
   const covers = !Number.isFinite(visible.start) || !Number.isFinite(visible.end) ||
     (group >= visible.start && group <= visible.end);
-  return covers ? visible : null;
+  if (!covers) return null;
+  return aiRegionIsRetrying(regionIndex) ? { ...visible, retrying: true } : visible;
 }
 
 const DISPLAY_NEIGHBORHOOD_MARGIN_ATOMS = 64;
@@ -331,11 +357,12 @@ function repaintActiveAiTranslation() {
     ? captionSession.transCache.get(groupKey(captionSession.activeGroupIdx)) : "";
   if (!activeTranslation || captionSession.activeCueIdx < 0 || !captionSession.cueList) {
     if (captionSession.activeGroupIdx >= 0 && captionSession.activeCueIdx >= 0 && captionSession.cueList) {
+      const source = sourceForDisplayedCue(captionSession.activeCueIdx, captionSession.cueList[captionSession.activeCueIdx]);
+      if (typeof setOriginal === "function") setOriginal(source);
       const displayError = aiDisplayErrorFor(captionSession.activeGroupIdx);
       if (displayError) {
         clearPendingTimer();
-        const source = sourceForDisplayedCue(captionSession.activeCueIdx, captionSession.cueList[captionSession.activeCueIdx]);
-        setTranslation(aiTranslationErrorText(displayError), source, "error");
+        setTranslation(aiTranslationErrorText(displayError), source, aiTranslationErrorState(displayError));
         return;
       }
       armPendingTranslationIndicator(captionSession.activeGroupIdx);

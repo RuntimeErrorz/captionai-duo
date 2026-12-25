@@ -1,12 +1,8 @@
 // content/cue-indicator.js — Content script.
-// Owns loading indicator timers and cue ingestion dispatch.
+// Owns loading indicator rendering and cue ingestion dispatch.
 "use strict";
 
 function clearPendingTimer() {
-  if (captionSession.pendingTimer) {
-    clearTimeout(captionSession.pendingTimer);
-    captionSession.pendingTimer = null;
-  }
   captionSession.pendingIndicatorKey = "";
 }
 
@@ -14,49 +10,26 @@ function pendingTranslationScopeKey(gIdx) {
   return YTDS_SHARED.pendingTranslationScopeKey(gIdx, captionSession.semanticGroupToBatch);
 }
 
-// Lexical token groups can advance several times inside 400 ms. The old
-// timer captured gIdx and restarted at every token, so a slow DeepSeek batch
-// could leave the previous translation visible indefinitely without ever
-// reaching the loading indicator. Scope the timer to the semantic API batch
-// and inspect the current token only when it fires.
-function armPendingTranslationIndicator(gIdx, immediate) {
+// Paint "…" synchronously whenever the active AI-translated group has no
+// cached translation or visible error yet, keeping the two-line layout stable
+// without a 1-line-to-2-line jump or stale previous translation.
+function armPendingTranslationIndicator(gIdx) {
   const scopeKey = pendingTranslationScopeKey(gIdx);
   if (!scopeKey) return;
-  if (captionSession.pendingIndicatorKey !== scopeKey) {
-    clearPendingTimer();
-    captionSession.pendingIndicatorKey = scopeKey;
-  } else if (captionSession.pendingTimer && immediate) {
-    clearTimeout(captionSession.pendingTimer);
-    captionSession.pendingTimer = null;
-  } else if (!immediate) {
+  captionSession.pendingIndicatorKey = scopeKey;
+  if (captionSession.activeGroupIdx < 0 || captionSession.activeCueIdx < 0 || !captionSession.cueList ||
+      pendingTranslationScopeKey(captionSession.activeGroupIdx) !== scopeKey) {
+    captionSession.pendingIndicatorKey = "";
     return;
   }
-  const pVid = captionSession.cueVideoId;
-  const pEpoch = captionSession.cueEpoch;
-  const pendingSessionToken = captureCaptionSession();
-  const showPending = () => {
-    captionSession.pendingTimer = null;
-    if (!isCaptionSessionCurrent(pendingSessionToken) ||
-        captionSession.pendingIndicatorKey !== scopeKey || pEpoch !== captionSession.cueEpoch || pVid !== captionSession.cueVideoId) {
-      if (captionSession.pendingIndicatorKey === scopeKey) captionSession.pendingIndicatorKey = "";
-      return;
-    }
-    if (captionSession.activeGroupIdx < 0 || captionSession.activeCueIdx < 0 || !captionSession.cueList ||
-        pendingTranslationScopeKey(captionSession.activeGroupIdx) !== scopeKey) {
-      captionSession.pendingIndicatorKey = "";
-      return;
-    }
-    if (captionSession.transCache.has(groupKey(captionSession.activeGroupIdx))) {
-      captionSession.pendingIndicatorKey = "";
-      return;
-    }
-    const source = sourceForDisplayedCue(captionSession.activeCueIdx, captionSession.cueList[captionSession.activeCueIdx]);
-    setTranslation("…", source);
-    // Keep the scope key after firing. Token changes inside this unresolved
-    // batch must neither restart the timer nor disturb the indicator.
-  };
-  if (immediate) showPending();
-  else captionSession.pendingTimer = setTimeout(showPending, PENDING_ELLIPSIS_MS);
+  if (captionSession.transCache.has(groupKey(captionSession.activeGroupIdx))) {
+    captionSession.pendingIndicatorKey = "";
+    return;
+  }
+  const source = sourceForDisplayedCue(
+    captionSession.activeCueIdx, captionSession.cueList[captionSession.activeCueIdx]
+  );
+  setTranslation("…", source, "pending");
 }
 
 function onCues(data) {
@@ -107,8 +80,9 @@ function onCues(data) {
   captionSession.lastDebugCueIdx = -1;
   buildHybridCueGroups(captionSession.cueList);
   if (typeof loadAiTranslationLedger === "function" &&
-      !(typeof manualTranslationSelected === "function" && manualTranslationSelected())) {
-    loadAiTranslationLedger();
+      !(typeof manualTranslationSelected === "function" && manualTranslationSelected()) &&
+      !YTDS_SHARED.isSameLanguage(captionSession.cueSourceLang, settings.targetLang)) {
+    loadAiTranslationLedger({ startupGrace: true });
   }
   emitDebug("cues-loaded", {
     cueCount: captionSession.cueList.length,

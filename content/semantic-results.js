@@ -27,6 +27,11 @@ function queueAiCommitPump(ctx) {
   queueMicrotask(() => {
     if (isCaptionSessionCurrent(token)) {
       pumpAiCommitRegion(ctx.regionIndex, aiKeepUrgentLane(ctx.urgent, ctx.state));
+      if (captionSession.semanticVisibleErrors &&
+          captionSession.semanticVisibleErrors.has(ctx.regionIndex) &&
+          typeof repaintActiveAiTranslation === "function") {
+        repaintActiveAiTranslation();
+      }
     }
   });
 }

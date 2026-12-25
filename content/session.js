@@ -56,7 +56,6 @@ function createCaptionSessionState(initialVideoId) {
     selectedTranslationTrackId: "ai",
     translationCueList: null,
     duplicateCueEvents: 0,
-    pendingTimer: null,
     pendingIndicatorKey: "",
     currentVideoId: String(initialVideoId || ""),
     configNonce: 0,

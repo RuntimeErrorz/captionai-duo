@@ -60,6 +60,8 @@
   "aiStatusKey": { "message": "The API key was rejected. Enter it again." },
   "aiStatusError": { "message": "The AI request failed; see the subtitle error code." },
   "translationError": { "message": "Translation failed [$1]" },
+  "translationErrorRetrying": { "message": "Retrying…" },
+  "translationErrorRetryingCount": { "message": "Retrying ($1/$2)…" },
   "translationErrorProviderFiltered": { "message": "the provider's content filter blocked this passage; another model may translate it" },
   "translationErrorOutputExhausted": { "message": "the model used its whole output limit thinking; turn thinking off in Extra request parameters" },
   "secTokenUsage": { "message": "Token usage" },

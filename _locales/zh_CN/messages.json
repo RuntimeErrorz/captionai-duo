@@ -60,6 +60,8 @@
   "aiStatusKey": { "message": "API Key 无效，请重新填写。" },
   "aiStatusError": { "message": "AI 请求失败，请查看译文中的错误码。" },
   "translationError": { "message": "翻译失败 [$1]" },
+  "translationErrorRetrying": { "message": "正在重试…" },
+  "translationErrorRetryingCount": { "message": "正在重试 ($1/$2)…" },
   "translationErrorProviderFiltered": { "message": "服务商的内容过滤拦截了这段内容，可以换一个模型试试" },
   "translationErrorOutputExhausted": { "message": "模型把输出额度全用在了思考上，请在“请求参数（JSON）”中关闭思考" },
   "secTokenUsage": { "message": "Token 用量" },

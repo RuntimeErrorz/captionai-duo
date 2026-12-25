@@ -280,7 +280,7 @@ function cueTick(event) {
       if (missing) {
         if ((seekJustSettled || playbackRateChanged) &&
             !(typeof aiDisplayErrorFor === "function" && aiDisplayErrorFor(activeGroup))) {
-          armPendingTranslationIndicator(activeGroup, true);
+          armPendingTranslationIndicator(activeGroup);
         }
         // This path includes the current urgent request and replenishes the
         // future runway. Existing request ownership prevents duplicates.
@@ -309,14 +309,22 @@ function cueTick(event) {
       displaySource
     });
   }
+  const awaitingLedger = typeof aiLedgerAwaitingFirstPaint === "function" &&
+    aiLedgerAwaitingFirstPaint() &&
+    !YTDS_SHARED.isSameLanguage(captionSession.cueSourceLang, settings.targetLang) &&
+    !(captionSession.activeGroupIdx >= 0 &&
+      captionSession.transCache.has(groupKey(captionSession.activeGroupIdx)));
+  if (awaitingLedger) {
+    prefetchFrom(idx);
+    return;
+  }
   setOriginal(displaySource);
   // Warm the current semantic region before the renderer promotes it to
   // visible work; starting the urgent request first would leave an already
   // live cold prefetch unable to widen. Simulated, this order beat the
   // render-first one at every playback speed.
   prefetchFrom(idx);
-  renderTranslationForCue(idx, cue, displaySource,
-    captionSession.semanticSeekSettling || eventType === "seeking");
+  renderTranslationForCue(idx, cue, displaySource);
 }
 
 function sourceForDisplayedCue(idx, cue) {
@@ -349,7 +357,7 @@ function aiGroupForCueAt(cueIdx, timeMs) {
   return selected;
 }
 
-function renderTranslationForCue(_idx, cue, displayedSource, immediatePending) {
+function renderTranslationForCue(_idx, cue, displayedSource) {
   const origText = displayedSource || cue.text;
 
   if (YTDS_SHARED.isSameLanguage(captionSession.cueSourceLang, settings.targetLang)) {
@@ -369,10 +377,13 @@ function renderTranslationForCue(_idx, cue, displayedSource, immediatePending) {
     const displayError = aiDisplayErrorFor(captionSession.activeGroupIdx);
     if (displayError) {
       clearPendingTimer();
-      setTranslation(aiTranslationErrorText(displayError), origText, "error");
+      const errorState = typeof aiTranslationErrorState === "function"
+        ? aiTranslationErrorState(displayError)
+        : (displayError.retrying ? "error-retrying" : "error");
+      setTranslation(aiTranslationErrorText(displayError), origText, errorState);
       return;
     }
-    armPendingTranslationIndicator(captionSession.activeGroupIdx, immediatePending);
+    armPendingTranslationIndicator(captionSession.activeGroupIdx);
     return;
   }
   setTranslation("", origText);

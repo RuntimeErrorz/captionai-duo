@@ -12,6 +12,9 @@ const AI_LEDGER_MAX_VIDEOS = 60;
 const AI_LEDGER_MAX_TOTAL_CHARS = 4000000;
 const AI_LEDGER_WRITE_DELAY_MS = 1500;
 const AI_LEDGER_LOAD_TIMEOUT_MS = 1500;
+// Wait briefly for a local ledger hit before painting the first subtitle frame
+// so reopening a cached video renders its translation directly without flashing "…".
+const AI_LEDGER_STARTUP_WAIT_MS = 80;
 
 // One ledger is open at a time on captionSession: the current track's.
 // Commits of a stale track generation are ignored; a pending write of the
@@ -78,6 +81,14 @@ function aiLedgerGroupCached(id) {
 function aiLedgerBlocksRequests() {
   const ledger = aiLedgerCurrent();
   return !!(ledger && ledger.loading && isAiLedgerScopeCurrent(ledger.token));
+}
+
+// True during the short startup grace window of an initial ledger load so the
+// first frame can paint original + cached translation together without flashing "…".
+function aiLedgerAwaitingFirstPaint() {
+  const ledger = aiLedgerCurrent();
+  return !!(ledger && ledger.loading && ledger.startupGrace &&
+    isAiLedgerScopeCurrent(ledger.token));
 }
 
 // A unit as stored: [first, last, sourceHash, translation, chunks], where
@@ -197,7 +208,12 @@ function resetAiTranslationLedger(options) {
     clearTimeout(ledger.loadTimer);
     ledger.loadTimer = null;
   }
+  if (ledger.startupTimer) {
+    clearTimeout(ledger.startupTimer);
+    ledger.startupTimer = null;
+  }
   ledger.loading = false;
+  ledger.startupGrace = false;
   if (options && options.discardPendingWrite) {
     ledger.discarded = true;
     if (ledger.timer) {
@@ -290,20 +306,31 @@ function aiSkipCommittedBlock(regionIndex, state) {
 
 // Open the current track's ledger. Requests wait until it has loaded (or a
 // short timeout passed), then playback continues from whatever is missing.
-function loadAiTranslationLedger() {
+function loadAiTranslationLedger(options) {
   resetAiTranslationLedger();
   const key = aiLedgerStorageKey();
   const token = aiLedgerScopeToken();
   const groups = captionSession.sentGroups ? captionSession.sentGroups.length : 0;
   const store = aiLedgerStore();
   const videoId = String(captionSession.cueVideoId || captionSession.currentVideoId || "");
+  const loading = !!(key && store);
+  const startupGrace = !!(loading && options && options.startupGrace);
   const ledger = {
     key, videoId, token, groups, units: new Map(),
     cacheRevision: 0, discarded: false,
-    loading: !!(key && store), timedOut: false, timer: null, loadTimer: null
+    loading, startupGrace, timedOut: false, timer: null, loadTimer: null, startupTimer: null
   };
   captionSession.ledger = ledger;
   if (!ledger.loading) return Promise.resolve(0);
+  if (ledger.startupGrace) {
+    ledger.startupTimer = setTimeout(() => {
+      ledger.startupTimer = null;
+      if (!ledger.startupGrace) return;
+      ledger.startupGrace = false;
+      if (!isAiLedgerScopeCurrent(token) || aiLedgerCurrent() !== ledger) return;
+      if (typeof repaintActiveAiTranslation === "function") repaintActiveAiTranslation();
+    }, AI_LEDGER_STARTUP_WAIT_MS);
+  }
   store.get({ [AI_CACHE_CLEAR_REVISION_KEY]: null }).then((got) => {
     const state = got && got[AI_CACHE_CLEAR_REVISION_KEY];
     ledger.cacheRevision = Math.max(0, Number(state && state.rev) || 0);
@@ -314,6 +341,12 @@ function loadAiTranslationLedger() {
       clearTimeout(ledger.loadTimer);
       ledger.loadTimer = null;
     }
+    if (ledger.startupTimer) {
+      clearTimeout(ledger.startupTimer);
+      ledger.startupTimer = null;
+    }
+    const hadStartupGrace = ledger.startupGrace;
+    ledger.startupGrace = false;
     if (!ledger.loading) return 0;
     ledger.loading = false;
     if (units === LEDGER_TIMEOUT) ledger.timedOut = true;
@@ -321,7 +354,7 @@ function loadAiTranslationLedger() {
     const hydrated = Array.isArray(units) ? hydrateAiLedgerUnits(units) : [];
     for (const record of hydrated) ledger.units.set(record[0], record);
     emitDebug("semantic-ledger-loaded", { units: hydrated.length, stored: Array.isArray(units) ? units.length : 0 });
-    if (hydrated.length && typeof repaintActiveAiTranslation === "function") {
+    if ((hydrated.length || hadStartupGrace) && typeof repaintActiveAiTranslation === "function") {
       repaintActiveAiTranslation();
     }
     // Requests were held while loading; resume them from the playhead.

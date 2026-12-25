@@ -116,7 +116,6 @@ const SEMANTIC_HARD_PAUSE_MS = 4000; // true discontinuity; semantic units may n
 const SEMANTIC_MIN_DISPLAY_UNIT_MS = 650; // co-display imperceptibly short units from one raw cue
 const AI_COLD_RETRY_DELAYS_MS = Object.freeze([400, 1200, 2500]);
 const AI_RATE_RETRY_LIMIT = 6;
-const PENDING_ELLIPSIS_MS = 400; // show "…" if the active group is still in flight
 
 const INITIAL_CUE_RECOVERY_MS = 7000;
 
@@ -641,7 +640,10 @@ function setTranslation(text, forSource, displayState) {
   if (!ensureOverlay()) return;
   const previous = transEl.textContent;
   transEl.textContent = text || "";
-  transEl.classList.toggle("ytds-translation-error", displayState === "error");
+  transEl.classList.toggle("ytds-translation-pending", displayState === "pending");
+  transEl.classList.toggle("ytds-translation-error",
+    displayState === "error" || displayState === "error-retrying");
+  transEl.classList.toggle("ytds-translation-retrying", displayState === "error-retrying");
   updateEmptyState();
   if (previous !== transEl.textContent) {
     emitDebug("translation-painted", {

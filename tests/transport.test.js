@@ -175,7 +175,6 @@ function loadSemanticCommitHarness(translations, retryAttempt, options = {}) {
       semanticFocusedBatchIndex: -1,
       semanticSeekSettling: false,
       semanticLayoutWidth: 0,
-      pendingTimer: null,
       pendingIndicatorKey: "",
       activeGroupIdx: 10,
       activeCueIdx: 0
@@ -1812,13 +1811,12 @@ test("same-language captions are shown directly without translation requests", (
   });
   harness.context.settings.enabled = true;
   harness.context.AI_MAX_PREFETCH_BATCHES = 0;
-  harness.context.PENDING_ELLIPSIS_MS = 400;
   harness.context.captionSession.activeGroupIdx = 0;
   vm.runInContext(playbackSource, harness.context, { filename: "content/cue-playback.js" });
 
   vm.runInContext("prefetchFrom(0)", harness.context);
   vm.runInContext(
-    "renderTranslationForCue(0, { text: 'same-language source' }, 'same-language source', false)",
+    "renderTranslationForCue(0, { text: 'same-language source' }, 'same-language source')",
     harness.context
   );
 
@@ -1877,7 +1875,7 @@ test("same-group playback watchdog and rate change re-arm accelerated current pr
       semanticExhaustedRegions: new Set(), transCache: new Map(),
       semanticDisplayCache: new Map(), semanticSourceCache: new Map(),
       semanticUnitCache: new Map(), activeCueIdx: 0, activeGroupIdx: 0,
-      semanticSeekSettling: false, pendingTimer: null, pendingIndicatorKey: "",
+      semanticSeekSettling: false, pendingIndicatorKey: "",
       cueVideoId: "video", currentVideoId: "video", cueEpoch: 1,
       semanticFocusGeneration: 0
     },
