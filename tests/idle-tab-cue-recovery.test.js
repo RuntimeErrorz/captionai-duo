@@ -2,14 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-
-const root = path.resolve(__dirname, "..");
-const stateUiSource = fs.readFileSync(path.join(root, "content", "cue-recovery.js"), "utf8");
-const start = stateUiSource.indexOf("function syncCaptions");
-const recoverySource = "const MAX_NO_TRACK_RECOVERY_ATTEMPTS = 8;\nfunction queryCaptionButton(){return document.querySelector('.ytp-subtitles-button');}\nfunction stopCaptionEnableRetries(){if(captionSession.captionEnableTimer){clearTimeout(captionSession.captionEnableTimer);captionSession.captionEnableTimer=null;}}\n" + stateUiSource.slice(start);
+const { loadTsModulesInVm } = require("./helpers");
 
 function createTestHarness(initialVideoId = "") {
   const calls = [];
@@ -56,25 +50,32 @@ function createTestHarness(initialVideoId = "") {
     isCaptionSessionCurrent: () => true
   };
 
-  vm.createContext(context);
-  vm.runInContext(recoverySource, context, { filename: "content/state-ui.js" });
+  loadTsModulesInVm(context, ["content/cue-recovery.ts"]);
 
   return { context, calls, debug, timers };
 }
 
 test("idle tab without videoId does not schedule cue recovery or click captions", () => {
   const harness = createTestHarness("");
-  const { context, calls, debug, timers } = harness;
+  const { context, debug, timers } = harness;
+  let ccClicks = 0;
+  const ccButton = {
+    getAttribute: (name) => (name === "aria-pressed" ? "true" : "false"),
+    click: () => { ccClicks++; }
+  };
+  context.document.querySelector = (sel) => (sel === ".ytp-subtitles-button" ? ccButton : null);
 
   // Attempting recovery when videoId is empty must be a no-op
   context.scheduleCueRecovery();
   assert.equal(timers.size, 0, "No timer should be scheduled when videoId is empty");
   assert.equal(debug.length, 0, "No debug event should be emitted when videoId is empty");
 
-  // Syncing captions when videoId is empty must not call ensureCaptionsOn
+  // Syncing captions when videoId is empty must not enable captions, and restores CC if we enabled it
+  context.captionSession.weEnabledCC = true;
   context.syncCaptions("idle-sync");
-  assert.equal(calls.some(([name]) => name === "ensureCaptionsOn"), false);
-  assert.equal(calls.some(([name]) => name === "restoreCaptionsIfWeEnabled"), true);
+  assert.equal(timers.size, 0, "No enable-retry timer should be scheduled when videoId is empty");
+  assert.equal(context.captionSession.weEnabledCC, false);
+  assert.equal(ccClicks, 1);
 });
 
 test("navigating away from video clears cue recovery timer on fire", () => {

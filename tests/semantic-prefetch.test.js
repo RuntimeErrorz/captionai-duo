@@ -4,13 +4,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 test("aiPrefetchBatchCount is the configured minimum raised by playback speed", () => {
-  const fs = require("node:fs");
-  const path = require("node:path");
   const vm = require("node:vm");
-
-  const playbackSource = fs.readFileSync(
-    path.join(__dirname, "..", "content/cue-playback.js"), "utf8"
-  );
+  const { loadTsModulesInVm } = require("./helpers");
 
   let currentRate = 1;
   const context = {
@@ -18,8 +13,7 @@ test("aiPrefetchBatchCount is the configured minimum raised by playback speed", 
     AI_MAX_PREFETCH_BATCHES: 12,
     getVideo: () => ({ playbackRate: currentRate })
   };
-  vm.createContext(context);
-  vm.runInContext(playbackSource, context, { filename: "content/cue-playback.js" });
+  loadTsModulesInVm(context, ["content/cue-playback.ts"]);
   const count = (rate, configured) => {
     currentRate = rate;
     context.settings.aiPrefetchBatches = configured;

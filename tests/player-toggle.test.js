@@ -2,13 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-
-const source = fs.readFileSync(
-  path.join(__dirname, "..", "content/player-toggle.js"), "utf8"
-);
+const { loadTsModulesInVm } = require("./helpers");
 
 class FakeClassList {
   constructor(value) {
@@ -167,8 +162,7 @@ function buildContext() {
       disconnect() { this.disconnected = true; }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(source, context, { filename: "content/player-toggle.js" });
+  loadTsModulesInVm(context, ["content/player-toggle.ts"]);
   return {
     context,
     body,

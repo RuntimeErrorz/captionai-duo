@@ -1,4 +1,5 @@
 node_modules/
+dist/
 tmp/
 coverage/
 test-results/
@@ -19,3 +20,5 @@ Thumbs.db
 benchmark-results-*.json
 
 e2e-results/
+.agents/
+skills-lock.json

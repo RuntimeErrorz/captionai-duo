@@ -2,13 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-
-const bridgeSource = fs.readFileSync(
-  path.join(__dirname, "..", "content/bridge.js"), "utf8"
-);
+const { loadTsModulesInVm } = require("./helpers");
 
 test("an unavailable cue track schedules network recovery without rendered-caption fallback", () => {
   const calls = [];
@@ -39,8 +34,7 @@ test("an unavailable cue track schedules network recovery without rendered-capti
     forceCaptionReload: (reason) => calls.push(["forceCaptionReload", reason]),
     scheduleCueRecovery: () => calls.push("scheduleCueRecovery")
   };
-  vm.createContext(context);
-  vm.runInContext(bridgeSource, context, { filename: "content/bridge.js" });
+  loadTsModulesInVm(context, ["content/bridge.ts"]);
 
   vm.runInContext(`onNoCues({
     videoId: "abcdefghijk",

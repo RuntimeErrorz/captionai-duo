@@ -2,14 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
-
-const messagesSource = fs.readFileSync(
-  path.resolve(__dirname, "../background/messages.js"), "utf8"
-);
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 function loadRateLimitHarness(errorValue, urgent = false) {
   let listener = null;
@@ -30,8 +24,7 @@ function loadRateLimitHarness(errorValue, urgent = false) {
     acquireAiSlot: () => { throw errorValue; },
     persistAiStatus: (...args) => statuses.push(args)
   };
-  vm.createContext(context);
-  vm.runInContext(messagesSource, context, { filename: "background/messages.js" });
+  loadTsModulesInVm(context, ["background/messages.ts"]);
   listener({
     type: "translateBatch",
     videoId: "video",
@@ -67,8 +60,7 @@ function loadPartialResultHarness(translations, urgent = true, fastPath = false)
     aiTranslateBatch: async () => translations,
     persistAiStatus: (...args) => statuses.push(args)
   };
-  vm.createContext(context);
-  vm.runInContext(messagesSource, context, { filename: "background/messages.js" });
+  loadTsModulesInVm(context, ["background/messages.ts"]);
   listener({
     type: "translateBatch",
     videoId: "video",

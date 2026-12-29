@@ -2,13 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-
-const sessionSource = fs.readFileSync(
-  path.join(__dirname, "..", "content/session.js"), "utf8"
-);
+const { loadTsModulesInVm } = require("./helpers");
 
 test("one session reset revokes every old callback and clears semantic owners", () => {
   const messages = [];
@@ -24,11 +19,9 @@ test("one session reset revokes every old callback and clears semantic owners", 
     extensionContextAlive: () => true,
     sendRuntimeMessage: (message) => messages.push(message),
     resetSemanticCommitTimeline: () => calls.push("reset-timeline"),
-    clearAiSeekSettle: () => calls.push("clear-seek"),
-    clearPendingTimer: () => calls.push("clear-pending")
+    clearAiSeekSettle: () => calls.push("clear-seek")
   };
-  vm.createContext(context);
-  vm.runInContext(sessionSource, context, { filename: "content/session.js" });
+  loadTsModulesInVm(context, ["content/session.ts"]);
   const session = vm.runInContext("captionSession", context);
   Object.assign(session, {
     cueEpoch: 5,
@@ -72,7 +65,7 @@ test("one session reset revokes every old callback and clears semantic owners", 
   assert.equal(messages.length, 1);
   assert.equal(messages[0].type, "cancelAiTranslation");
   assert.equal(messages[0].videoId, "video");
-  assert.deepEqual(calls, ["reset-timeline", "clear-seek", "clear-pending"]);
+  assert.deepEqual(calls, ["reset-timeline", "clear-seek"]);
   for (const cache of [
     session.transCache,
     session.semanticUnitCache,

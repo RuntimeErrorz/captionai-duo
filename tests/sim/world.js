@@ -1,46 +1,56 @@
 "use strict";
 
 // Deterministic world for the real extension runtime: one virtual clock, the
-// real background worker modules and the real content runtime in separate vm
-// contexts, and an asynchronous Chrome transport between them. Only leaf DOM
-// functions (overlay, video lookup, text measuring) are replaced; everything
-// that decides requests, ownership, commits and paints is the shipped code.
+// real background worker bundle and the real content runtime bundle in separate
+// vm contexts, and an asynchronous Chrome transport between them. Only leaf DOM
+// functions (overlay, video lookup, text measuring) are replaced via
+// content/dom-hooks.ts; everything that decides requests, ownership, commits
+// and paints is the shipped TypeScript code.
 
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const esbuild = require("esbuild");
 
 // SIM_ROOT runs the same world on another checkout (e.g. an older release
 // exported with git archive) so a change can be compared seed for seed.
 const root = path.resolve(process.env.SIM_ROOT || path.join(__dirname, "..", ".."));
+
 // SIM_SET="NAME=VALUE,NAME=VALUE" replaces numeric constants of the runtime
-// (`const NAME = 123;`) for parameter sweeps (scripts/sim-fuzz.js --set).
-// A name that matches no constant is an error, so a typo cannot silently
-// sweep nothing.
+// (`const NAME = 123;` or `export const NAME = 123;`) for parameter sweeps
+// (scripts/sim-fuzz.js --set). A name that matches no constant is an error,
+// so a typo cannot silently sweep nothing.
 const SIM_SET = String(process.env.SIM_SET || "").split(",").filter(Boolean).map((pair) => {
   const [name, value] = pair.split("=");
-  if (!/^[A-Z][A-Z0-9_]*$/.test(name) || !Number.isFinite(Number(value))) throw new Error(`bad SIM_SET ${pair}`);
+  if (!/^[A-Z][A-Z0-9_]*$/.test(name) || !Number.isFinite(Number(value))) {
+    throw new Error(`bad SIM_SET ${pair}`);
+  }
   return { name, value: Number(value), used: false };
 });
-const read = (file) => {
-  let text = fs.readFileSync(path.join(root, file), "utf8");
+
+function bundleSimEntry(entryRelPath) {
+  const result = esbuild.buildSync({
+    entryPoints: [path.join(root, entryRelPath)],
+    bundle: true,
+    write: false,
+    format: "iife",
+    target: ["chrome112"],
+    minify: false
+  });
+  let text = result.outputFiles[0].text;
   for (const entry of SIM_SET) {
-    const pattern = new RegExp(`(\\bconst ${entry.name} = )[0-9][0-9_.]*(;)`, "g");
+    const pattern = new RegExp(`(\\b(?:var|const|let) ${entry.name} = )[0-9][0-9_.]*(;)`, "g");
     if (pattern.test(text)) {
       entry.used = true;
       text = text.replace(pattern, `$1${entry.value}$2`);
     }
   }
   return text;
-};
-const manifest = JSON.parse(read("manifest.json"));
+}
 
-const BACKGROUND_FILES = read("background.js").match(/"[^"]+\.js"/g).map((s) => s.slice(1, -1));
-const CONTENT_SCRIPT = manifest.content_scripts.find((entry) => entry.world !== "MAIN");
-// Navigation and page wiring are driven by the simulator; everything else loads.
-const CONTENT_SKIP = new Set(["content/lifecycle.js"]);
-const CONTENT_FILES = CONTENT_SCRIPT.js.filter((file) => !CONTENT_SKIP.has(file));
-const SOURCES = new Map([...BACKGROUND_FILES, ...CONTENT_FILES].map((file) => [file, read(file)]));
+const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
+const BACKGROUND_BUNDLE = bundleSimEntry("background/sim-entry.ts");
+const CONTENT_BUNDLE = bundleSimEntry("content/sim-entry.ts");
 const unusedSet = SIM_SET.filter((entry) => !entry.used).map((entry) => entry.name);
 if (unusedSet.length) throw new Error(`SIM_SET names no runtime constant: ${unusedSet.join(", ")}`);
 
@@ -188,10 +198,14 @@ function jsonClone(value) {
 
 function listenerSet() {
   const listeners = [];
-  return { listeners, addListener: (fn) => listeners.push(fn), removeListener: (fn) => {
-    const index = listeners.indexOf(fn);
-    if (index >= 0) listeners.splice(index, 1);
-  } };
+  return {
+    listeners,
+    addListener: (fn) => listeners.push(fn),
+    removeListener: (fn) => {
+      const index = listeners.indexOf(fn);
+      if (index >= 0) listeners.splice(index, 1);
+    }
+  };
 }
 
 // Math with a seeded random: runtime jitter (retry backoff) stays reproducible.
@@ -217,12 +231,6 @@ function baseGlobals(clock, owner, random) {
     Date: simDateClass(clock),
     ...timerApi(clock, owner)
   };
-}
-
-function loadFiles(context, files) {
-  vm.createContext(context);
-  for (const file of files) vm.runInContext(SOURCES.get(file), context, { filename: file });
-  return context;
 }
 
 class World {
@@ -303,15 +311,13 @@ class World {
     const context = {
       ...baseGlobals(clock, "background", createRandom(this.seed ^ 0x51ed270b)),
       chrome,
-      fetch: (url, init) => world.fetch(url, init),
-      importScripts: () => {}
+      fetch: (url, init) => world.fetch(url, init)
     };
     context.self = context;
     context.globalThis = context;
-    this.background = loadFiles(context, BACKGROUND_FILES);
-    // Read-only view of lexical state for the invariant checker.
-    vm.runInContext("globalThis.__sim = { get aiControllers() { return aiControllers; }, " +
-      "get aiActiveByTab() { return aiActiveByTab; } };", context);
+    vm.createContext(context);
+    vm.runInContext(BACKGROUND_BUNDLE, context, { filename: "background/sim-entry.ts" });
+    this.background = context;
     this.backgroundChrome = chrome;
   }
 
@@ -365,10 +371,8 @@ class World {
     };
     context.window = context;
     context.globalThis = context;
-    // Shared modules first, then the content runtime in manifest order.
-    loadFiles(context, CONTENT_FILES);
-    vm.runInContext("globalThis.__sim = { get session() { return captionSession; }, " +
-      "get settings() { return settings; } };", context);
+    vm.createContext(context);
+    vm.runInContext(CONTENT_BUNDLE, context, { filename: "content/sim-entry.ts" });
     if (hooks) hooks(context, owner);
     this.content = context;
     this.contentChrome = chrome;

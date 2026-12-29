@@ -9,14 +9,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { cuesFromFile } = require("../scripts/lib/e2e-common");
-
-const root = path.resolve(__dirname, "..");
+const { loadTsModulesInVm } = require("./helpers");
 
 function loadExport() {
   const context = { chrome: { runtime: { onMessage: { addListener: () => {} } } }, settings: {}, console };
-  vm.createContext(context);
-  vm.runInContext(fs.readFileSync(path.join(root, "content/export.js"), "utf8"), context,
-    { filename: "content/export.js" });
+  loadTsModulesInVm(context, ["content/export.ts"]);
   return vm.runInContext("buildTimedJson3", context);
 }
 

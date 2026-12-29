@@ -13,13 +13,17 @@
 
 ## 安装
 
-1. 打开 `chrome://extensions`。
-2. 开启“开发者模式”。
-3. 点击“加载已解压的扩展程序”。
-4. 选择包含 `manifest.json` 的项目目录。
+1. 安装开发依赖并构建扩展产物：
+   ```text
+   npm install
+   npm run build
+   ```
+2. 打开 `chrome://extensions`。
+3. 开启“开发者模式”。
+4. 点击“加载已解压的扩展程序”，选择生成的 `dist/` 目录。
 5. 打开带字幕的 YouTube 视频。
 
-需要 Chrome、Edge 或其他 Chromium 浏览器 111 及以上版本。
+需要 Chrome、Edge 或其他 Chromium 浏览器 112 及以上版本。
 
 ## 设置参数
 
@@ -148,21 +152,24 @@ SSE 网络块和模型 token 都可能在任意字节位置断开，因此扩展
 
 ## 开发与检查
 
-项目使用原生 JavaScript 和 CSS，无需构建：
+项目使用严格模式 TypeScript（ES Modules，零运行时依赖）与 esbuild 构建到 `dist/`：
 
 ```text
-npm test
-npm run check
+npm run build       # 生产构建 -> dist/
+npm run build:dev   # 未压缩构建（含 inline sourcemap）
+npm run watch       # 监听改动自动重编
+npm run typecheck   # 严格 tsc --noEmit 类型检查
+npm test            # 单元测试 + 确定性仿真器
+npm run check       # typecheck + build + 架构检查 + 全量测试
 ```
 
-- `inject.js`：捕获播放器实际使用的字幕轨请求。
-- `content/`：按清单顺序加载覆盖层/状态、播放、显示、语义翻译、
-  fallback、导出、桥接和生命周期模块。
-- `background/`：AI 状态、HTTP 传输、翻译管线和消息路由；
-  `background.js` 只负责装配 service worker。
-- `shared/`：默认设置、结构校验和纯函数；`shared.js` 负责组装不可变的
-  跨上下文 API。
-- `popup/` 与 `popup.html/.css/.js`：本地配置方案和设置界面。
+- `inject/`：MAIN 世界字幕轨捕获、目录与播放器会话模块（打包为 `dist/inject.js`）。
+- `content/`：ISOLATED 世界覆盖层/状态、播放、显示、语义翻译、账本、导出、
+  桥接和生命周期模块（打包为 `dist/content.js`）。
+- `background/`：service worker 的 AI 状态、账本写入协调、HTTP 传输、翻译管线
+  和消息路由（打包为 `dist/background.js`）。
+- `shared/`：跨上下文共享的默认设置、结构校验和纯函数（`shared/index.ts`）。
+- `popup/` 与 `popup.html/.css`：本地配置方案和设置界面（打包为 `dist/popup.js`）。
 
 模块边界和自动架构检查参见 [ARCHITECTURE.md](ARCHITECTURE.md)。代理或人工修改
 均遵循 [AGENTS.md](AGENTS.md) 和

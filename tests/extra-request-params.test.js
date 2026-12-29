@@ -2,14 +2,10 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 const shared = loadShared();
-const root = path.resolve(__dirname, "..");
-const stateSource = fs.readFileSync(path.join(root, "background/state.js"), "utf8");
 
 test("extra request profiles are scoped by normalized Base URL and model", () => {
   assert.equal(
@@ -101,11 +97,7 @@ test("background configuration loads the profile for the exact API URL and model
     } }
   };
   vm.createContext(context);
-  vm.runInContext(
-    fs.readFileSync(path.join(root, "background/http.js"), "utf8"),
-    context,
-    { filename: "background/http.js" }
-  );
+  loadTsModulesInVm(context, ["background/http.ts"]);
   const config = await vm.runInContext("getAiConfig()", context);
   assert.equal(config.extraBodyCanonical, '{"enable_thinking":false}');
   assert.equal(config.extraBody.enable_thinking, false);
@@ -138,11 +130,7 @@ test("saving extra parameters stores canonical JSON locally and bumps the sync r
     URL, Date, Math
   };
   vm.createContext(context);
-  vm.runInContext(
-    fs.readFileSync(path.join(root, "popup/ai-profiles.js"), "utf8"),
-    context,
-    { filename: "popup/ai-profiles.js" }
-  );
+  loadTsModulesInVm(context, ["popup/ai-profiles.ts"]);
   const ok = await vm.runInContext(
     'persistCurrentAiExtraBody(\'{"temperature": 0.1, "enable_thinking": false}\')',
     context
@@ -169,8 +157,7 @@ test("response cache identity follows the model-visible prompt, not transport me
       }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(stateSource, context, { filename: "background/state.js" });
+  loadTsModulesInVm(context, ["background/state.ts"]);
   const cacheId = vm.runInContext("aiResponseCacheId", context);
   const config = {
     endpoint: "https://api.deepseek.com/chat/completions",

@@ -138,5 +138,6 @@
   "exportNoTrans": { "message": "The AI translation is not fully cached yet. Play or preload the complete video, then try again." },
   "exportNoCues": { "message": "No downloadable subtitles — play a few seconds so captions load, then try again." },
   "exportNotYoutube": { "message": "Open a YouTube video page to export." },
-  "exportFailed": { "message": "Export failed — refresh the page and try again." }
+  "exportFailed": { "message": "Export failed — refresh the page and try again." },
+  "liveStreamUnsupported": { "message": "YouTube live stream captions are not supported yet." }
 }

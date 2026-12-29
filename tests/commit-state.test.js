@@ -85,10 +85,12 @@ test("content code never assigns lane fields directly", () => {
   const assignment = new RegExp(`\\.(${fields})\\s*(?:[+\\-*/%&|^]?=(?!=)|\\+\\+|--)`);
   const dir = path.join(__dirname, "..", "content");
   const offenders = [];
-  for (const file of fs.readdirSync(dir).filter((name) => name.endsWith(".js"))) {
+  const files = fs.readdirSync(dir).filter((name) => name.endsWith(".ts"));
+  assert.ok(files.length > 0, "expected TypeScript modules under content/");
+  for (const file of files) {
     fs.readFileSync(path.join(dir, file), "utf8").split("\n").forEach((line, index) => {
       if (assignment.test(line)) offenders.push(`${file}:${index + 1}: ${line.trim()}`);
     });
   }
-  assert.deepEqual(offenders, [], "use the YTDS_SHARED.commitState* transitions");
+  assert.deepEqual(offenders, [], "use the commitState* transitions in shared/commit-state.ts");
 });

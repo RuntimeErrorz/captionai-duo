@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared, contentConstants, POPUP_FILES, readSourceFiles } = require("./helpers");
+const { loadShared, contentConstants, POPUP_FILES, readSourceFiles, loadTsModulesInVm } = require("./helpers");
 
 const root = path.resolve(__dirname, "..");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
@@ -82,17 +82,14 @@ function loadBackgroundHarness(initialLocal = {}, initialSession = {}) {
       }
     }
   };
-  vm.createContext(context);
-  for (const file of ["background/state.js", "background/rate-limit.js", "background/messages.js"]) {
-    vm.runInContext(read(file), context, { filename: file });
-  }
+  loadTsModulesInVm(context, ["background/state.ts", "background/rate-limit.ts", "background/messages.ts"]);
   return {
     context,
     local,
     session,
     sendPopupMessage: (msg) => new Promise((resolve, reject) => {
       let replied = false;
-      const ret = messageListener(msg, { id: "ext-id" }, (resp) => {
+      const ret = messageListener(msg, { id: "ext-id", url: "chrome-extension://ext-id/popup.html" }, (resp) => {
         replied = true;
         resolve(resp);
       });
@@ -255,12 +252,11 @@ test("discarding a ledger on cache clear cancels pending and in-flight writes in
     aiTranslationErrorText: () => "error"
   };
   vm.createContext(context);
-  for (const file of [
-    "content/semantic-policy.js", "content/semantic-requests.js", "content/semantic-results.js",
-    "content/semantic-lookahead.js", "content/semantic.js", "content/translation-ledger.js"
-  ]) {
-    vm.runInContext(read(file), context, { filename: file });
-  }
+  loadTsModulesInVm(context, [
+    "content/semantic-policy.ts", "content/semantic-requests.ts", "content/semantic-results.ts",
+    "content/semantic-lookahead.ts", "content/semantic-progress.ts", "content/semantic.ts",
+    "content/translation-ledger.ts"
+  ]);
   vm.runInContext("buildSemanticCommitRegions()", context);
 
   // Case 1: pending debounced write is cancelled on discardPendingWrite.
@@ -337,8 +333,7 @@ test("content storage listener resets caches and re-translates only for matching
     stopCueLoop: () => {},
     stopPlayerToggle: () => {}
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/state-ui.js"), context, { filename: "content/state-ui.js" });
+  loadTsModulesInVm(context, ["content/state-ui.ts"]);
   context.setTranslation = (text) => { if (text === "") clearedTranslations++; };
 
   // Unrelated video clear leaves this video untouched.

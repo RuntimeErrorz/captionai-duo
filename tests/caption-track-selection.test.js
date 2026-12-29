@@ -2,16 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-
-const bridgeSource = fs.readFileSync(
-  path.join(__dirname, "..", "content", "bridge.js"), "utf8"
-);
-const exportSource = fs.readFileSync(
-  path.join(__dirname, "..", "content", "export.js"), "utf8"
-);
+const { loadTsModulesInVm } = require("./helpers");
 
 test("caption-track selection accepts only the current video's listed tracks", () => {
   const configs = [];
@@ -42,8 +34,7 @@ test("caption-track selection accepts only the current video's listed tracks", (
     emitDebug: () => {},
     captionButtonDebugState: () => ({})
   };
-  vm.createContext(context);
-  vm.runInContext(bridgeSource, context);
+  loadTsModulesInVm(context, ["content/bridge.ts"]);
 
   const rejected = vm.runInContext(
     "setCaptionTrackSelection('track:fr:manual:missing')", context
@@ -114,8 +105,7 @@ test("caption-track catalog diagnostics retain labels without proof-bearing URLs
     captionButtonDebugState: () => ({})
   };
   context.window = context;
-  vm.createContext(context);
-  vm.runInContext(bridgeSource, context);
+  loadTsModulesInVm(context, ["content/bridge.ts"]);
   vm.runInContext(`onInjectMessage({
     source: window,
     origin: location.origin,
@@ -165,8 +155,7 @@ test("cue metadata restores the active track after navigation clears the catalog
     captionButtonDebugState: () => ({})
   };
   context.window = context;
-  vm.createContext(context);
-  vm.runInContext(bridgeSource, context);
+  loadTsModulesInVm(context, ["content/bridge.ts"]);
 
   const remembered = vm.runInContext("rememberCaptionTrackFromCue({" +
     "captionTrackId: 'track:en:asr:a.en', sourceLang: 'en', trackKind: 'asr'" +
@@ -192,8 +181,7 @@ test("caption-track queries force a MAIN-world replay only while the content cat
     requestCaptionTrackCatalog: (force) => replayRequests.push(force),
     captionTrackResponse: () => ({ ok: true })
   };
-  vm.createContext(context);
-  vm.runInContext(exportSource, context);
+  loadTsModulesInVm(context, ["content/export.ts"]);
 
   messageHandler({ type: "getCaptionTracks" }, {}, (response) => responses.push(response));
   context.captionSession.availableCaptionTracks = [{ id: "track:en:asr:a.en" }];

@@ -2,11 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-
-const popupSource = fs.readFileSync(path.join(__dirname, "..", "popup.js"), "utf8");
+const { loadTsModulesInVm } = require("./helpers");
 
 function popupContext() {
   const nodes = {
@@ -45,8 +42,7 @@ function popupContext() {
     },
     window: { addEventListener: () => {} }
   };
-  vm.createContext(context);
-  vm.runInContext(popupSource, context, { filename: "popup.js" });
+  loadTsModulesInVm(context, ["popup/index.ts"]);
   context.nodes = nodes;
   return context;
 }

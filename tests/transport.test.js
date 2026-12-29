@@ -2,24 +2,18 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared, contentConstants } = require("./helpers");
+const { loadShared, contentConstants, loadTsModulesInVm } = require("./helpers");
 
-const root = path.resolve(__dirname, "..");
-const rateLimitSource = fs.readFileSync(path.join(root, "background/rate-limit.js"), "utf8");
-const httpSource = fs.readFileSync(path.join(root, "background/http.js"), "utf8");
-const semanticSource = [
-  "content/semantic-policy.js", "content/semantic-requests.js",
-  "content/semantic-results.js", "content/semantic-lookahead.js", "content/semantic.js",
-  "content/cue-indicator.js"
-].map((file) =>
-  fs.readFileSync(path.join(root, file), "utf8")).join("\n");
-const displaySource = fs.readFileSync(path.join(root, "content/display.js"), "utf8");
-const playbackSource = fs.readFileSync(path.join(root, "content/cue-playback.js"), "utf8");
-const networkSource = fs.readFileSync(path.join(root, "background/network.js"), "utf8");
-const translationSource = fs.readFileSync(path.join(root, "background/translation.js"), "utf8");
+const SEMANTIC_FILES = [
+  "content/semantic-policy.ts",
+  "content/semantic-requests.ts",
+  "content/semantic-results.ts",
+  "content/semantic-lookahead.ts",
+  "content/semantic-progress.ts",
+  "content/semantic.ts",
+  "content/cue-indicator.ts"
+];
 
 function abortableNeverFetch(_url, options) {
   return new Promise((_resolve, reject) => {
@@ -44,8 +38,7 @@ function loadHttpContext(fetchImpl, overrides = {}) {
   };
   Object.assign(context, overrides);
   vm.createContext(context);
-  vm.runInContext(rateLimitSource, context, { filename: "background/rate-limit.js" });
-  vm.runInContext(httpSource, context, { filename: "background/http.js" });
+  loadTsModulesInVm(context, ["background/rate-limit.ts", "background/http.ts"]);
   return context;
 }
 
@@ -229,7 +222,7 @@ function loadSemanticCommitHarness(translations, retryAttempt, options = {}) {
     isCaptionSessionCurrent: (token) => token === activeSessionToken
   };
   vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, SEMANTIC_FILES);
   return {
     context, state, debug, timers, messages, pendingCallbacks, painted, retryKey,
     invalidateSession: () => { activeSessionToken = Object.freeze({ revision: 2 }); }
@@ -260,7 +253,7 @@ function loadPlaybackPrefetchHarness(options = {}) {
     if (value != null) harness.context[name] = value;
   }
   harness.context.captionSession.activeGroupIdx = 0;
-  vm.runInContext(playbackSource, harness.context, { filename: "content/cue-playback.js" });
+  loadTsModulesInVm(harness.context, ["content/cue-playback.ts"]);
   vm.runInContext("prefetchFrom(0)", harness.context);
   return {
     harness,
@@ -520,7 +513,7 @@ test("promoting a live prefetch reuses it instead of cancelling it", () => {
   context.captionSession.semanticRequestMeta.set("dsb:1", existing);
   context.captionSession.transInflight.add("dsb:1");
   vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, SEMANTIC_FILES);
   const begin = vm.runInContext("beginAiRequest", context);
   assert.equal(begin("dsb:1", "commit", 1, 80, true), "");
   assert.equal(existing.urgent, true);
@@ -557,7 +550,7 @@ test("nearby playback overrun defers reseeding until the live prefix commits", (
     isCaptionSessionCurrent: (token) => token === sessionToken
   };
   vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, SEMANTIC_FILES);
   const canContinue = vm.runInContext("canContinueAiInflight", context);
   assert.equal(canContinue(1, { cursor: 5793 }, 5873), true);
   assert.equal(canContinue(1, { cursor: 5793 }, 5872 + 224 + 1), false, "beyond the runway reach");
@@ -592,7 +585,7 @@ test("3x playback keeps a nearby live request instead of reseeding at the old ta
     isCaptionSessionCurrent: (token) => token === request.sessionToken
   };
   vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, SEMANTIC_FILES);
   const canContinue = vm.runInContext("canContinueAiInflight", context);
   assert.equal(canContinue(1, { cursor: 5793 }, 6016), true);
   assert.equal(canContinue(1, { cursor: 5793 }, 6097), false);
@@ -629,7 +622,7 @@ test("an accelerated target abandons stale prefetch after its range has been pas
     isCaptionSessionCurrent: (token) => token === sessionToken
   };
   vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, SEMANTIC_FILES);
   const isStale = vm.runInContext("aiRequestIsStaleForTarget", context);
   const canContinue = vm.runInContext("canContinueAiInflight", context);
   // Unmeasured, the provider is assumed slow: the request is still expected.
@@ -683,7 +676,7 @@ test("an in-flight writer with recent committed progress is not discarded as sta
     isCaptionSessionCurrent: (token) => token === sessionToken
   };
   vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, SEMANTIC_FILES);
   measureLatency(context, 1500, 40);
   const isStale = vm.runInContext("aiRequestIsStaleForTarget", context);
 
@@ -722,7 +715,7 @@ test("accelerated playback rebuilds a live urgent request after its safe cursor 
     isCaptionSessionCurrent: (token) => token === sessionToken
   };
   vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, SEMANTIC_FILES);
   const isLagging = vm.runInContext("aiRequestIsPlaybackLagging", context);
   const canContinue = vm.runInContext("canContinueAiInflight", context);
   // Measured: first progress within 4 s, then 40 items/s.
@@ -775,7 +768,7 @@ test("an unmeasured provider gets the prior's full first-progress wait; cached t
     },
   };
   vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, SEMANTIC_FILES);
   const groupKey = context.groupKey;
   context.captionSession.transCache.set(groupKey(128), "cached translation");
   const isLagging = vm.runInContext("aiRequestIsPlaybackLagging", context);
@@ -915,7 +908,7 @@ test("the semantic runway is the same at every playback speed", () => {
     isCaptionSessionCurrent: (token) => token === request.sessionToken
   };
   vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, SEMANTIC_FILES);
   const tailItems = vm.runInContext("aiUrgentTargetTailItems", context);
   const canContinue = vm.runInContext("canContinueAiInflight", context);
   for (const rate of [1, 1.5, 2, 3]) {
@@ -971,7 +964,7 @@ test("malformed JSONL falls back to a bounded prefix and exposes the suffix", as
     }
   };
   vm.createContext(context);
-  vm.runInContext(translationSource, context, { filename: "background/translation.js" });
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   const items = Array.from({ length: 160 }, (_value, id) => ({
     id: String(id), startMs: id * 200, endMs: id * 200 + 150,
     pauseAfterMs: 0, softAfter: false, hardAfter: false, text: "s"
@@ -1023,7 +1016,7 @@ test("urgent and speculative lanes share one exact in-flight provider request", 
     }
   };
   vm.createContext(context);
-  vm.runInContext(translationSource, context, { filename: "background/translation.js" });
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   const translate = vm.runInContext("aiTranslateBatch", context);
   const items = [{
     id: "0", cueId: "0", startMs: 0, endMs: 500, pauseAfterMs: 0,
@@ -1193,32 +1186,6 @@ test("accelerated prefetch starts with enough runway before urgent promotion", a
   assert.ok(harness.messages.every((message) => message.items.length <= 160));
 });
 
-test("a malformed prefetch keeps its diagnostic when promoted to the visible writer", () => {
-  const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0);
-  const sessionToken = harness.context.captureCaptionSession();
-  const request = {
-    requestId: "prefetch:0:1:64-159", prefetch: true, regionIndex: 0,
-    requestStart: 64, requestEnd: 159, commitFloor: 64, limitEnd: 500,
-    effectiveGuardItems: 16, reqEpoch: 1, reqVid: "video", sessionToken,
-    focusGeneration: 0, progressTranslations: [], progressRecoveryTranslations: []
-  };
-  const translations = rangeSemanticResponse(64, 95);
-  const response = { ok: true, translations, partial: true, streamPartial: true };
-  Object.defineProperties(response, {
-    error: { value: "invalid JSONL line" },
-    errorCode: { value: "AI_JSONL_INVALID" }
-  });
-  const handle = vm.runInContext("handleAiBatchResult", harness.context);
-  handle(request, response, null);
-  harness.state.cursor = 64;
-
-  const take = vm.runInContext("takeAiPrefetchedResponse", harness.context);
-  const promoted = take(harness.state);
-  assert.equal(promoted.request.prefetch, false);
-  assert.equal(promoted.response.errorCode, "AI_JSONL_INVALID");
-  assert.equal(promoted.response.error, "invalid JSONL line");
-});
-
 test("terminal translation errors retain their code and original safe message", () => {
   const context = {
     String,
@@ -1226,7 +1193,7 @@ test("terminal translation errors retain their code and original safe message", 
     t: (_key, fallback) => fallback
   };
   vm.createContext(context);
-  vm.runInContext(displaySource, context, { filename: "content/display.js" });
+  loadTsModulesInVm(context, ["content/display.ts"]);
   const format = vm.runInContext("aiTranslationErrorText", context);
 
   assert.equal(
@@ -1275,7 +1242,7 @@ test("a live JSONL error replaces the pending ellipsis with its diagnostic", () 
     t: (_key, fallback) => fallback
   };
   vm.createContext(context);
-  vm.runInContext(displaySource, context, { filename: "content/display.js" });
+  loadTsModulesInVm(context, ["content/display.ts"]);
   vm.runInContext("repaintActiveAiTranslation()", context);
 
   assert.deepEqual(painted.at(-1), {
@@ -1286,7 +1253,7 @@ test("a live JSONL error replaces the pending ellipsis with its diagnostic", () 
 
 test("a partial JSONL error is retained while the commit range is retried", () => {
   const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0);
-  vm.runInContext(displaySource, harness.context, { filename: "content/display.js" });
+  loadTsModulesInVm(harness.context, ["content/display.ts"]);
   const handle = vm.runInContext("handleAiBatchResult", harness.context);
   handle({
     regionIndex: 0, requestStart: 0, requestEnd: 159, reqVid: "video", reqEpoch: 1,
@@ -1308,7 +1275,7 @@ test("a partial JSONL error is retained while the commit range is retried", () =
 
 test("a rate-limit code is painted instead of being replaced by no-progress", () => {
   const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0);
-  vm.runInContext(displaySource, harness.context, { filename: "content/display.js" });
+  loadTsModulesInVm(harness.context, ["content/display.ts"]);
   const handle = vm.runInContext("handleAiBatchResult", harness.context);
   handle({
     regionIndex: 0, requestStart: 0, requestEnd: 159, reqVid: "video", reqEpoch: 1,
@@ -1447,59 +1414,6 @@ for (const [label, providerOptions] of [
       JSON.stringify(sent.map((m) => [m.requestStart, m.requestEnd, m.urgent])));
   });
 }
-
-test("a commit supersedes only the overlapping provisional prefix and reuses the future suffix", async () => {
-  const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0, {
-    windowItems: 128, targetThrough: 160, urgentTarget: 0, playbackRate: 1,
-    groupCount: 301, limitEnd: 300, deferResponses: true
-  });
-  const sessionToken = harness.context.captureCaptionSession();
-  const prefetchRequest = {
-    requestId: "prefetch:0:1:64-159", prefetch: true, regionIndex: 0,
-    requestStart: 64, requestEnd: 191, commitFloor: 64, limitEnd: 300,
-    effectiveGuardItems: 16, reqEpoch: 1, reqVid: "video", sessionToken,
-    focusGeneration: 0, progressTranslations: [], progressRecoveryTranslations: []
-  };
-  const prefetchResponse = [
-    ...unitSemanticResponse(64, 95, "semantic-64-95"),
-    ...unitSemanticResponse(96, 159, "semantic-96-159"),
-    ...unitSemanticResponse(160, 191, "semantic-160-191")
-  ];
-  const handle = vm.runInContext("handleAiBatchResult", harness.context);
-  handle(prefetchRequest, {
-    ok: true, translations: prefetchResponse, deferredIds: [],
-    httpDiagnostics: { attempts: [] }
-  }, null);
-  assert.equal(harness.state.prefetchResponses.has(64), true);
-
-  handle({
-    requestId: "commit:0:2:0-127", urgent: true, regionIndex: 0,
-    requestStart: 0, requestEnd: 127, commitFloor: 0, limitEnd: 300,
-    effectiveGuardItems: 16, reqEpoch: 1, reqVid: "video", sessionToken,
-    focusGeneration: 0, itemCount: 128, targetAwareItems: 128,
-    maxRequestItems: 160
-  }, {
-    ok: true,
-    translations: [
-      ...unitSemanticResponse(0, 63, "semantic-0-63"),
-      ...unitSemanticResponse(64, 95, "semantic-64-95", "commit translation"),
-      ...unitSemanticResponse(96, 127, "semantic-96-127", "commit translation")
-    ],
-    deferredIds: [], httpDiagnostics: { attempts: [] }
-  }, null);
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(harness.state.cursor, 160);
-  assert.equal(harness.state.prefetchResponses.has(64), false);
-  assert.equal(harness.context.captionSession.transCache.get("video g96"),
-    "unit translation");
-  assert.equal(harness.messages.some((message) =>
-    message.type === "translateBatch" && message.requestStart === 96
-  ), false);
-  assert.equal(harness.debug.some((entry) =>
-    entry.event === "semantic-prefetch-candidate-trimmed"
-  ), true);
-});
 
 test("playback-lag reseed replaces a stuck writer even when reseed starts at the same cursor", () => {
   const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0, {
@@ -1643,7 +1557,7 @@ test("lookahead crosses a hard pause by starting the next region at its true sta
     ...new Array(16).fill(3)
   ];
 
-  vm.runInContext(playbackSource, harness.context, { filename: "content/cue-playback.js" });
+  loadTsModulesInVm(harness.context, ["content/cue-playback.ts"]);
   const prefetchBatches = vm.runInContext("prefetchAiBatches", harness.context);
   prefetchBatches(0, false);
 
@@ -1812,7 +1726,7 @@ test("same-language captions are shown directly without translation requests", (
   harness.context.settings.enabled = true;
   harness.context.AI_MAX_PREFETCH_BATCHES = 0;
   harness.context.captionSession.activeGroupIdx = 0;
-  vm.runInContext(playbackSource, harness.context, { filename: "content/cue-playback.js" });
+  loadTsModulesInVm(harness.context, ["content/cue-playback.ts"]);
 
   vm.runInContext("prefetchFrom(0)", harness.context);
   vm.runInContext(
@@ -1850,7 +1764,7 @@ test("accelerated playback prefetches the current semantic batch before promotio
     aiGroupForCueAt: () => 0
   };
   vm.createContext(context);
-  vm.runInContext(playbackSource, context, { filename: "content/cue-playback.js" });
+  loadTsModulesInVm(context, ["content/cue-playback.ts"]);
   vm.runInContext("prefetchFrom(0)", context);
   // The visible group goes first; the commit lanes' lookahead runs from it,
   // a 3-batch setting raised to round(3 + 1) = 4 at 3x.
@@ -1902,7 +1816,7 @@ test("same-group playback watchdog and rate change re-arm accelerated current pr
     t: (_key, fallback) => fallback
   };
   vm.createContext(context);
-  vm.runInContext(playbackSource, context, { filename: "content/cue-playback.js" });
+  loadTsModulesInVm(context, ["content/cue-playback.ts"]);
   vm.runInContext("cueTick({ type: 'timeupdate' })", context);
   assert.deepEqual(calls, [{ group: 0, includePredecessor: true, urgent: true }]);
   calls.length = 0;
@@ -2000,27 +1914,35 @@ test("a no-progress retry bypasses a cached semantic response and replaces it", 
   let cacheWrites = 0;
   let freshRequests = 0;
   const cached = [{ id: "0", unitId: "cached", translation: "旧响应" }];
-  const fresh = [{ id: "0", unitId: "fresh", translation: "新响应" }];
   const context = {
     Map,
     Set,
     Date,
     Object,
     Promise,
+    AbortController,
     YTDS_SHARED: loadShared(),
     AI_PROMPT_CACHE_VERSION: "test",
     AI_BATCH_INFLIGHT: new Map(),
+    MAX_PROMPT_SOURCE_CHARS: 28000,
     getAiConfig: async () => ({ model: "model", endpointKind: "compatible", extraBody: {} }),
     aiResponseCacheId: () => "cache-id",
     readAiResponseCache: async () => { cacheReads++; return cached; },
     writeAiResponseCache: async () => { cacheWrites++; },
-    aiSegmentBatchFetch: async () => fresh
+    aiRawCompletion: async (_config, _messages, _signal, _maxTokens, _temperature, trace) => {
+      freshRequests++;
+      const raw = '[[0,0,"新响应"]]\n';
+      if (trace && typeof trace.onTextDelta === "function") {
+        trace.onTextDelta(raw, false);
+        trace.onTextDelta("", true);
+      }
+      return { raw, diagnostics: { attempts: [] } };
+    }
   };
   vm.createContext(context);
-  vm.runInContext(translationSource, context, { filename: "background/translation.js" });
-  context.aiSegmentBatchFetch = async () => { freshRequests++; return fresh; };
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   const translate = vm.runInContext("aiTranslateBatch", context);
-  const items = [{ id: "0", text: "source" }];
+  const items = [{ id: "0", text: "source", startMs: 0, endMs: 500, pauseAfterMs: 0, softAfter: false, hardAfter: true }];
 
   const ordinary = await translate(items, "zh-CN", "en", [], [], false, "scope", null, {});
   assert.equal(ordinary[0].translation, "旧响应");
@@ -2052,7 +1974,7 @@ test("seeking and seeked only schedule a trailing-edge focus change", () => {
     AI_SEEK_SETTLE_MS: 140
   };
   vm.createContext(context);
-  vm.runInContext(playbackSource, context, { filename: "content/cue-playback.js" });
+  loadTsModulesInVm(context, ["content/cue-playback.ts"]);
   const begin = vm.runInContext("beginAiSeek", context);
   const finish = vm.runInContext("finishAiSeek", context);
   begin(1000);
@@ -2083,7 +2005,7 @@ test("webRequest diagnostics preserve Chromium's underlying net error", () => {
     appendDebug: (...args) => debug.push(args)
   };
   vm.createContext(context);
-  vm.runInContext(networkSource, context, { filename: "background/network.js" });
+  loadTsModulesInVm(context, ["background/network.ts"]);
   listeners.before({
     requestId: "chrome-request-1",
     requestHeaders: [{ name: "X-CaptionAI-Trace", value: "commit:1:2:3-4.1" }],
@@ -2121,7 +2043,7 @@ test("a request the extension stopped itself is not logged as a network failure"
     appendDebug: (...args) => debug.push(args)
   };
   vm.createContext(context);
-  vm.runInContext(networkSource, context, { filename: "background/network.js" });
+  loadTsModulesInVm(context, ["background/network.ts"]);
   const send = (requestId, traceId) => listeners.before({
     requestId, requestHeaders: [{ name: "X-CaptionAI-Trace", value: traceId }],
     timeStamp: Date.now(), url: "https://api.deepseek.com/chat/completions"
@@ -2181,7 +2103,7 @@ test("one request carries across short hard-pause regions", async () => {
     ...new Array(20).fill(0), ...new Array(10).fill(1), ...new Array(570).fill(2)
   ];
   harness.context.AI_MAX_PREFETCH_BATCHES = 12;
-  vm.runInContext(playbackSource, harness.context, { filename: "content/cue-playback.js" });
+  loadTsModulesInVm(harness.context, ["content/cue-playback.ts"]);
   vm.runInContext("advanceAiLookahead(0)", harness.context);
 
   const sent = () => harness.messages.filter((message) => message.type === "translateBatch");

@@ -33,8 +33,9 @@ implementation condition.
    downstream repair heuristics.
 4. Run the focused test after each meaningful behavioral edit. For CSS-only
    changes, run the architecture check and the relevant popup smoke check.
-5. Run `npm run check` for runtime or behavioral changes: syntax, load order,
-   module size, and all regressions.
+5. Run `npm run check` for runtime or behavioral changes: strict TypeScript
+   typecheck, esbuild bundle verification, module size/boundary checks, and
+   all regressions.
 6. Inspect `git diff --check` and the final diff. Explain the root cause, why the
    fix is general, verification evidence, and remaining risk.
 

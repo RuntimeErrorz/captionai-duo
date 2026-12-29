@@ -12,7 +12,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 const { createRandom } = require("./sim/world");
 
 const root = path.resolve(__dirname, "..");
@@ -20,9 +20,7 @@ const shared = loadShared();
 
 function loadObserver() {
   const context = { YTDS_SHARED: shared, console };
-  vm.createContext(context);
-  vm.runInContext(fs.readFileSync(path.join(root, "background/translation.js"), "utf8"), context,
-    { filename: "background/translation.js" });
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   return vm.runInContext("createAiJsonlStreamObserver", context);
 }
 

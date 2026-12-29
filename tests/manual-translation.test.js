@@ -2,15 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-
-const root = path.resolve(__dirname, "..");
-const bridgeSource = fs.readFileSync(path.join(root, "content", "bridge.js"), "utf8");
-const playbackSource = fs.readFileSync(
-  path.join(root, "content", "cue-playback.js"), "utf8"
-);
+const { loadTsModulesInVm } = require("./helpers");
 
 test("a selected caption track renders directly without an AI request", () => {
   const painted = [];
@@ -32,9 +25,7 @@ test("a selected caption track renders directly without an AI request", () => {
     extensionContextAlive: () => true,
     emitDebug: () => {}
   };
-  vm.createContext(context);
-  vm.runInContext(bridgeSource, context, { filename: "content/bridge.js" });
-  vm.runInContext(playbackSource, context, { filename: "content/cue-playback.js" });
+  loadTsModulesInVm(context, ["content/bridge.ts", "content/cue-playback.ts"]);
 
   vm.runInContext("cueTick({ type: 'timeupdate' })", context);
 

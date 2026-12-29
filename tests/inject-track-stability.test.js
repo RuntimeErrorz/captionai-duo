@@ -2,18 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-
-const root = path.resolve(__dirname, "..");
-const injectSource = [
-  fs.readFileSync(path.join(root, "inject/caption-tracks.js"), "utf8"),
-  fs.readFileSync(path.join(root, "inject/track-transport.js"), "utf8"),
-  fs.readFileSync(path.join(root, "inject/translation-track.js"), "utf8"),
-  fs.readFileSync(path.join(root, "inject/network-hooks.js"), "utf8"),
-  fs.readFileSync(path.join(root, "inject.js"), "utf8")
-].join("\n");
+const { MAIN_FILES, loadTsModulesInVm } = require("./helpers");
 
 function json3(text) {
   return JSON.stringify({
@@ -68,7 +58,7 @@ test("auto selection strips stale translation parameters and catalogs an observe
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   context.translatedUrl =
     "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=zh&kind=asr&tlang=en&pot=fresh";
@@ -130,7 +120,7 @@ test("caption catalog requests replay a ready catalog after the content copy is 
   context.postMessage = (message) => posts.push(message);
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
 
   vm.runInContext(
@@ -214,7 +204,7 @@ test("caption catalog exposes every YouTube track without proof-bearing URLs", a
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   await vm.runInContext(
     "messageListener({source: window, origin: location.origin, " +
@@ -246,11 +236,20 @@ test("caption catalog exposes every YouTube track without proof-bearing URLs", a
   assert.equal(cue.cues[0].text, "original captions");
   assert.equal(fetchCalls.some((url) => new URL(url).searchParams.get("lang") === "en"), true);
   assert.equal(posts.filter((entry) => entry.type === "caption-tracks").at(-1).tracks.length, 3);
+  const catalogOnlyContext = vm.createContext({
+    URL,
+    location: context.location,
+    document: context.document,
+    ytInitialPlayerResponse: context.ytInitialPlayerResponse,
+    YTDS_SHARED: context.YTDS_SHARED
+  });
+  catalogOnlyContext.window = catalogOnlyContext;
+  loadTsModulesInVm(catalogOnlyContext, ["inject/caption-tracks.ts"]);
   const observed = vm.runInContext(
-    "window.__ytdsCaptionTrackCatalog.observed(" +
+    "observed(" +
       JSON.stringify("https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en&kind=asr&pot=player-en&potc=1&c=WEB&cver=2.0") +
     ")",
-    context
+    catalogOnlyContext
   );
   assert.equal(observed.track.label, "English (auto-generated)");
 });
@@ -272,9 +271,9 @@ test("caption catalog upgrades a language-code label when a later player respons
   };
   context.window = context;
   vm.createContext(context);
-  vm.runInContext(fs.readFileSync(path.join(root, "inject/caption-tracks.js"), "utf8"), context);
+  loadTsModulesInVm(context, ["inject/caption-tracks.ts"]);
 
-  const first = vm.runInContext("window.__ytdsCaptionTrackCatalog.scan('abcdefghijk')", context);
+  const first = vm.runInContext("scan('abcdefghijk')", context);
   assert.equal(first.tracks[0].label, "en");
 
   context.ytplayer = { config: { args: { player_response: {
@@ -284,7 +283,7 @@ test("caption catalog upgrades a language-code label when a later player respons
     }] } }
   } } } };
   const refreshed = vm.runInContext(
-    "window.__ytdsCaptionTrackCatalog.scan('abcdefghijk')", context
+    "scan('abcdefghijk')", context
   );
   assert.equal(refreshed.tracks[0].label, "English (auto-generated)");
   assert.equal(refreshed.tracks[0].id, first.tracks[0].id);
@@ -344,7 +343,7 @@ test("explicit caption selection fetches the chosen language track", async () =>
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   await vm.runInContext(
     "messageListener({source: window, origin: location.origin, " +
@@ -434,7 +433,7 @@ test("a player track wins when its catalog appears after explicit config", async
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   await vm.runInContext(
     "messageListener({source: window, origin: location.origin, " +
@@ -518,7 +517,7 @@ test("explicit selection asks YouTube for the track before direct fallback", asy
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   await vm.runInContext(
     "messageListener({source: window, origin: location.origin, " +
@@ -602,7 +601,7 @@ test("a player track waits for the delayed native response before fallback", asy
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   await vm.runInContext(
     "messageListener({source: window, origin: location.origin, " +
@@ -677,7 +676,7 @@ test("an empty explicit track retries native selection once for a fresh source",
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   await vm.runInContext(
     "messageListener({source: window, origin: location.origin, " +
@@ -759,7 +758,7 @@ test("manual translation survives an original-track config change", async () => 
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   await vm.runInContext(
     "messageListener({source: window, origin: location.origin, " +
@@ -854,7 +853,7 @@ test("manual translation refreshes its player source after an empty catalog resp
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   await vm.runInContext(
     "messageListener({source: window, origin: location.origin, " +
@@ -924,7 +923,7 @@ test("a rotating URL for the selected track does not restart native switching", 
   context.fetch = () => playerResponse;
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   const trackId = "track:fr:manual:m.fr";
   vm.runInContext(
@@ -995,7 +994,7 @@ test("config waits for a player timedtext response already in flight", async () 
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   context.playerUrl =
     "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en&kind=asr&pot=fresh";
@@ -1061,7 +1060,7 @@ test("an empty extension refetch requests a fresh player caption source", async 
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   context.translatedUrl =
     "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en&kind=asr&tlang=zh&pot=stale";
@@ -1126,7 +1125,7 @@ test("competing timedtext tracks publish only the newest timeline", async () => 
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
 
   const manual = "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en&pot=one";
   const asr = "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en&kind=asr&pot=two";
@@ -1209,7 +1208,7 @@ test("player fetch response is consumed without a duplicate timedtext request", 
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   context.playerUrl =
     "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en&kind=asr&fmt=json3&pot=fresh";
@@ -1310,7 +1309,7 @@ test("empty player URL is quarantined until the player rotates it", async () => 
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   context.staleUrl =
     "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en&kind=asr&fmt=json3&pot=stale";
@@ -1400,7 +1399,7 @@ test("an aborted player request cannot quarantine a source before its valid peer
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   context.playerUrl =
     "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en&kind=asr&fmt=json3&pot=fresh";
@@ -1474,7 +1473,7 @@ test("an empty catalog URL reuses a player session proof for an ASR track", asyn
   };
 
   vm.createContext(context);
-  vm.runInContext(injectSource, context);
+  loadTsModulesInVm(context, MAIN_FILES);
   context.messageListener = listeners.get("message");
   await vm.runInContext(
     "messageListener({source: window, origin: location.origin, " +
@@ -1531,9 +1530,9 @@ test("auto selection prefers video's original audio language over viewer-regiona
   };
   context.window = context;
   vm.createContext(context);
-  vm.runInContext(fs.readFileSync(path.join(root, "inject/caption-tracks.js"), "utf8"), context);
+  loadTsModulesInVm(context, ["inject/caption-tracks.ts"]);
 
-  const catalog = vm.runInContext("window.__ytdsCaptionTrackCatalog.scan('abcdefghijk')", context);
+  const catalog = vm.runInContext("scan('abcdefghijk')", context);
   assert.ok(catalog);
   const preferred = catalog.tracks.find((t) => t.id === catalog.preferredTrackId);
   assert.ok(preferred);
@@ -1575,9 +1574,9 @@ test("auto selection identifies original track in multi-audio videos without dec
   };
   context.window = context;
   vm.createContext(context);
-  vm.runInContext(fs.readFileSync(path.join(root, "inject/caption-tracks.js"), "utf8"), context);
+  loadTsModulesInVm(context, ["inject/caption-tracks.ts"]);
 
-  const catalog = vm.runInContext("window.__ytdsCaptionTrackCatalog.scan('jNESiKXBkn4')", context);
+  const catalog = vm.runInContext("scan('jNESiKXBkn4')", context);
   assert.ok(catalog);
   const preferred = catalog.tracks.find((t) => t.id === catalog.preferredTrackId);
   assert.ok(preferred);

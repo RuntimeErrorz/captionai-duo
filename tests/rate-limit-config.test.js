@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared, contentConstants } = require("./helpers");
+const { loadShared, contentConstants, loadTsModulesInVm } = require("./helpers");
 
 const root = path.resolve(__dirname, "..");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
@@ -45,10 +45,7 @@ function loadBackground(syncSeed = {}, localSeed = {}) {
       }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/state.js"), context, { filename: "background/state.js" });
-  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
-  vm.runInContext(read("background/http.js"), context, { filename: "background/http.js" });
+  loadTsModulesInVm(context, ["background/state.ts", "background/rate-limit.ts", "background/http.ts"]);
   return { context, sync, local };
 }
 
@@ -103,8 +100,7 @@ test("one request policy for every RPM and provider", () => {
       getVideo: () => ({ playbackRate: 1 }),
       ...contentConstants()
     };
-    vm.createContext(context);
-    vm.runInContext(read("content/semantic-policy.js"), context);
+    loadTsModulesInVm(context, ["content/semantic-policy.ts"]);
     return (expr) => vm.runInContext(expr, context);
   };
   const lanes = ["aiConfiguredRequestItems()", "aiMaxRequestItems()", "aiMaxSpeculativeRequests()"];

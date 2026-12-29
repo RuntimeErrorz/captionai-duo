@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared, contentConstants } = require("./helpers");
+const { loadShared, contentConstants, MAIN_FILES, loadTsModulesInVm } = require("./helpers");
 
 const root = path.resolve(__dirname, "..");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
@@ -182,9 +182,7 @@ test("connect timeout marks trace stopped so net::ERR_ABORTED does not shadow AI
     aiNetworkFailureForTrace: () => ({ error: "net::ERR_ABORTED" }),
     recordAiTokenUsage: async () => null
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
-  vm.runInContext(read("background/http.js"), context, { filename: "background/http.js" });
+  loadTsModulesInVm(context, ["background/rate-limit.ts", "background/http.ts"]);
   const config = {
     endpoint: "https://api.example.test/v1/chat/completions",
     baseUrl: "https://api.example.test/v1",
@@ -212,8 +210,7 @@ test("waitForAiRequestSlot rejects pre-aborted signals when unlimited and honors
     YTDS_SHARED: shared,
     aiControllers: new Map()
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
+  loadTsModulesInVm(context, ["background/rate-limit.ts"]);
   const waitSlot = vm.runInContext("waitForAiRequestSlot", context);
 
   const alreadyAborted = new AbortController();
@@ -252,8 +249,7 @@ test("cancelAiForSender with null/empty cutoff cancels all requests and tabs.onR
     aiControllers: new Map(),
     chrome: { tabs: { onRemoved: { addListener: (fn) => { removedListener = fn; } } } }
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
+  loadTsModulesInVm(context, ["background/rate-limit.ts"]);
   const register = vm.runInContext("registerAiController", context);
   const cancel = vm.runInContext("cancelAiForSender", context);
 
@@ -303,8 +299,7 @@ test("AI_BATCH_INFLIGHT isolates per-subscriber cancellation and fans out progre
       });
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/translation.js"), context, { filename: "background/translation.js" });
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   const translate = vm.runInContext("aiTranslateBatch", context);
   const items = [{ id: "0", cueId: "0", text: "Hello", startMs: 0, endMs: 500, hardAfter: true }];
 
@@ -365,8 +360,7 @@ test("marker-only leading JSONL stream falls back instead of returning empty suc
       };
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/translation.js"), context, { filename: "background/translation.js" });
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   const translate = vm.runInContext("aiTranslateBatch", context);
   const items = [
     { id: "0", cueId: "0", text: "[Music]", startMs: 0, endMs: 300, hardAfter: false },
@@ -397,8 +391,7 @@ test("popup-only message handlers reject senders coming from content tabs", asyn
     currentAiTokenUsage: async () => ({}),
     resetAiTokenUsage: async () => ({})
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/messages.js"), context, { filename: "background/messages.js" });
+  loadTsModulesInVm(context, ["background/messages.ts"]);
 
   for (const type of [
     "getDebugLogs", "clearDebugLogs", "clearTranslationCache",
@@ -432,8 +425,7 @@ test("debug log storage retains rotated secrets in redaction set", async () => {
       }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/state.js"), context, { filename: "background/state.js" });
+  loadTsModulesInVm(context, ["background/state.ts"]);
   await vm.runInContext("debugHydrated", context);
 
   storedLocal = { aiApiKeys: { deepseek: "sk-newsecret0987654321" } };
@@ -497,9 +489,7 @@ test("ledger hydration survives startCueLoop and seek token rotations and repain
     clearPendingTimer: () => {},
     resetSemanticCommitTimeline: () => {}
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/session.js"), context, { filename: "content/session.js" });
-  vm.runInContext(read("content/translation-ledger.js"), context, { filename: "content/translation-ledger.js" });
+  loadTsModulesInVm(context, ["content/session.ts", "content/translation-ledger.ts"]);
   context.captionSession = vm.runInContext("captionSession", context);
 
   const session = context.captionSession;
@@ -551,8 +541,7 @@ test("aiSkipCommittedBlock clamps limitEnd before a later cached block even when
   for (let id = 40; id <= 59; id++) context.captionSession.transCache.set(`v g${id}`, "cached");
   const state = shared.commitStateCreate({ start: 0, end: 99 }, 64);
   context.captionSession.semanticCommitStateByRegion.set(0, state);
-  vm.createContext(context);
-  vm.runInContext(read("content/translation-ledger.js"), context, { filename: "content/translation-ledger.js" });
+  loadTsModulesInVm(context, ["content/translation-ledger.ts"]);
   vm.runInContext("aiSkipCommittedBlock(0, captionSession.semanticCommitStateByRegion.get(0))", context);
 
   assert.equal(state.cursor, 0);
@@ -569,12 +558,14 @@ test("aiResponseWithBufferedProgress never resurrects rewound units or masks tra
       transCache: new Map()
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/semantic-policy.js"), context, { filename: "content/semantic-policy.js" });
-  vm.runInContext(read("content/semantic-requests.js"), context, { filename: "content/semantic-requests.js" });
-  vm.runInContext(read("content/semantic-results.js"), context, { filename: "content/semantic-results.js" });
-  vm.runInContext(read("content/semantic-lookahead.js"), context, { filename: "content/semantic-lookahead.js" });
-  vm.runInContext(read("content/semantic.js"), context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, [
+    "content/semantic-policy.ts",
+    "content/semantic-requests.ts",
+    "content/semantic-results.ts",
+    "content/semantic-lookahead.ts",
+    "content/semantic-progress.ts",
+    "content/semantic.ts"
+  ]);
   const merge = vm.runInContext("aiResponseWithBufferedProgress", context);
 
   const req = {
@@ -625,8 +616,7 @@ test("fullyCachedAiCues builds multi-unit export rows from sentGroups", () => {
       ])
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/export.js"), context, { filename: "content/export.js" });
+  loadTsModulesInVm(context, ["content/export.ts"]);
   const exported = vm.runInContext("fullyCachedAiCues()", context);
   assert.equal(exported.length, 2);
   assert.equal(exported[0].text, "Hello world.");
@@ -658,9 +648,8 @@ test("inject caption-tracks guards missing audioTrack and rejects third-party or
     }
   };
   context.window = context;
-  vm.createContext(context);
-  vm.runInContext(read("inject/caption-tracks.js"), context, { filename: "inject/caption-tracks.js" });
-  const catalog = vm.runInContext("window.__ytdsCaptionTrackCatalog.scan('abcdefghijk')", context);
+  loadTsModulesInVm(context, ["inject/caption-tracks.ts"]);
+  const catalog = vm.runInContext("scan('abcdefghijk')", context);
   assert.equal(catalog.tracks.length, 1, "third-party timedtext URL must be rejected");
   assert.equal(catalog.tracks[0].languageCode, "en");
 });
@@ -673,9 +662,7 @@ test("inject track-transport decodes entities without DOMParser and ignores HTML
     fetch: async () => { fetched = true; return { ok: true, status: 200, text: async () => "{}" }; }
   };
   context.window = context;
-  vm.createContext(context);
-  vm.runInContext(read("inject/track-transport.js"), context, { filename: "inject/track-transport.js" });
-  const transport = context.window.__ytdsCaptionTrackTransport;
+  const transport = loadTsModulesInVm(context, ["inject/track-transport.ts"]);
 
   assert.deepEqual(
     Array.from(transport.parseCaptionResponse("<html><body><p>Access Denied</p></body></html>")),
@@ -718,10 +705,7 @@ test("inject.js arms the 6s nocues watchdog when no timedtext URL was seen yet a
   context.postMessage = (msg) => posts.push(msg);
   context.fetch = async () => ({ ok: true, status: 200, headers: { get: () => "" }, text: async () => "", clone: () => ({ text: async () => "" }) });
 
-  vm.createContext(context);
-  for (const file of ["inject/caption-tracks.js", "inject/track-transport.js", "inject/translation-track.js", "inject/network-hooks.js", "inject.js"]) {
-    vm.runInContext(read(file), context, { filename: file });
-  }
+  loadTsModulesInVm(context, MAIN_FILES);
   context.onMessage = listeners.get("message");
   vm.runInContext(`onMessage({
     source: window,
@@ -765,8 +749,7 @@ test("popup aiBaseUrl rejects invalid URLs without writing to sync or wiping pro
     updateActiveAiConfigProfile: async (patch) => profileUpdates.push(patch),
     chrome: { permissions: { contains: async () => true } }
   };
-  vm.createContext(context);
-  vm.runInContext(read("popup/ai-controls.js"), context, { filename: "popup/ai-controls.js" });
+  loadTsModulesInVm(context, ["popup/ai-controls.ts"]);
   vm.runInContext("wireAiConnectionControls()", context);
 
   await listeners.get("base:change")({ target: baseInput });
@@ -795,9 +778,7 @@ test("popup config restore writes local storage before sync storage and rejects 
     t: (_k, fallback) => fallback,
     TextEncoder, URL, Date, Math, Set
   };
-  vm.createContext(context);
-  vm.runInContext(read("popup/ai-profiles.js"), context, { filename: "popup/ai-profiles.js" });
-  vm.runInContext(read("popup/config-transfer.js"), context, { filename: "popup/config-transfer.js" });
+  loadTsModulesInVm(context, ["popup/ai-profiles.ts", "popup/config-transfer.ts"]);
 
   assert.equal(vm.runInContext('configFiniteNumber("", 24, 12, 48)', context), 24);
   assert.equal(vm.runInContext("configFiniteNumber(null, 24, 12, 48)", context), 24);
@@ -844,8 +825,7 @@ test("initializeAiConfigProfiles names default profiles from state.aiBaseUrl", a
     crypto: { randomUUID: () => "id-1" },
     URL, Date, Math
   };
-  vm.createContext(context);
-  vm.runInContext(read("popup/ai-profiles.js"), context, { filename: "popup/ai-profiles.js" });
+  loadTsModulesInVm(context, ["popup/ai-profiles.ts"]);
   await vm.runInContext("initializeAiConfigProfiles()", context);
   assert.equal(savedStore.profiles[0].name, "Gemini");
 });

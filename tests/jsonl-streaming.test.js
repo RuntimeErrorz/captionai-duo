@@ -5,18 +5,13 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 const shared = loadShared();
 
 function loadJsonlStreamObserver() {
   const context = { YTDS_SHARED: shared };
-  vm.createContext(context);
-  vm.runInContext(
-    fs.readFileSync(path.resolve(__dirname, "../background/translation.js"), "utf8"),
-    context,
-    { filename: "background/translation.js" }
-  );
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   return vm.runInContext("createAiJsonlStreamObserver", context);
 }
 

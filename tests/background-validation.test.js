@@ -1,16 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
-
-const stateSource = fs.readFileSync(
-  path.resolve(__dirname, "../background/state.js"), "utf8"
-);
-const translationSource = fs.readFileSync(
-  path.resolve(__dirname, "../background/translation.js"), "utf8"
-);
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 function loadBackgroundStateContext() {
   const storage = {
@@ -40,8 +31,7 @@ function loadBackgroundStateContext() {
       }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(stateSource, context, { filename: "background/state.js" });
+  loadTsModulesInVm(context, ["background/state.ts"]);
   return context;
 }
 
@@ -110,7 +100,7 @@ test("all segmentation lanes use compact alignment ranges", async () => {
     }
   };
   vm.createContext(context);
-  vm.runInContext(translationSource, context, { filename: "background/translation.js" });
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   const fetch = vm.runInContext("aiSegmentBatchFetch", context);
   const items = [{
     id: "500", cueId: "cue-500", text: "source", startMs: 0, endMs: 500,
@@ -172,7 +162,7 @@ test("detailed semantic diagnostics retain the raw JSONL response", async () => 
     }
   };
   vm.createContext(context);
-  vm.runInContext(translationSource, context, { filename: "background/translation.js" });
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   const fetch = vm.runInContext("aiSegmentBatchFetch", context);
   const result = await fetch([{
     id: "0", cueId: "cue-0", text: "source", startMs: 0, endMs: 500,
@@ -216,7 +206,7 @@ test("a cancelled partial JSONL stream remains a cancellation, not a partial res
     }
   };
   vm.createContext(context);
-  vm.runInContext(translationSource, context, { filename: "background/translation.js" });
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   const fetch = vm.runInContext("aiSegmentBatchFetch", context);
   const items = [{
     id: "0", cueId: "0", text: "source", startMs: 0, endMs: 500,
@@ -258,7 +248,7 @@ test("a transport failure after malformed JSONL keeps the JSONL diagnostic code"
     }
   };
   vm.createContext(context);
-  vm.runInContext(translationSource, context, { filename: "background/translation.js" });
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   const fetch = vm.runInContext("aiSegmentBatchFetch", context);
   const items = [
     { id: "0", cueId: "0", text: "first", startMs: 0, endMs: 500, hardAfter: false },

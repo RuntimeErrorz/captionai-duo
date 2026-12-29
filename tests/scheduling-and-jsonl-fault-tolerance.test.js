@@ -2,34 +2,27 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared, contentConstants } = require("./helpers");
+const { loadShared, contentConstants, loadTsModulesInVm } = require("./helpers");
 
-const root = path.resolve(__dirname, "..");
 const shared = loadShared();
 
-const semanticSource = [
-  "content/semantic-policy.js",
-  "content/semantic-requests.js",
-  "content/semantic-results.js",
-  "content/semantic-lookahead.js",
-  "content/semantic.js",
-  "content/cue-indicator.js"
-].map((file) => fs.readFileSync(path.join(root, file), "utf8")).join("\n");
+const SEMANTIC_FILES = [
+  "content/semantic-policy.ts",
+  "content/semantic-requests.ts",
+  "content/semantic-results.ts",
+  "content/semantic-lookahead.ts",
+  "content/semantic-progress.ts",
+  "content/semantic.ts",
+  "content/cue-indicator.ts"
+];
 
 function loadJsonlStreamObserver() {
   const context = {
     YTDS_SHARED: shared,
     console
   };
-  vm.createContext(context);
-  vm.runInContext(
-    fs.readFileSync(path.join(root, "background/translation.js"), "utf8"),
-    context,
-    { filename: "background/translation.js" }
-  );
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   return vm.runInContext("createAiJsonlStreamObserver", context);
 }
 
@@ -145,8 +138,7 @@ function loadHarness(options = {}) {
     captureCaptionSession: () => sessionToken,
     isCaptionSessionCurrent: () => true
   };
-  vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, SEMANTIC_FILES);
   return { context, state, messages, pendingCallbacks, getTimerCallback: () => timerCallback };
 }
 

@@ -6,12 +6,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
-
-const root = path.resolve(__dirname, "..");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 function loadDisplay() {
   const context = {
@@ -21,8 +17,7 @@ function loadDisplay() {
       semanticExhaustedRegions: new Map(), semanticVisibleErrors: new Map()
     }
   };
-  vm.createContext(context);
-  vm.runInContext(fs.readFileSync(path.join(root, "content/display.js"), "utf8"), context, { filename: "content/display.js" });
+  loadTsModulesInVm(context, ["content/display.ts"]);
   return context;
 }
 

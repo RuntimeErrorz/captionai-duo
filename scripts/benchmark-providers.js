@@ -23,7 +23,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
-const { loadShared, contentConstants } = require(path.join(root, "tests/helpers.js"));
+const { loadShared, contentConstants, loadTsModulesInVm } = require(path.join(root, "tests/helpers.js"));
 const { median } = require("./lib/e2e-common");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
 const RUNTIME_RUNWAY = contentConstants().SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS || 32;
@@ -56,7 +56,7 @@ const shared = loadShared();
 // the system prompt as the "appended" variant, so a wording can be measured
 // against the shipped one before it is adopted.
 function translationSource(variant) {
-  let source = read("background/translation.js");
+  let source = read("background/translation.ts");
   if (variant === "appended") {
     const text = String(args.promptAppend || "");
     const fullEnd = source.indexOf("`;", source.indexOf("const FULL_SEGMENT_SYSTEM_PROMPT"));
@@ -210,12 +210,15 @@ function createRuntime(variant, profile) {
       storage: { sync, local, session: storageArea(), onChanged: { addListener: () => {} } }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/state.js"), context, { filename: "background/state.js" });
-  vm.runInContext(read("background/network.js"), context, { filename: "background/network.js" });
-  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
-  vm.runInContext(read("background/http.js"), context, { filename: "background/http.js" });
-  vm.runInContext(translationSource(variant), context, { filename: "background/translation.js" });
+  loadTsModulesInVm(context, [
+    "background/state.ts",
+    "background/network.ts",
+    "background/rate-limit.ts",
+    "background/http.ts",
+    "background/translation.ts"
+  ], {
+    sources: { "background/translation.ts": translationSource(variant) }
+  });
   context.appendDebug = (scope, event, data) => events.push({ t: Date.now(), event, data });
   context.recordAiTokenUsage = async (raw) => { usage = shared.normalizeAiTokenUsage(raw); return usage; };
   return { context, events, takeUsage: () => { const value = usage; usage = null; return value; } };

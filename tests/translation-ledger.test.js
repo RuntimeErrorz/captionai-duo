@@ -2,16 +2,14 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared, contentConstants } = require("./helpers");
+const { loadShared, contentConstants, loadTsModulesInVm } = require("./helpers");
 
 const shared = loadShared();
-const root = path.resolve(__dirname, "..");
 const CONTENT = [
-  "content/semantic-policy.js", "content/semantic-requests.js", "content/semantic-results.js",
-  "content/semantic-lookahead.js", "content/semantic.js", "content/translation-ledger.js"
+  "content/semantic-policy.ts", "content/semantic-requests.ts", "content/semantic-results.ts",
+  "content/semantic-lookahead.ts", "content/semantic-progress.ts", "content/semantic.ts",
+  "content/translation-ledger.ts"
 ];
 
 function memoryStorage() {
@@ -85,9 +83,7 @@ function createRuntime(storage, overrides = {}) {
     sourceForDisplayedCue: () => "", aiTranslationErrorText: () => "error"
   };
   vm.createContext(context);
-  for (const file of CONTENT) {
-    vm.runInContext(fs.readFileSync(path.join(root, file), "utf8"), context, { filename: file });
-  }
+  loadTsModulesInVm(context, CONTENT);
   vm.runInContext("buildSemanticCommitRegions()", context);
   return { context, sent, timers, session: context.captionSession };
 }

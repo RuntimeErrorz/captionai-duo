@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared, readSourceFiles } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 const root = path.resolve(__dirname, "..");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
@@ -225,9 +225,7 @@ test("background aiRawCompletion awaits async recordAiTokenUsage and readSseResp
       permissions: { contains: async () => true }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
-  vm.runInContext(read("background/http.js"), context, { filename: "background/http.js" });
+  loadTsModulesInVm(context, ["background/rate-limit.ts", "background/http.ts"]);
 
   const aiRawCompletion = vm.runInContext("aiRawCompletion", context);
   await aiRawCompletion({
@@ -273,8 +271,7 @@ test("background stream observer restores accepted units when mid-unit overlap r
     YTDS_SHARED: shared,
     appendDebug: () => {}
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/translation.js"), context, { filename: "background/translation.js" });
+  loadTsModulesInVm(context, ["background/translation.ts"]);
   const createObserver = vm.runInContext("createAiJsonlStreamObserver", context);
   const items = Array.from({ length: 6 }, (_, i) => ({
     id: String(i), text: `word${i}`, startMs: i * 300, endMs: (i + 1) * 300, pauseAfterMs: 0
@@ -300,9 +297,7 @@ test("background network trace IDs are unique across repeated attempts and clean
       webRequest: { onBeforeSendHeaders: { addListener: () => {} }, onErrorOccurred: { addListener: () => {} }, onCompleted: { addListener: () => {} } }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/state.js"), context, { filename: "background/state.js" });
-  vm.runInContext(read("background/network.js"), context, { filename: "background/network.js" });
+  loadTsModulesInVm(context, ["background/state.ts", "background/network.ts"]);
 
   const traceId = vm.runInContext("aiNetworkAttemptTraceId", context);
   assert.notEqual(traceId("commit:0:1:0-95", 1), traceId("commit:0:1:0-95", 1));
@@ -340,9 +335,8 @@ test("inject preferredRawTrackIndex does not coerce null index to 0 and preserve
     URL, Map, Set, Array, Object, Number, String, Math,
     YTDS_SHARED: shared
   };
-  vm.createContext(context);
-  vm.runInContext(read("inject/caption-tracks.js"), context, { filename: "inject/caption-tracks.js" });
-  const catalog = win.__ytdsCaptionTrackCatalog.scan("testVideo12");
+  const catalogMod = loadTsModulesInVm(context, ["inject/caption-tracks.ts"]);
+  const catalog = catalogMod.scan("testVideo12");
   assert.equal(catalog.tracks.length, 2);
   const preferred = catalog.tracks.find((t) => t.id === catalog.preferredTrackId);
   assert.equal(preferred.languageCode, "en-US");
@@ -357,9 +351,7 @@ test("inject track-transport handles empty json XHR, null-prototype entities, an
     URL, AbortController, TextDecoder, Uint8Array, setTimeout, clearTimeout,
     YTDS_SHARED: shared
   };
-  vm.createContext(context);
-  vm.runInContext(read("inject/track-transport.js"), context, { filename: "inject/track-transport.js" });
-  const transport = win.__ytdsCaptionTrackTransport;
+  const transport = loadTsModulesInVm(context, ["inject/track-transport.ts"]);
 
   assert.equal(await transport.xhrResponseText({ responseType: "json", response: null }), "");
   const xml = transport.parseCaptionResponse('<transcript><text start="1" dur="2">&constructor; &amp; ok</text></transcript>');
@@ -411,14 +403,16 @@ test("content cueTrackFingerprint ignores targetLang, ledger merges on load time
     measureDisplayText: (t) => String(t).length * 8,
     t: (_k, fb) => fb
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/session.js"), context, { filename: "content/session.js" });
-  vm.runInContext(read("content/display.js"), context, { filename: "content/display.js" });
-  vm.runInContext(read("content/semantic-policy.js"), context, { filename: "content/semantic-policy.js" });
-  vm.runInContext(read("content/semantic-requests.js"), context, { filename: "content/semantic-requests.js" });
-  vm.runInContext(read("content/semantic-lookahead.js"), context, { filename: "content/semantic-lookahead.js" });
-  vm.runInContext(read("content/semantic.js"), context, { filename: "content/semantic.js" });
-  vm.runInContext(read("content/translation-ledger.js"), context, { filename: "content/translation-ledger.js" });
+  loadTsModulesInVm(context, [
+    "content/session.ts",
+    "content/display.ts",
+    "content/semantic-policy.ts",
+    "content/semantic-requests.ts",
+    "content/semantic-lookahead.ts",
+    "content/semantic-progress.ts",
+    "content/semantic.ts",
+    "content/translation-ledger.ts"
+  ]);
 
   const cues = [{ start: 0, dur: 1000, text: "Hello world" }];
   const fpZh = vm.runInContext("cueTrackFingerprint", context)("vid1", "asr", "en", "auto", cues);
@@ -477,10 +471,12 @@ test("content aiResponseWithBufferedProgress does not strip straddling unit memb
     sendRuntimeMessage: () => {},
     groupKey: (id) => `v g${id}`
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/semantic-policy.js"), context, { filename: "content/semantic-policy.js" });
-  vm.runInContext(read("content/semantic-requests.js"), context, { filename: "content/semantic-requests.js" });
-  vm.runInContext(read("content/semantic.js"), context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, [
+    "content/semantic-policy.ts",
+    "content/semantic-requests.ts",
+    "content/semantic-progress.ts",
+    "content/semantic.ts"
+  ]);
 
   const fn = vm.runInContext("aiResponseWithBufferedProgress", context);
   // Unit spans 9..12 while cursor is 10: must NOT promote failed response to ok:true.
@@ -506,16 +502,22 @@ test("content export supports manual translation tracks for bi and trans SRT", a
       transCache: new Map(),
       sentGroups: null
     },
-    document: { title: "Demo - YouTube", querySelector: () => null },
+    document: {
+      title: "Demo - YouTube",
+      querySelector: () => null,
+      createElement: () => ({ style: {}, click() {}, remove() {} }),
+      body: { appendChild(el) { downloaded = { filename: el.download, text: lastBlobText }; } }
+    },
+    URL: { createObjectURL: () => "blob:test", revokeObjectURL: () => {} },
+    Blob: class { constructor(parts) { lastBlobText = parts.join(""); } },
+    setTimeout: () => 1,
     chrome: { runtime: { onMessage: { addListener: () => {} } } },
     manualTranslationSelected: () => true,
     manualTranslationTextAt: (t) => (t >= 0 && t <= 2000 ? "你好世界" : ""),
-    triggerBlobDownload: (text, _mime, filename) => { downloaded = { text, filename }; return true; },
     mergeCueTexts: (parts) => parts.map((p) => p.text).join(" ")
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/export.js"), context, { filename: "content/export.js" });
-  context.triggerDownload = (text, filename) => { downloaded = { text, filename }; return true; };
+  let lastBlobText = "";
+  loadTsModulesInVm(context, ["content/export.ts"]);
   const handleExport = vm.runInContext("handleExport", context);
 
   const bi = await handleExport("bi");
@@ -541,8 +543,7 @@ test("popup profile normalization rejects whitespace-only model, config-transfer
     t: (_k, fb) => fb,
     URL, Date, Math, Set, TextEncoder, structuredClone
   });
-  vm.runInContext(read("popup/ai-profiles.js"), context, { filename: "popup/ai-profiles.js" });
-  vm.runInContext(read("popup/config-transfer.js"), context, { filename: "popup/config-transfer.js" });
+  loadTsModulesInVm(context, ["popup/ai-profiles.ts", "popup/config-transfer.ts"]);
 
   const normProfile = vm.runInContext("normalizeAiConfigProfile", context);
   assert.equal(normProfile({ model: "   " }, 0).model, shared.AI_DEFAULT_MODEL);

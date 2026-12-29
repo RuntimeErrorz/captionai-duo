@@ -6,22 +6,19 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
-const root = path.resolve(__dirname, "..");
-const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
-const contentSource = [
-  "content/session.js",
-  "content/semantic-policy.js",
-  "content/semantic-requests.js",
-  "content/semantic-results.js",
-  "content/semantic-lookahead.js",
-  "content/semantic.js",
-  "content/cue-playback.js"
-].map(read).join("\n");
+const CONTENT_RUNTIME_FILES = [
+  "content/session.ts",
+  "content/semantic-policy.ts",
+  "content/semantic-requests.ts",
+  "content/semantic-results.ts",
+  "content/semantic-lookahead.ts",
+  "content/semantic-progress.ts",
+  "content/semantic.ts",
+  "content/cue-playback.ts"
+];
 
 const GROUPS = 1200;
 const BATCH = 32;
@@ -46,8 +43,7 @@ function loadContent() {
     cacheAiDisplayNeighborhood: () => {},
     semanticDisplayWidth: () => 1000
   };
-  vm.createContext(context);
-  vm.runInContext(contentSource, context, { filename: "content-runtime.js" });
+  loadTsModulesInVm(context, CONTENT_RUNTIME_FILES);
   const session = vm.runInContext("captionSession", context);
   const groups = Array.from({ length: GROUPS }, (_v, id) => ({
     startIdx: id, endIdx: id, text: `w${id}`, start: id * 100, end: id * 100 + 100
@@ -179,9 +175,7 @@ test("the worker keeps only the named requests when cancelling an older focus", 
     AI_STREAM_COMPLETION_GRACE_MS: 750,
     aiControllers: new Map()
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
-  vm.runInContext(read("background/http.js"), context, { filename: "background/http.js" });
+  loadTsModulesInVm(context, ["background/rate-limit.ts", "background/http.ts"]);
   const register = vm.runInContext("registerAiController", context);
   const cancel = vm.runInContext("cancelAiForSender", context);
   const sender = { tab: { id: 7 } };

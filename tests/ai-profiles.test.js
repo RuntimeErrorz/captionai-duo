@@ -2,13 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
-
-const root = path.resolve(__dirname, "..");
-const source = fs.readFileSync(path.join(root, "popup/ai-profiles.js"), "utf8");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 function profileContext(localSeed = {}) {
   const local = structuredClone(localSeed);
@@ -43,7 +38,7 @@ function profileContext(localSeed = {}) {
     Date,
     Math
   });
-  vm.runInContext(source, context, { filename: "popup/ai-profiles.js" });
+  loadTsModulesInVm(context, ["popup/ai-profiles.ts"]);
   return { context, local, syncWrites };
 }
 
@@ -241,11 +236,7 @@ test("model configuration Basic/Advanced sub-tabs toggle panels and ARIA state",
     $: (id) => nodes[id] || null
   };
   vm.createContext(context);
-  vm.runInContext(
-    fs.readFileSync(path.join(__dirname, "..", "popup", "ai-controls.js"), "utf8"),
-    context,
-    { filename: "popup/ai-controls.js" }
-  );
+  loadTsModulesInVm(context, ["popup/ai-controls.ts"]);
 
   vm.runInContext("wireAiConfigTabs()", context);
   assert.equal(nodes.aiConfigBasic.hidden, false);

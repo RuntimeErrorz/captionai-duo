@@ -2,16 +2,11 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 const shared = loadShared();
 const lengthMeasure = (text) => String(text).length;
-const playbackSource = fs.readFileSync(
-  path.join(__dirname, "..", "content", "cue-playback.js"), "utf8"
-);
 
 function pageForMember(plan, memberIndex) {
   const page = plan.assignments[memberIndex];
@@ -262,8 +257,7 @@ test("playback clears a completed caption during a long semantic cue hole", () =
     setTranslation: (text, source) => painted.push({ type: "translation", text, source }),
     emitDebug: () => {}
   };
-  vm.createContext(context);
-  vm.runInContext(playbackSource, context, { filename: "content/cue-playback.js" });
+  loadTsModulesInVm(context, ["content/cue-playback.ts"]);
   vm.runInContext("cueTick({ type: 'timeupdate' })", context);
 
   assert.equal(context.captionSession.activeCueIdx, -1);

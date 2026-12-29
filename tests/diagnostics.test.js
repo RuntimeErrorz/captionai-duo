@@ -2,17 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
-
-const root = path.resolve(__dirname, "..");
-const stateSource = fs.readFileSync(path.join(root, "background/state.js"), "utf8");
-const sessionSource = fs.readFileSync(path.join(root, "content/session.js"), "utf8");
-const contentDiagnosticsSource = fs.readFileSync(
-  path.join(root, "content/diagnostics.js"), "utf8"
-);
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 function memoryStorage(seed = {}) {
   const values = { ...seed };
@@ -99,8 +90,7 @@ test("debug export is a versioned bundle and re-sanitizes persisted legacy entri
       storage: { session, local }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(stateSource, context, { filename: "background/state.js" });
+  loadTsModulesInVm(context, ["background/state.ts"]);
   const append = vm.runInContext("appendDebug", context);
   const exportLogs = vm.runInContext("exportDebugLogs", context);
 
@@ -142,8 +132,7 @@ test("diagnostic retention keeps a 30-minute window and reports its coverage", a
       storage: { session, local }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(stateSource, context, { filename: "background/state.js" });
+  loadTsModulesInVm(context, ["background/state.ts"]);
   const append = vm.runInContext("appendDebug", context);
   const exportLogs = vm.runInContext("exportDebugLogs", context);
 
@@ -173,8 +162,7 @@ test("detailed diagnostic exports retain request, response and rendered text", a
       storage: { session, local }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(stateSource, context, { filename: "background/state.js" });
+  loadTsModulesInVm(context, ["background/state.ts"]);
   const append = vm.runInContext("appendDebug", context);
   const exportLogs = vm.runInContext("exportDebugLogs", context);
 
@@ -250,8 +238,7 @@ test("caption invalidation emits an ordered state transition with both revisions
     emitDebug: (event, data) => events.push({ event, data }),
     setContentDebugContextProvider: (provider) => { context.provider = provider; }
   };
-  vm.createContext(context);
-  vm.runInContext(sessionSource, context, { filename: "content/session.js" });
+  loadTsModulesInVm(context, ["content/session.ts"]);
   session = vm.runInContext("captionSession", context);
   session.cueVideoId = "video";
   const reset = vm.runInContext("resetCaptionSessionState", context);
@@ -279,8 +266,7 @@ test("content diagnostics add ordered session context before crossing worlds", (
     sendRuntimeMessage: (message) => messages.push(message),
     YTDS_SHARED: loadShared()
   };
-  vm.createContext(context);
-  vm.runInContext(contentDiagnosticsSource, context, { filename: "content/diagnostics.js" });
+  loadTsModulesInVm(context, ["content/diagnostics.ts"]);
   const setProvider = vm.runInContext("setContentDebugContextProvider", context);
   const emit = vm.runInContext("emitDebug", context);
   setProvider(() => ({ sessionRevision: 7, cueEpoch: 11, focusGeneration: 3 }));

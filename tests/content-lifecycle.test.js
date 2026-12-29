@@ -2,13 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-
-const root = path.resolve(__dirname, "..");
-const lifecycleSource = fs.readFileSync(path.join(root, "content", "lifecycle.js"), "utf8");
-const stateUiSource = fs.readFileSync(path.join(root, "content", "state-ui.js"), "utf8");
+const { loadTsModulesInVm } = require("./helpers");
 
 test("content i18n falls back when the extension context is invalidated", () => {
   const context = {
@@ -19,9 +14,7 @@ test("content i18n falls back when the extension context is invalidated", () => 
       }
     }
   };
-  const i18nSectionEnd = stateUiSource.indexOf("// ---- shared settings model");
-  vm.createContext(context);
-  vm.runInContext(stateUiSource.slice(0, i18nSectionEnd), context);
+  loadTsModulesInVm(context, ["content/state-ui.ts"]);
 
   assert.equal(vm.runInContext('t("missing", "fallback")', context), "fallback");
 });
@@ -65,8 +58,8 @@ test("same-video navigate-finish preserves the active caption session", () => {
     }
   };
 
-  vm.createContext(context);
-  vm.runInContext(lifecycleSource, context);
+  loadTsModulesInVm(context, ["content/lifecycle.ts"]);
+  context.bootContentLifecycle();
   listeners.get("yt-navigate-finish")();
 
   assert.equal(context.captionSession.cueList[0].text, "still active");
@@ -120,8 +113,8 @@ test("cold-start URL discovery enters the video session even without yt-navigate
     }
   };
 
-  vm.createContext(context);
-  vm.runInContext(lifecycleSource, context);
+  loadTsModulesInVm(context, ["content/lifecycle.ts"]);
+  context.bootContentLifecycle();
   assert.equal(intervals.length, 1);
   assert.equal(intervals[0].delay, 500);
 
@@ -177,8 +170,8 @@ test("navigation polling pauses in hidden tabs and re-checks identity on return"
     },
     window: { addEventListener: () => {} }
   };
-  vm.createContext(context);
-  vm.runInContext(lifecycleSource, context);
+  loadTsModulesInVm(context, ["content/lifecycle.ts"]);
+  context.bootContentLifecycle();
   assert.equal(intervals.size, 1);
 
   context.document.hidden = true;

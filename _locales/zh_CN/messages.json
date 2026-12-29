@@ -138,5 +138,6 @@
   "exportNoTrans": { "message": "AI 译文尚未完整缓存，请播放或预加载完整视频后再试。" },
   "exportNoCues": { "message": "没有可下载的字幕，先播放几秒让字幕加载，再试一次。" },
   "exportNotYoutube": { "message": "请在 YouTube 视频页面使用导出。" },
-  "exportFailed": { "message": "导出失败，刷新页面后重试。" }
+  "exportFailed": { "message": "导出失败，刷新页面后重试。" },
+  "liveStreamUnsupported": { "message": "暂不支持 YouTube 直播实时字幕。" }
 }

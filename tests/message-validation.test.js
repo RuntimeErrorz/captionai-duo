@@ -2,14 +2,9 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
-const root = path.resolve(__dirname, "..");
-const stateSource = fs.readFileSync(path.join(root, "background/state.js"), "utf8");
-const messagesSource = fs.readFileSync(path.join(root, "background/messages.js"), "utf8");
 const WATCH = "https://www.youtube.com/watch?v=abcdefghijk";
 
 // Real sender/batch validators from state.js; AI work is replaced by spies.
@@ -29,8 +24,7 @@ function loadRouter() {
       }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(stateSource, context, { filename: "background/state.js" });
+  loadTsModulesInVm(context, ["background/state.ts"]);
   Object.assign(context, {
     appendDebug: () => {},
     persistAiStatus: () => {},
@@ -42,7 +36,7 @@ function loadRouter() {
     promoteAiRequestForSender: () => { calls.promote++; return true; },
     sendTranslationBatchProgress: () => {}
   });
-  vm.runInContext(messagesSource, context, { filename: "background/messages.js" });
+  loadTsModulesInVm(context, ["background/messages.ts"]);
   const send = (msg, sender) => {
     let response;
     listener(msg, sender, (value) => { response = value; });

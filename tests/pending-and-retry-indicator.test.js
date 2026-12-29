@@ -2,13 +2,9 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared, contentConstants } = require("./helpers");
+const { loadShared, contentConstants, loadTsModulesInVm } = require("./helpers");
 
-const root = path.resolve(__dirname, "..");
-const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
 const shared = loadShared();
 
 function createClassList() {
@@ -151,22 +147,21 @@ function createPlaybackHarness(options = {}) {
   vm.createContext(context);
 
   const files = [
-    "content/state-ui.js",
-    "content/cue-recovery.js",
-    "content/session.js",
-    "content/semantic-policy.js",
-    "content/cue-playback.js",
-    "content/display.js",
-    "content/semantic-requests.js",
-    "content/semantic-results.js",
-    "content/semantic-lookahead.js",
-    "content/semantic.js",
-    "content/translation-ledger.js",
-    "content/cue-indicator.js"
+    "content/state-ui.ts",
+    "content/cue-recovery.ts",
+    "content/session.ts",
+    "content/semantic-policy.ts",
+    "content/cue-playback.ts",
+    "content/display.ts",
+    "content/semantic-requests.ts",
+    "content/semantic-results.ts",
+    "content/semantic-lookahead.ts",
+    "content/semantic-progress.ts",
+    "content/semantic.ts",
+    "content/translation-ledger.ts",
+    "content/cue-indicator.ts"
   ];
-  for (const file of files) {
-    vm.runInContext(read(file), context, { filename: file });
-  }
+  loadTsModulesInVm(context, files);
 
   // Record every paint after setOriginal/setTranslation updates the real DOM nodes.
   const origSetOriginal = context.setOriginal;

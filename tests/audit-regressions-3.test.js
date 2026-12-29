@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared, readSourceFiles } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 const { RealProvider } = require("./sim/real-provider");
 
 const root = path.resolve(__dirname, "..");
@@ -154,9 +154,7 @@ test("content t() forwards substitutions to chrome.i18n.getMessage and aiTransla
     console, Date, Math, Number, String, Array, Object, Set, Map, RegExp, JSON,
     setTimeout, clearTimeout
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/state-ui.js"), context, { filename: "content/state-ui.js" });
-  vm.runInContext(read("content/display.js"), context, { filename: "content/display.js" });
+  loadTsModulesInVm(context, ["content/state-ui.ts", "content/display.ts"]);
 
   const text = context.aiTranslationErrorText({
     errorCode: "HTTP_429",
@@ -186,8 +184,7 @@ test("content buildSrt collapses embedded blank lines and srtFilename uses manua
     chrome: { runtime: { onMessage: { addListener() {} } } },
     String, Number, Math, Array, Object, RegExp, Date
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/export.js"), context, { filename: "content/export.js" });
+  loadTsModulesInVm(context, ["content/export.ts"]);
 
   const srt = context.buildSrt([{ start: 0, end: 2000, text: "Hello", trans: "第一行\n\n第二行" }], "trans");
   assert.equal(srt.text.includes("第一行\n\n第二行"), false);
@@ -241,8 +238,7 @@ test("ledger hydrateAiLedgerUnits rejects out-of-range corrupted chunk coordinat
     },
     Map, Set, Array, Object, Number, String, Math, JSON, Date, Promise, Symbol, setTimeout, clearTimeout
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/translation-ledger.js"), context, { filename: "content/translation-ledger.js" });
+  loadTsModulesInVm(context, ["content/translation-ledger.ts"]);
 
   const hash = context.aiLedgerHash(["hello world"]);
   const hydrated = context.hydrateAiLedgerUnits([
@@ -273,11 +269,10 @@ test("readSseResponse does not mark reader network errors as extension-stopped, 
       }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(readSourceFiles([
-    "background/state.js", "background/network.js", "background/rate-limit.js",
-    "background/http.js", "background/translation.js"
-  ]), context, { filename: "background-bundle.js" });
+  loadTsModulesInVm(context, [
+    "background/state.ts", "background/network.ts", "background/rate-limit.ts",
+    "background/http.ts", "background/translation.ts"
+  ]);
 
   const fakeResponse = {
     body: {
@@ -331,9 +326,7 @@ test("isExtensionPageSender rejects null, content tabs, and mismatched sender.id
       }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/state.js"), context, { filename: "background/state.js" });
-  vm.runInContext(read("background/messages.js"), context, { filename: "background/messages.js" });
+  loadTsModulesInVm(context, ["background/state.ts", "background/messages.ts"]);
 
   assert.equal(context.isExtensionPageSender(null), false);
   assert.equal(context.isExtensionPageSender({ tab: { id: 1 } }), false);
@@ -376,9 +369,8 @@ test("inject caption-tracks reads live player.getPlayerResponse() on SPA navigat
     YTDS_SHARED: shared,
     URL, Map, Set, Array, Object, String, Number, Math, JSON, RegExp
   };
-  vm.createContext(context);
-  vm.runInContext(read("inject/caption-tracks.js"), context, { filename: "inject/caption-tracks.js" });
-  const catalog = context.window.__ytdsCaptionTrackCatalog.scan("spaVideo001");
+  const catalogMod = loadTsModulesInVm(context, ["inject/caption-tracks.ts"]);
+  const catalog = catalogMod.scan("spaVideo001");
   assert.ok(catalog && catalog.tracks.length === 1);
   assert.equal(catalog.tracks[0].label, "English");
 });
@@ -390,8 +382,7 @@ test("popup normalizeBackupStringMap blocks prototype keys and RealProvider stri
     state: { ...shared.DEFAULTS },
     Object, Array, Set, Map, String, Number, Math, JSON, RegExp
   };
-  vm.createContext(context);
-  vm.runInContext(read("popup/config-transfer.js"), context, { filename: "popup/config-transfer.js" });
+  loadTsModulesInVm(context, ["popup/config-transfer.ts"]);
   const raw = JSON.parse('{"__proto__":"evil","constructor":"evil","prototype":"evil","deepseek":"sk-valid"}');
   const cleaned = context.normalizeBackupStringMap(raw, 512, false);
   assert.equal(Object.prototype.hasOwnProperty.call(cleaned, "__proto__"), false);
@@ -479,8 +470,7 @@ test("forceCaptionReload restores user CC even when cues arrive during the 300ms
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     clearTimeout: (id) => { const item = timers[id - 1]; if (item) item.cleared = true; }
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/cue-recovery.js"), context, { filename: "content/cue-recovery.js" });
+  loadTsModulesInVm(context, ["content/cue-recovery.ts"]);
 
   context.forceCaptionReload("test");
   assert.equal(clicks, 1);
@@ -508,8 +498,7 @@ test("sanitizeCueList skips single malformed outlier cue and counts parts toward
     YTDS_SHARED: shared,
     console, Date, Math, Number, String, Array, Object, Set, Map, RegExp, JSON, setTimeout, clearTimeout
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/state-ui.js"), context, { filename: "content/state-ui.js" });
+  loadTsModulesInVm(context, ["content/state-ui.ts"]);
 
   const sanitized = context.sanitizeCueList([
     { start: -50, dur: 1000, text: "bad negative start" },
@@ -544,10 +533,9 @@ test("background HTTP 429 with Retry-After > 10s fails fast without burning retr
       }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(readSourceFiles([
-    "background/state.js", "background/network.js", "background/rate-limit.js", "background/http.js"
-  ]), context, { filename: "bg-http.js" });
+  loadTsModulesInVm(context, [
+    "background/state.ts", "background/network.ts", "background/rate-limit.ts", "background/http.ts"
+  ]);
 
   const config = {
     baseUrl: "https://api.deepseek.com",
@@ -587,8 +575,7 @@ test("popup pagehide flushes pending extraBody and dirty API key synchronously",
     },
     Object, Array, Set, Map, String, Number, Math, JSON, Promise, setTimeout, clearTimeout, Date
   };
-  vm.createContext(context);
-  vm.runInContext(read("popup/ai-profiles.js"), context, { filename: "popup/ai-profiles.js" });
+  loadTsModulesInVm(context, ["popup/ai-profiles.ts"]);
   vm.runInContext(`
     aiConfigProfileReady = true;
     aiConfigProfileStore = {

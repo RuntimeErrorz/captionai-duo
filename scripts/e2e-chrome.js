@@ -120,11 +120,12 @@ function syntheticCues(durationSeconds) {
 // cue are spread evenly across its duration.
 // ---- extension test copy ---------------------------------------------------------
 function prepareExtension(extraHostPermission) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "captionai-e2e-ext-"));
-  for (const entry of ["manifest.json", "background.js", "content.css", "inject.js", "popup.html", "popup.css",
-    "popup.js", "shared.js", "_locales", "background", "content", "icons", "inject", "popup", "shared"]) {
-    fs.cpSync(path.join(root, entry), path.join(dir, entry), { recursive: true });
+  const distDir = path.join(root, "dist");
+  if (!fs.existsSync(path.join(distDir, "manifest.json"))) {
+    throw new Error("dist/ is missing; run `npm run build` before running scripts/e2e-chrome.js");
   }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "captionai-e2e-ext-"));
+  fs.cpSync(distDir, dir, { recursive: true });
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
   // Test copy only: grant the provider origin up front instead of through
   // the popup's permission prompt.

@@ -448,48 +448,50 @@ async function runSeed(seed, options = {}) {
     video.listeners.clear();
     video.frameCallbacks = [];
     context = world.loadContent((ctx) => {
-      ctx.getPlayer = () => player;
-      ctx.getVideo = () => video;
-      ctx.isPlayerFullscreen = () => false;
-      ctx.ensureOverlay = () => ({});
-      ctx.setOriginal = () => {};
-      ctx.updateEmptyState = () => {};
-      ctx.applyStateToDom = () => {};
-      ctx.styleOverlay = () => {};
-      ctx.syncPlayerToggle = () => {};
-      ctx.semanticDisplayWidth = () => 1100;
-      ctx.emitDebug = ((original) => (event, data) => {
-        if (event === "semantic-playback-lag-reseed") {
-          checker.metrics.lagReseeds++;
-          const live = ctx.__sim && ctx.__sim.session && ctx.__sim.session.semanticRequestMeta &&
-            ctx.__sim.session.semanticRequestMeta.get(`dsb:${data && data.regionIndex}`);
-          const spinKey = `${data && data.regionIndex}:${live && live.requestId || ""}`;
-          if (live && live.requestId && checker.lagSpin.key === spinKey) {
-            checker.lagSpin.count++;
-            if (checker.lagSpin.count >= 5) {
-              checker.observe(() => checker.fail("stuck-writer-reseed-spin", {
-                regionIndex: data && data.regionIndex, requestId: live.requestId,
-                spins: checker.lagSpin.count, at: world.clock.now
-              }));
+      ctx.__sim.setHooks({
+        getPlayer: () => player,
+        getVideo: () => video,
+        isPlayerFullscreen: () => false,
+        ensureOverlay: () => ({}),
+        setOriginal: () => {},
+        updateEmptyState: () => {},
+        applyStateToDom: () => {},
+        styleOverlay: () => {},
+        syncPlayerToggle: () => {},
+        semanticDisplayWidth: () => 1100,
+        emitDebug: (original, event, data) => {
+          if (event === "semantic-playback-lag-reseed") {
+            checker.metrics.lagReseeds++;
+            const live = ctx.__sim && ctx.__sim.session && ctx.__sim.session.semanticRequestMeta &&
+              ctx.__sim.session.semanticRequestMeta.get(`dsb:${data && data.regionIndex}`);
+            const spinKey = `${data && data.regionIndex}:${live && live.requestId || ""}`;
+            if (live && live.requestId && checker.lagSpin.key === spinKey) {
+              checker.lagSpin.count++;
+              if (checker.lagSpin.count >= 5) {
+                checker.observe(() => checker.fail("stuck-writer-reseed-spin", {
+                  regionIndex: data && data.regionIndex, requestId: live.requestId,
+                  spins: checker.lagSpin.count, at: world.clock.now
+                }));
+              }
+            } else {
+              checker.lagSpin = { key: spinKey, count: 1 };
             }
-          } else {
-            checker.lagSpin = { key: spinKey, count: 1 };
           }
+          if (options.onDebug) options.onDebug(event, data, world.clock.now);
+          debugTail.push({ t: world.clock.now, event, data: JSON.stringify(data || {}).slice(0, 300) });
+          if (debugTail.length > 200) debugTail.shift();
+          return original(event, data);
+        },
+        setTranslation: (text, _forSource, displayState) => {
+          checker.lastPaintError = displayState === "error";
+          checker.lastPaintErrorGroup = displayState === "error" ? ctx.__sim.session.activeGroupIdx : -1;
+          checker.observe(() => checker.onPaint(ctx, text, displayState, world.clock.now));
         }
-        if (options.onDebug) options.onDebug(event, data, world.clock.now);
-        debugTail.push({ t: world.clock.now, event, data: JSON.stringify(data || {}).slice(0, 300) });
-        if (debugTail.length > 200) debugTail.shift();
-        return original(event, data);
-      })(ctx.emitDebug);
-      ctx.setTranslation = (text, _forSource, displayState) => {
-        checker.lastPaintError = displayState === "error";
-        checker.lastPaintErrorGroup = displayState === "error" ? ctx.__sim.session.activeGroupIdx : -1;
-        checker.observe(() => checker.onPaint(ctx, text, displayState, world.clock.now));
-      };
+      });
     });
-    await context.loadSettings();
+    await context.__sim.loadSettings();
     await world.clock.advanceTo(world.clock.now + 5);
-    context.onCues({ videoId: VIDEO_ID, nonce: context.__sim.session.configNonce, cues: structuredClone(truth.cues),
+    context.__sim.onCues({ videoId: VIDEO_ID, nonce: context.__sim.session.configNonce, cues: structuredClone(truth.cues),
       trackKind: "asr", sourceLang: "en", captionTrackId: "en.asr" });
   };
 
@@ -587,25 +589,30 @@ async function runSeed(seed, options = {}) {
 // Committed units and the debug bundle, in the shape scripts/e2e-chrome.js
 // writes, so scripts/quality-eval.js reads either.
 async function collectRun(context, world) {
-  const committed = vm.runInContext(`(() => {
-    const s = captionSession;
-    const units = new Map();
-    (s.sentGroups || []).forEach((group, id) => {
-      const key = groupKey(id);
-      const translation = s.transCache.get(key);
-      const unitId = s.semanticUnitCache.get(key);
-      if (!translation || !unitId) return;
-      if (!units.has(unitId)) units.set(unitId, { unitId, first: id, last: id, words: [], translation });
-      const unit = units.get(unitId);
-      unit.last = id;
-      unit.words.push(group.text);
-    });
-    return JSON.stringify({ targetLang: settings.targetLang, sourceLang: s.cueSourceLang,
-      groupCount: (s.sentGroups || []).length, units: [...units.values()].map((u) => ({ unitId: u.unitId,
-        first: u.first, last: u.last, source: u.words.join(" "), translation: u.translation })) });
-  })()`, context);
-  const bundle = await vm.runInContext("exportDebugLogs()", world.background);
-  return { committed: JSON.parse(committed), bundle: JSON.parse(bundle) };
+  const s = context.__sim.session;
+  const settings = context.__sim.settings;
+  const units = new Map();
+  (s.sentGroups || []).forEach((group, id) => {
+    const key = context.__sim.groupKey(id);
+    const translation = s.transCache.get(key);
+    const unitId = s.semanticUnitCache.get(key);
+    if (!translation || !unitId) return;
+    if (!units.has(unitId)) units.set(unitId, { unitId, first: id, last: id, words: [], translation });
+    const unit = units.get(unitId);
+    unit.last = id;
+    unit.words.push(group.text);
+  });
+  const committed = {
+    targetLang: settings.targetLang,
+    sourceLang: s.cueSourceLang,
+    groupCount: (s.sentGroups || []).length,
+    units: [...units.values()].map((u) => ({
+      unitId: u.unitId, first: u.first, last: u.last,
+      source: u.words.join(" "), translation: u.translation
+    }))
+  };
+  const bundle = await world.background.__sim.exportDebugLogs();
+  return { committed, bundle: JSON.parse(bundle) };
 }
 
 module.exports = { runSeed, buildTruth, Violation };

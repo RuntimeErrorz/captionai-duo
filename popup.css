@@ -252,6 +252,7 @@ textarea {
   line-height: 1.42;
   resize: vertical;
 }
+input[aria-invalid="true"],
 textarea[aria-invalid="true"] { border-color: var(--danger); }
 
 .api-key-row {
@@ -310,7 +311,7 @@ textarea[aria-invalid="true"] { border-color: var(--danger); }
 .engine-msg { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.45; }
 .engine-msg.warn { color: var(--amber); }
 .grant-btn {
-  justify-self: start;
+  align-self: flex-start;
   padding: .45em .85em;
   color: var(--signal-strong);
   background: var(--surface-active);
@@ -518,6 +519,10 @@ input[type="range"] {
   outline: none;
   cursor: pointer;
 }
+input[type="range"]:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: 3px;
+}
 input[type="range"]::-webkit-slider-thumb {
   width: 14px;
   height: 14px;
@@ -599,7 +604,6 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 4px; }
 .compact-check { white-space: nowrap; font-size: 13.5px; }
 
 #lineEditor { display: flex; flex-direction: column; gap: 11px; }
-.font-field { grid-template-columns: auto minmax(0, 1fr); }
 .range-grid { gap: 13px; }
 .appearance-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .appearance-grid .field:last-child { grid-column: 1 / -1; }

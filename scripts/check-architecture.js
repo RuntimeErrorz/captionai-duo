@@ -3,7 +3,6 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const vm = require("node:vm");
 const { execFileSync } = require("node:child_process");
 const {
   SHARED_FILES,
@@ -12,7 +11,7 @@ const {
   CONTENT_FILES,
   BACKGROUND_FILES,
   POPUP_FILES,
-  readSourceFiles,
+  RUNTIME_FILES,
   loadShared
 } = require("../tests/helpers");
 
@@ -31,22 +30,35 @@ const guardrailFiles = [
   ".github/copilot-instructions.md",
   ".github/ISSUE_TEMPLATE/bug_report.yml"
 ];
-const runtimeFiles = Array.from(new Set([
-  ...SHARED_FILES,
-  ...CONTENT_FILES,
-  ...BACKGROUND_FILES,
-  ...POPUP_FILES,
-  "background.js",
-  ...MAIN_FILES,
-]));
 
-for (const file of runtimeFiles) {
+// Verify every declared TypeScript runtime module exists and stays <= 900 lines.
+const declaredSet = new Set(RUNTIME_FILES);
+for (const file of RUNTIME_FILES) {
   const absolute = path.join(root, file);
   assert.equal(fs.existsSync(absolute), true, `missing runtime module: ${file}`);
   const lines = fs.readFileSync(absolute, "utf8").split(/\r?\n/).length;
   assert.ok(lines <= MAX_RUNTIME_LINES,
     `${file} has ${lines} lines; split it before exceeding ${MAX_RUNTIME_LINES}`);
-  execFileSync(process.execPath, ["--check", absolute], { stdio: "pipe" });
+}
+
+// Verify every .ts file under runtime directories is declared in tests/helpers.js
+// and no retired classic-script .js runtime files linger on disk.
+const RUNTIME_DIRS = ["shared", "inject", "content", "background", "popup"];
+for (const dir of RUNTIME_DIRS) {
+  const fullDir = path.join(root, dir);
+  for (const name of fs.readdirSync(fullDir)) {
+    const rel = `${dir}/${name}`;
+    if (name.endsWith(".ts")) {
+      assert.equal(declaredSet.has(rel), true,
+        `undeclared TypeScript runtime module: ${rel} (add it to tests/helpers.js)`);
+    }
+    assert.equal(name.endsWith(".js"), false,
+      `retired classic-script file must not exist: ${rel}`);
+  }
+}
+for (const retired of ["shared.js", "inject.js", "content.js", "background.js", "popup.js"]) {
+  assert.equal(fs.existsSync(path.join(root, retired)), false,
+    `retired root runtime script must not exist: ${retired}`);
 }
 
 for (const file of guardrailFiles) {
@@ -70,6 +82,7 @@ const verifyWorkflow = fs.readFileSync(
 );
 assert.match(verifyWorkflow, /permissions:\s*\n\s*contents: read/);
 assert.match(verifyWorkflow, /os: \[ubuntu-latest, windows-latest\]/);
+assert.match(verifyWorkflow, /npm ci/);
 assert.match(verifyWorkflow, /npm run check/);
 const pullRequestTemplate = fs.readFileSync(
   path.join(root, ".github/PULL_REQUEST_TEMPLATE.md"), "utf8"
@@ -77,65 +90,78 @@ const pullRequestTemplate = fs.readFileSync(
 assert.match(pullRequestTemplate, /Root cause and invariant/);
 assert.match(pullRequestTemplate, /Verification evidence/);
 
-// Compiling the ordered classic-script groups as one program catches duplicate
-// global lexical declarations and accidental splits inside a function/block.
-new vm.Script(readSourceFiles(MAIN_FILES), { filename: "main-runtime.js" });
-new vm.Script(readSourceFiles(CONTENT_FILES), { filename: "content-runtime.js" });
-new vm.Script(readSourceFiles(BACKGROUND_FILES), { filename: "background-runtime.js" });
-new vm.Script(readSourceFiles(POPUP_FILES), { filename: "popup-runtime.js" });
-
+// Manifest, package metadata, locales, and JS syntax checks on tooling scripts.
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 assert.equal(manifest.version, pkg.version, "manifest.json and package.json versions must match");
+assert.deepEqual(Object.keys(pkg.dependencies || {}), [],
+  "runtime dependencies must stay empty; bundle only devDependencies");
 const enLocale = JSON.parse(fs.readFileSync(path.join(root, "_locales/en/messages.json"), "utf8"));
 const zhLocale = JSON.parse(fs.readFileSync(path.join(root, "_locales/zh_CN/messages.json"), "utf8"));
 assert.deepEqual(Object.keys(zhLocale).sort(), Object.keys(enLocale).sort(),
   "_locales/en and _locales/zh_CN must define identical keys");
+
 for (const dir of ["scripts", "scripts/lib", "tests/sim"]) {
   const fullDir = path.join(root, dir);
   if (!fs.existsSync(fullDir)) continue;
   for (const name of fs.readdirSync(fullDir)) {
-    if (name.endsWith(".js")) {
+    if (name.endsWith(".js") || name.endsWith(".mjs")) {
       execFileSync(process.execPath, ["--check", path.join(fullDir, name)], { stdio: "pipe" });
     }
   }
 }
-assert.deepEqual(manifest.content_scripts[0].js, [...MAIN_SHARED_FILES, ...MAIN_FILES]);
-assert.deepEqual(manifest.content_scripts[1].js, [...SHARED_FILES, ...CONTENT_FILES]);
-assert.equal(manifest.background.service_worker, "background.js");
-assert.equal(fs.existsSync(path.join(root, "content.js")), false,
-  "content.js must not return as a monolithic entry");
 
-const workerEntry = fs.readFileSync(path.join(root, "background.js"), "utf8");
-const workerImports = Array.from(workerEntry.matchAll(/"([^"]+\.js)"/g), (match) => match[1]);
-assert.deepEqual(workerImports, [...SHARED_FILES, ...BACKGROUND_FILES]);
+// Single-bundle entry contracts for MV3 manifest and popup.html.
+assert.deepEqual(manifest.content_scripts[0].js, ["inject.js"]);
+assert.equal(manifest.content_scripts[0].world, "MAIN");
+assert.deepEqual(manifest.content_scripts[1].js, ["content.js"]);
+assert.equal(manifest.background.service_worker, "background.js");
 
 const popup = fs.readFileSync(path.join(root, "popup.html"), "utf8");
 const popupScripts = Array.from(popup.matchAll(/<script src="([^"]+)"><\/script>/g),
   (match) => match[1]);
-assert.deepEqual(popupScripts, [...SHARED_FILES, ...POPUP_FILES]);
+assert.deepEqual(popupScripts, ["popup.js"]);
 
-const shared = loadShared();
-assert.equal(Object.isFrozen(shared), true, "YTDS_SHARED must remain immutable");
-assert.equal(Object.keys(shared).some((key) => key.startsWith("__")), false,
-  "module-private \"__\" helpers must not reach the public shared API");
-
-// The MAIN world shares the page's realm and loads only MAIN_SHARED_FILES, so
-// every YTDS_SHARED member that inject/* references must come from that set.
-const mainShared = (() => {
-  const context = { URL };
-  vm.createContext(context);
-  vm.runInContext(readSourceFiles(MAIN_SHARED_FILES), context, { filename: "main-shared.js" });
-  return context.YTDS_SHARED;
-})();
-assert.equal(Object.isFrozen(mainShared), true);
-const mainSharedUses = new Set(Array.from(
-  readSourceFiles(MAIN_FILES).matchAll(/YTDS_SHARED\.(\w+)/g), (match) => match[1]
-));
-for (const name of mainSharedUses) {
-  assert.equal(name in mainShared, true,
-    `MAIN world uses YTDS_SHARED.${name}, which MAIN_SHARED_FILES does not provide`);
+// Verify built dist/ bundles exist, parse cleanly, and never leak MAIN bootstrap globals.
+const distDir = path.join(root, "dist");
+for (const bundle of ["inject.js", "content.js", "background.js", "popup.js"]) {
+  const bundlePath = path.join(distDir, bundle);
+  assert.equal(fs.existsSync(bundlePath), true,
+    `missing built bundle dist/${bundle} (run npm run build)`);
+  execFileSync(process.execPath, ["--check", bundlePath], { stdio: "pipe" });
 }
+for (const asset of ["manifest.json", "popup.html", "popup.css", "content.css"]) {
+  assert.equal(fs.existsSync(path.join(distDir, asset)), true,
+    `missing built asset dist/${asset}`);
+}
+const distInject = fs.readFileSync(path.join(distDir, "inject.js"), "utf8");
+for (const retiredGlobal of [
+  "__ytdsCaptionTrackCatalog",
+  "__ytdsCaptionTrackTransport",
+  "__ytdsCaptionTranslationTrack",
+  "__ytdsNetworkHooks",
+  "__ytdsPlayerSession"
+]) {
+  assert.equal(distInject.includes(retiredGlobal), false,
+    `dist/inject.js must not reference retired MAIN-world global ${retiredGlobal}`);
+}
+
+// MAIN-world inject/* modules must only import from MAIN_SHARED_FILES (plus shared/types.ts)
+// so the page-realm bundle stays minimal.
+const allowedMainShared = new Set([...MAIN_SHARED_FILES, "shared/types.ts"]);
+for (const file of MAIN_FILES) {
+  const source = fs.readFileSync(path.join(root, file), "utf8");
+  for (const match of source.matchAll(/from\s+["']\.\.\/(shared\/[^"']+)["']/g)) {
+    assert.equal(allowedMainShared.has(match[1]), true,
+      `MAIN-world module ${file} imports ${match[1]}, which is not in MAIN_SHARED_FILES`);
+  }
+}
+
+// Verify frozen public shared API surface.
+const shared = loadShared();
+assert.equal(Object.isFrozen(shared), true, "shared/index.ts export surface must remain frozen");
+assert.equal(Object.keys(shared).some((key) => key.startsWith("__")), false,
+  'module-private "__" helpers must not reach the public shared API');
 assert.equal(typeof shared.preparePromptContexts, "function");
 assert.equal(typeof shared.cueReferenceAtoms, "function");
 assert.equal(typeof shared.alignedTranslationsFromJsonText, "function");
@@ -145,4 +171,8 @@ assert.equal(typeof shared.sanitizeDiagnosticValue, "function");
 assert.equal(typeof shared.aiErrorDescriptor, "function");
 assert.equal(typeof shared.aiErrorMessage, "function");
 
-console.log(`Architecture checks passed: ${runtimeFiles.length} files, max ${MAX_RUNTIME_LINES} lines.`);
+// Keep unused-export sanity on list lengths.
+assert.ok(SHARED_FILES.length > 0 && CONTENT_FILES.length > 0 &&
+  BACKGROUND_FILES.length > 0 && POPUP_FILES.length > 0);
+
+console.log(`Architecture checks passed: ${RUNTIME_FILES.length} TS modules, 4 dist bundles, max ${MAX_RUNTIME_LINES} lines.`);

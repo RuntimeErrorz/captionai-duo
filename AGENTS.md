@@ -27,11 +27,11 @@ order or moving code across execution worlds.
 
 ## Repository rules
 
-- `shared/` is pure cross-context logic exposed only through frozen
-  `YTDS_SHARED`; `content/`, `background/`, and `popup/` are separate Chrome
-  execution worlds.
-- Keep every runtime file below 900 lines. Update the declared ordered module
-  lists and architecture checks whenever a runtime file is added or moved.
+- `shared/` is pure cross-context TypeScript logic with zero runtime
+  dependencies; `inject/`, `content/`, `background/`, and `popup/` are separate
+  Chrome execution worlds bundled into `dist/` by `scripts/build.mjs`.
+- Keep every runtime `.ts` file below 900 lines. Update `tests/helpers.js` and
+  architecture checks whenever a runtime module is added or moved.
 - API keys and complete connection profiles stay in `chrome.storage.local` and
   must never enter sync storage, logs, thrown errors, fixtures, or screenshots.
 - Treat network/model output as untrusted. Validate structure at boundaries and

@@ -13,13 +13,17 @@ An AI bilingual-subtitle extension for YouTube. It reads the active caption trac
 
 ## Install
 
-1. Open `chrome://extensions`.
-2. Enable **Developer mode**.
-3. Click **Load unpacked**.
-4. Select this project directory, which contains `manifest.json`.
+1. Install dev dependencies and build the extension once:
+   ```text
+   npm install
+   npm run build
+   ```
+2. Open `chrome://extensions`.
+3. Enable **Developer mode**.
+4. Click **Load unpacked** and select the generated `dist/` directory.
 5. Open a YouTube video with captions.
 
-Chrome, Edge, or another Chromium browser version 111 or newer is required.
+Chrome, Edge, or another Chromium browser version 112 or newer is required.
 
 ## Settings reference
 
@@ -150,21 +154,28 @@ No accounts, analytics, or tracking. Caption text is sent only to the configured
 
 ## Development
 
-The project uses plain JavaScript and CSS with no build step:
+The project is authored in strict TypeScript ES modules (zero runtime
+dependencies) and bundled with esbuild into `dist/`:
 
 ```text
-npm test
-npm run check
+npm run build       # production bundle -> dist/
+npm run build:dev   # unminified bundle with inline source maps
+npm run watch       # rebuild on file changes
+npm run typecheck   # strict tsc --noEmit
+npm test            # unit + deterministic simulator suite
+npm run check       # typecheck + build + architecture check + tests
 ```
 
-- `inject.js`: captures the caption-track request used by the player.
-- `content/`: overlay/state, playback, display, semantic translation, fallback,
-  export, bridge, and lifecycle modules loaded in manifest order.
-- `background/`: AI state, HTTP transport, translation pipeline, and message
-  routing; `background.js` is the service-worker assembler.
-- `shared/`: defaults, structural validation, and pure helpers; `shared.js`
-  assembles their immutable cross-context API.
-- `popup/` and `popup.html/.css/.js`: local configuration profiles and settings UI.
+- `inject/`: MAIN-world timedtext interceptor, track catalog, and player session
+  loader (`dist/inject.js`).
+- `content/`: ISOLATED-world overlay/state, playback, display, semantic
+  translation, ledger, export, bridge, and lifecycle (`dist/content.js`).
+- `background/`: service-worker AI state, ledger coordinator, HTTP transport,
+  translation pipeline, and message routing (`dist/background.js`).
+- `shared/`: defaults, structural validation, and pure helpers shared across
+  worlds (`shared/index.ts`).
+- `popup/` and `popup.html/.css`: local configuration profiles and settings UI
+  (`dist/popup.js`).
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and automated
 architecture checks. Agent and human changes follow [AGENTS.md](AGENTS.md) and

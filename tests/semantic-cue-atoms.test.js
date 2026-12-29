@@ -2,15 +2,10 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 const shared = loadShared();
-const semanticSource = fs.readFileSync(
-  path.resolve(__dirname, "../content/semantic.js"), "utf8"
-);
 
 function buildSemanticGroups(cues) {
   const context = {
@@ -29,8 +24,7 @@ function buildSemanticGroups(cues) {
     },
     resetCaptionSessionState: () => {}
   };
-  vm.createContext(context);
-  vm.runInContext(semanticSource, context, { filename: "content/semantic.js" });
+  loadTsModulesInVm(context, ["content/semantic.ts"]);
   vm.runInContext("buildHybridCueGroups", context)(cues);
   return context.captionSession.sentGroups;
 }

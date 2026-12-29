@@ -2,13 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
-
-const source = fs.readFileSync(
-  path.join(__dirname, "..", "inject", "track-transport.js"), "utf8"
-);
+const { loadTsModulesInVm } = require("./helpers");
 
 function loadTransport() {
   const context = {
@@ -18,9 +12,7 @@ function loadTransport() {
     location: { href: "https://www.youtube.com/watch?v=abcdefghijk" }
   };
   context.window = context;
-  vm.createContext(context);
-  vm.runInContext(source, context, { filename: "inject/track-transport.js" });
-  return context.window.__ytdsCaptionTrackTransport;
+  return loadTsModulesInVm(context, ["inject/track-transport.ts"]);
 }
 
 test("caption transport parses VTT and timedtext XML responses", () => {

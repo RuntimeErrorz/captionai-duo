@@ -3,11 +3,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
 const root = path.resolve(__dirname, "..");
 const contentCss = fs.readFileSync(path.join(root, "content.css"), "utf8");
-const stateUiSource = fs.readFileSync(path.join(root, "content", "state-ui.js"), "utf8");
 
 function rule(css, selector) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -146,8 +145,7 @@ function createDragTestHarness() {
     stopPlayerToggle() {}
   };
   context.globalThis = context;
-  vm.createContext(context);
-  vm.runInContext(stateUiSource, context, { filename: "content/state-ui.js" });
+  loadTsModulesInVm(context, ["content/state-ui.ts"]);
   const overlay = vm.runInContext("ensureOverlay()", context);
   const panel = overlay.children.find((c) => c.className === "ytds-panel");
   const flushTimers = () => {

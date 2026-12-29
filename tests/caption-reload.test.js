@@ -2,15 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-
-const root = path.resolve(__dirname, "..");
-const source = fs.readFileSync(path.join(root, "content", "cue-recovery.js"), "utf8");
-const start = source.indexOf("function clearForceReloadTimers");
-const end = source.indexOf("function scheduleCueRecovery", start);
-const forceReloadSource = "function queryCaptionButton(){return document.querySelector('.ytp-subtitles-button');}\n" + source.slice(start, end);
+const { loadTsModulesInVm } = require("./helpers");
 
 test("confirmed failure rotates the track even when YouTube left CC off", () => {
   let pressed = "false";
@@ -49,8 +42,7 @@ test("confirmed failure rotates the track even when YouTube left CC off", () => 
     }
   };
 
-  vm.createContext(context);
-  vm.runInContext(forceReloadSource, context);
+  loadTsModulesInVm(context, ["content/cue-recovery.ts"]);
   vm.runInContext("forceCaptionReload('empty-player-source')", context);
 
   assert.equal(clickCount, 1, "first enable the button left off by the aborted request");

@@ -7,13 +7,9 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
-const { loadShared } = require("./helpers");
+const { loadShared, loadTsModulesInVm } = require("./helpers");
 
-const root = path.resolve(__dirname, "..");
-const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
 const shared = loadShared();
 
 function sseResponse(lines) {
@@ -48,11 +44,12 @@ function loadBackground(response) {
       }
     }
   };
-  vm.createContext(context);
-  vm.runInContext(read("background/state.js"), context, { filename: "background/state.js" });
-  vm.runInContext(read("background/network.js"), context, { filename: "background/network.js" });
-  vm.runInContext(read("background/rate-limit.js"), context, { filename: "background/rate-limit.js" });
-  vm.runInContext(read("background/http.js"), context, { filename: "background/http.js" });
+  loadTsModulesInVm(context, [
+    "background/state.ts",
+    "background/network.ts",
+    "background/rate-limit.ts",
+    "background/http.ts"
+  ]);
   return context;
 }
 
@@ -103,10 +100,7 @@ test("the content side stops retrying an exhausted output and shows the hint", (
     setTranslation: (text, _source, state) => painted.push({ text, state }),
     captureCaptionSession: () => ({}), t: (_key, fallback) => fallback
   };
-  vm.createContext(context);
-  vm.runInContext(read("content/semantic-requests.js"), context, { filename: "content/semantic-requests.js" });
-  vm.runInContext(read("content/display.js").split("\n").filter((line) => !/^\s*(?:const|let) [a-z]\w* = document/.test(line)).join("\n"), context,
-    { filename: "content/display.js" });
+  loadTsModulesInVm(context, ["content/semantic-requests.ts", "content/display.ts"]);
   const retry = vm.runInContext("scheduleAiBatchRetry", context);
   retry(1, 0, 2, "video", 1, "empty", { error: { errorCode: "AI_OUTPUT_EXHAUSTED", error: "The model used its whole output limit" } });
   assert.deepEqual(timers, [], "no retry is scheduled");
