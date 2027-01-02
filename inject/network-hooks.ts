@@ -80,7 +80,7 @@ export function install(handlers: NetworkHookHandlers): void {
           watchesPlayerResponse = noteTimedtext ? noteTimedtext(url, true, { transport: "xhr", method }) : false;
           revision = getSourceRevision ? getSourceRevision() : 0;
           if (watchesPlayerResponse && typeof this.addEventListener === "function") {
-            this.addEventListener("loadend", () => {
+            const onLoadEnd = () => {
               try {
                 const responseMeta: NetworkHookResponseMeta = {
                   transport: "xhr",
@@ -92,13 +92,35 @@ export function install(handlers: NetworkHookHandlers): void {
                 };
                 const responsePromise = Promise.resolve(xhrResponseText(this));
                 responsePromise.then(
-                  (text) => consumePlayerTimedtext && consumePlayerTimedtext(String(url), text, revision, responseMeta),
-                  () => playerResponseUnavailable && playerResponseUnavailable(String(url), revision)
+                  (text) => {
+                    try {
+                      if (consumePlayerTimedtext) consumePlayerTimedtext(String(url), text, revision, responseMeta);
+                    } catch (_e) { /* never throw */ }
+                  },
+                  () => {
+                    try {
+                      if (playerResponseUnavailable) playerResponseUnavailable(String(url), revision);
+                    } catch (_e) { /* never throw */ }
+                  }
                 );
               } catch (_e) {
-                if (playerResponseUnavailable) playerResponseUnavailable(String(url), revision);
+                try {
+                  if (playerResponseUnavailable) playerResponseUnavailable(String(url), revision);
+                } catch (_err) { /* never throw */ }
               }
-            }, { once: true });
+            };
+            this.addEventListener("loadend", onLoadEnd, { once: true });
+            try {
+              return (origSend as (...sendArgs: unknown[]) => void).apply(this, args);
+            } catch (err) {
+              if (typeof this.removeEventListener === "function") {
+                try { this.removeEventListener("loadend", onLoadEnd); } catch (_e) { /* ignore */ }
+              }
+              if (playerResponseUnavailable) {
+                try { playerResponseUnavailable(String(url), revision, false); } catch (_e) { /* ignore */ }
+              }
+              throw err;
+            }
           } else if (watchesPlayerResponse) {
             if (playerResponseUnavailable) playerResponseUnavailable(String(url), revision);
           }
@@ -108,7 +130,7 @@ export function install(handlers: NetworkHookHandlers): void {
         return (origSend as (...sendArgs: unknown[]) => void).apply(this, args);
       } catch (err) {
         if (watchesPlayerResponse && playerResponseUnavailable) {
-          playerResponseUnavailable(String(url), revision, false);
+          try { playerResponseUnavailable(String(url), revision, false); } catch (_e) { /* ignore */ }
         }
         throw err;
       }
@@ -125,6 +147,11 @@ export function install(handlers: NetworkHookHandlers): void {
         let revision = 0;
         let method = "GET";
         let startedAt = 0;
+        const signal = (init && init.signal) ||
+          (input && typeof input === "object" && "signal" in input ? (input as Request).signal : null);
+        const isTransientAbort = (err: unknown): boolean =>
+          !!(signal && signal.aborted) ||
+          !!(err && typeof err === "object" && (err as { name?: string }).name === "AbortError");
         try {
           url = normalizeUrlInput(input);
           if (url && isTimedtext && isTimedtext(url) &&
@@ -145,7 +172,7 @@ export function install(handlers: NetworkHookHandlers): void {
           result = origFetch.call(this, input, init);
         } catch (err) {
           if (watchesPlayerResponse && playerResponseUnavailable) {
-            playerResponseUnavailable(String(url), revision, false);
+            try { playerResponseUnavailable(String(url), revision, false); } catch (_e) { /* ignore */ }
           }
           throw err;
         }
@@ -159,27 +186,39 @@ export function install(handlers: NetworkHookHandlers): void {
                 return;
               }
               response.clone().text().then(
-                (text) => consumePlayerTimedtext && consumePlayerTimedtext(String(url), text, revision, {
-                  transport: "fetch",
-                  method,
-                  status: Number(response.status) || 0,
-                  contentType: response.headers && typeof response.headers.get === "function"
-                    ? response.headers.get("content-type") || "" : "",
-                  elapsedMs: Date.now() - startedAt
-                }),
-                (err: unknown) => playerResponseUnavailable && playerResponseUnavailable(
-                  String(url), revision, !!(err && typeof err === "object" && (err as { name?: string }).name === "AbortError")
-                )
+                (text) => {
+                  try {
+                    if (consumePlayerTimedtext) {
+                      consumePlayerTimedtext(String(url), text, revision, {
+                        transport: "fetch",
+                        method,
+                        status: Number(response.status) || 0,
+                        contentType: response.headers && typeof response.headers.get === "function"
+                          ? response.headers.get("content-type") || "" : "",
+                        elapsedMs: Date.now() - startedAt
+                      });
+                    }
+                  } catch (_e) { /* never throw */ }
+                },
+                (err: unknown) => {
+                  try {
+                    if (playerResponseUnavailable) {
+                      playerResponseUnavailable(String(url), revision, isTransientAbort(err));
+                    }
+                  } catch (_e) { /* never throw */ }
+                }
               );
             } catch (_e) {
-              if (playerResponseUnavailable) playerResponseUnavailable(String(url), revision, false);
+              try {
+                if (playerResponseUnavailable) playerResponseUnavailable(String(url), revision, false);
+              } catch (_err) { /* never throw */ }
             }
           }, (err: unknown) => {
-            if (playerResponseUnavailable) {
-              playerResponseUnavailable(
-                String(url), revision, !!(err && typeof err === "object" && (err as { name?: string }).name === "AbortError")
-              );
-            }
+            try {
+              if (playerResponseUnavailable) {
+                playerResponseUnavailable(String(url), revision, isTransientAbort(err));
+              }
+            } catch (_e) { /* never throw */ }
           });
         }
         return result;

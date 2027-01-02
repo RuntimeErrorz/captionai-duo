@@ -182,14 +182,53 @@ function evictOldestRecordKeys<T extends { updatedAt?: number }>(
   if (keys.length <= maxEntries) return store;
   const sorted = keys.sort((a, b) => (Number(store[b]?.updatedAt) || 0) - (Number(store[a]?.updatedAt) || 0));
   const next: Record<string, T> = {};
+  const hasKeep = !!(keepKey && Object.prototype.hasOwnProperty.call(store, keepKey));
+  const otherLimit = hasKeep ? Math.max(0, maxEntries - 1) : maxEntries;
   let count = 0;
   for (const key of sorted) {
-    if (key === keepKey || count < maxEntries) {
+    if (key === keepKey) {
       next[key] = store[key];
-      if (key !== keepKey) count++;
+    } else if (count < otherLimit) {
+      next[key] = store[key];
+      count++;
     }
   }
   return next;
+}
+
+function mergeTermsIntoTopicStore(
+  topicStore: TopicGlossaryStore,
+  topics: Array<{ slug: string; label: string }>,
+  terms: ChannelGlossaryEntry[],
+  opts: { origin: "auto" | "manual"; now: number; keywordSlugs: string[] }
+): { topicStore: TopicGlossaryStore; savedLabels: string[] } {
+  const savedLabels: string[] = [];
+  for (const topic of topics) {
+    const prev = topicStore[topic.slug];
+    const merged = mergeGlossaryEntries(
+      prev ? prev.entries : [],
+      terms,
+      { origin: opts.origin, now: opts.now, limit: MAX_GLOSSARY_ENTRIES_PER_TOPIC }
+    );
+    const aliases = new Set<string>([topic.slug, ...(prev ? prev.aliases : [])]);
+    for (const kwSlug of opts.keywordSlugs) {
+      if (aliases.size >= 8) break;
+      if (kwSlug.includes(topic.slug) || topic.slug.includes(kwSlug)) aliases.add(kwSlug);
+    }
+    const label = (prev && prev.label) || topic.label;
+    topicStore[topic.slug] = {
+      topic: topic.slug,
+      label,
+      aliases: Array.from(aliases).slice(0, 8),
+      entries: merged,
+      updatedAt: opts.now
+    };
+    savedLabels.push(label);
+  }
+  return {
+    topicStore: evictOldestRecordKeys(topicStore, MAX_GLOSSARY_TOPICS),
+    savedLabels
+  };
 }
 
 function buildDistillUserPrompt(
@@ -287,6 +326,7 @@ export function distillVideoGlossary(req: GlossaryDistillRequest): Promise<Gloss
         [AI_CHANNEL_GLOSSARY_STORE_KEY]: {},
         [AI_TOPIC_GLOSSARY_STORE_KEY]: {},
         [AI_GLOSSARY_DISTILLED_VIDEOS_KEY]: {},
+        [AI_VIDEO_TOPICS_CACHE_KEY]: {},
         [AI_CHANNEL_GLOSSARY_REVISION_KEY]: null
       }) as Record<string, unknown>;
 
@@ -317,31 +357,11 @@ export function distillVideoGlossary(req: GlossaryDistillRequest): Promise<Gloss
           ? req.videoMetadata.keywords : [])
           .map(normalizeTopicSlug)
           .filter(Boolean);
-
-        for (const topic of parsed.topics) {
-          const prevTopic = topicStore[topic.slug];
-          const mergedTopic = mergeGlossaryEntries(
-            prevTopic ? prevTopic.entries : [],
-            parsed.terms,
-            { origin: "auto", now, limit: MAX_GLOSSARY_ENTRIES_PER_TOPIC }
-          );
-          const aliases = new Set<string>([
-            topic.slug,
-            ...(prevTopic ? prevTopic.aliases : [])
-          ]);
-          for (const kwSlug of keywordSlugs) {
-            if (aliases.size >= 8) break;
-            if (kwSlug.includes(topic.slug) || topic.slug.includes(kwSlug)) aliases.add(kwSlug);
-          }
-          topicStore[topic.slug] = {
-            topic: topic.slug,
-            label: (prevTopic && prevTopic.label) || topic.label,
-            aliases: Array.from(aliases).slice(0, 8),
-            entries: mergedTopic,
-            updatedAt: now
-          };
-        }
-        topicStore = evictOldestRecordKeys(topicStore, MAX_GLOSSARY_TOPICS);
+        topicStore = mergeTermsIntoTopicStore(topicStore, parsed.topics, parsed.terms, {
+          origin: "auto",
+          now,
+          keywordSlugs
+        }).topicStore;
       }
 
       const rawHist = latest && latest[AI_GLOSSARY_DISTILLED_VIDEOS_KEY];
@@ -366,18 +386,18 @@ export function distillVideoGlossary(req: GlossaryDistillRequest): Promise<Gloss
       }
 
       await localStore.set({
-        [AI_CHANNEL_GLOSSARY_STORE_KEY]: channelStore,
-        [AI_TOPIC_GLOSSARY_STORE_KEY]: topicStore,
-        [AI_GLOSSARY_DISTILLED_VIDEOS_KEY]: boundedHistory,
-        ...(parsed.topics.length ? { [AI_VIDEO_TOPICS_CACHE_KEY]: pruneVideoTopicCache(nextTopicCache) } : {}),
         ...(parsed.terms.length ? {
+          [AI_CHANNEL_GLOSSARY_STORE_KEY]: channelStore,
+          [AI_TOPIC_GLOSSARY_STORE_KEY]: topicStore,
           [AI_CHANNEL_GLOSSARY_REVISION_KEY]: {
             rev: prevRev + 1,
             channelId: req.channelId,
             source: req.force ? "manual-distill" : "auto-distill",
             at: now
           }
-        } : {})
+        } : {}),
+        [AI_GLOSSARY_DISTILLED_VIDEOS_KEY]: boundedHistory,
+        ...(parsed.topics.length ? { [AI_VIDEO_TOPICS_CACHE_KEY]: pruneVideoTopicCache(nextTopicCache) } : {})
       });
     });
 
@@ -519,7 +539,8 @@ function resolveVideoTopicsOnce(
     });
 
     const parsed = parseLockedTermClassificationResponse(completion.raw);
-    const resolved = parsed && parsed.scope === "topic" ? parsed.topics : [];
+    if (!parsed) throw new Error("invalid topic classification response");
+    const resolved = parsed.scope === "topic" ? parsed.topics : [];
 
     // Persist resolved topics (including []) so further locks on this video cost 0 AI calls.
     glossaryWriteChain = glossaryWriteChain.catch(() => {}).then(async () => {
@@ -568,29 +589,14 @@ export async function classifyLockedTermTopic(
         .map(normalizeTopicSlug)
         .filter(Boolean);
 
-      for (const topic of resolvedTopics) {
-        const prev = topicStore[topic.slug];
-        const merged = mergeGlossaryEntries(
-          prev ? prev.entries : [],
-          [{ source: req.source, target: req.target, origin: "manual", lastSeenAt: now }],
-          { origin: "manual", now, limit: MAX_GLOSSARY_ENTRIES_PER_TOPIC }
-        );
-        const aliases = new Set<string>([topic.slug, ...(prev ? prev.aliases : [])]);
-        for (const kwSlug of keywordSlugs) {
-          if (aliases.size >= 8) break;
-          if (kwSlug.includes(topic.slug) || topic.slug.includes(kwSlug)) aliases.add(kwSlug);
-        }
-        const label = (prev && prev.label) || topic.label;
-        topicStore[topic.slug] = {
-          topic: topic.slug,
-          label,
-          aliases: Array.from(aliases).slice(0, 8),
-          entries: merged,
-          updatedAt: now
-        };
-        savedLabels.push(label);
-      }
-      topicStore = evictOldestRecordKeys(topicStore, MAX_GLOSSARY_TOPICS);
+      const merged = mergeTermsIntoTopicStore(
+        topicStore,
+        resolvedTopics,
+        [{ source: req.source, target: req.target, origin: "manual", lastSeenAt: now }],
+        { origin: "manual", now, keywordSlugs }
+      );
+      topicStore = merged.topicStore;
+      savedLabels.push(...merged.savedLabels);
 
       const prevRevObj = latest && latest[AI_CHANNEL_GLOSSARY_REVISION_KEY] as { rev?: unknown } | null | undefined;
       const prevRev = Math.max(0, Number(prevRevObj && prevRevObj.rev) || 0);
@@ -615,4 +621,168 @@ export async function classifyLockedTermTopic(
   } catch (err: unknown) {
     return { ok: false, error: aiErrorMessage(err, "topic classification failed") };
   }
+}
+
+export interface GlossaryMutationResult {
+  ok: boolean;
+  channelStore?: ChannelGlossaryStore;
+  topicStore?: TopicGlossaryStore;
+  revision?: number;
+  error?: string;
+}
+
+export async function mutateGlossary(
+  msg: Record<string, unknown>,
+  allowReplaceStores: boolean
+): Promise<GlossaryMutationResult> {
+  const localStore = chrome.storage && chrome.storage.local;
+  if (!localStore) return { ok: false, error: "storage unavailable" };
+  const action = String(msg.action || "").trim();
+  const allowedActions = allowReplaceStores
+    ? new Set(["upsertChannelTerm", "upsertTopicTerm", "deleteTerm", "deleteGroup", "replaceStores"])
+    : new Set(["upsertChannelTerm", "upsertTopicTerm"]);
+  if (!allowedActions.has(action)) {
+    return { ok: false, error: "invalid glossary mutation action" };
+  }
+
+  let result: GlossaryMutationResult = { ok: false, error: "invalid glossary mutation" };
+  const run = glossaryWriteChain.catch(() => {}).then(async () => {
+    const latest = await localStore.get({
+      [AI_CHANNEL_GLOSSARY_STORE_KEY]: {},
+      [AI_TOPIC_GLOSSARY_STORE_KEY]: {},
+      [AI_CHANNEL_GLOSSARY_REVISION_KEY]: null
+    }) as Record<string, unknown>;
+    let channelStore = normalizeChannelGlossaryStore(latest && latest[AI_CHANNEL_GLOSSARY_STORE_KEY]);
+    let topicStore = normalizeTopicGlossaryStore(latest && latest[AI_TOPIC_GLOSSARY_STORE_KEY]);
+    const prevRevObj = latest && (latest[AI_CHANNEL_GLOSSARY_REVISION_KEY] as { rev?: unknown } | null);
+    const prevRev = Math.max(0, Number(prevRevObj && prevRevObj.rev) || 0);
+    const now = Date.now();
+    let changed = false;
+    let revChannelId = "";
+    const revSource = String(msg.mutationSource || "popup").slice(0, 32);
+
+    if (action === "upsertChannelTerm") {
+      const channelId = normalizeChannelId(msg.channelId);
+      const source = String(msg.source == null ? "" : msg.source).replace(/\s+/g, " ").trim().slice(0, 80);
+      const target = String(msg.target == null ? "" : msg.target).replace(/\s+/g, " ").trim().slice(0, 80);
+      const note = String(msg.note == null ? "" : msg.note).replace(/\s+/g, " ").trim().slice(0, 120);
+      if (!channelId || !source || !target) {
+        result = { ok: false, error: "invalid channel term" };
+        return;
+      }
+      const prev = channelStore[channelId];
+      const origin = msg.origin === "auto" ? "auto" : "manual";
+      const merged = mergeGlossaryEntries(
+        prev ? prev.entries : [],
+        [{ source, target, ...(note ? { note } : {}), origin, lastSeenAt: now }],
+        { origin, now, limit: MAX_GLOSSARY_ENTRIES_PER_CHANNEL }
+      );
+      const channelName = String(msg.channelName || (prev && prev.channelName) || channelId)
+        .replace(/\s+/g, " ").trim().slice(0, 100) || channelId;
+      channelStore[channelId] = { channelId, channelName, entries: merged, updatedAt: now };
+      channelStore = evictOldestRecordKeys(channelStore, MAX_GLOSSARY_CHANNELS, channelId);
+      revChannelId = channelId;
+      changed = true;
+    } else if (action === "upsertTopicTerm") {
+      const topicSlug = normalizeTopicSlug(msg.topicSlug || msg.label);
+      const source = String(msg.source == null ? "" : msg.source).replace(/\s+/g, " ").trim().slice(0, 80);
+      const target = String(msg.target == null ? "" : msg.target).replace(/\s+/g, " ").trim().slice(0, 80);
+      const note = String(msg.note == null ? "" : msg.note).replace(/\s+/g, " ").trim().slice(0, 120);
+      if (!topicSlug || !source || !target) {
+        result = { ok: false, error: "invalid topic term" };
+        return;
+      }
+      const prev = topicStore[topicSlug];
+      const origin = msg.origin === "auto" ? "auto" : "manual";
+      const merged = mergeGlossaryEntries(
+        prev ? prev.entries : [],
+        [{ source, target, ...(note ? { note } : {}), origin, lastSeenAt: now }],
+        { origin, now, limit: MAX_GLOSSARY_ENTRIES_PER_TOPIC }
+      );
+      const label = String(msg.label || (prev && prev.label) || topicSlug)
+        .replace(/\s+/g, " ").trim().slice(0, 64) || topicSlug;
+      const aliases = Array.from(new Set([topicSlug, ...(prev ? prev.aliases : [])])).slice(0, 8);
+      topicStore[topicSlug] = { topic: topicSlug, label, aliases, entries: merged, updatedAt: now };
+      topicStore = evictOldestRecordKeys(topicStore, MAX_GLOSSARY_TOPICS, topicSlug);
+      changed = true;
+    } else if (action === "deleteTerm") {
+      const scope = msg.scope === "topic" ? "topic" : "channel";
+      const key = scope === "topic" ? normalizeTopicSlug(msg.key) : normalizeChannelId(msg.key);
+      const sourceLower = String(msg.source == null ? "" : msg.source).trim().toLowerCase();
+      if (!key || !sourceLower) {
+        result = { ok: false, error: "invalid delete term payload" };
+        return;
+      }
+      if (scope === "channel" && channelStore[key]) {
+        const nextEntries = channelStore[key].entries.filter((e) => e.source.toLowerCase() !== sourceLower);
+        if (nextEntries.length) channelStore[key] = { ...channelStore[key], entries: nextEntries, updatedAt: now };
+        else delete channelStore[key];
+        revChannelId = key;
+        changed = true;
+      } else if (scope === "topic" && topicStore[key]) {
+        const nextEntries = topicStore[key].entries.filter((e) => e.source.toLowerCase() !== sourceLower);
+        if (nextEntries.length) topicStore[key] = { ...topicStore[key], entries: nextEntries, updatedAt: now };
+        else delete topicStore[key];
+        changed = true;
+      } else {
+        result = { ok: true, channelStore, topicStore, revision: prevRev };
+        return;
+      }
+    } else if (action === "deleteGroup") {
+      const scope = msg.scope === "topic" ? "topic" : "channel";
+      const key = scope === "topic" ? normalizeTopicSlug(msg.key) : normalizeChannelId(msg.key);
+      if (!key) {
+        result = { ok: false, error: "invalid group key" };
+        return;
+      }
+      if (scope === "channel" && channelStore[key]) {
+        delete channelStore[key];
+        revChannelId = key;
+        changed = true;
+      } else if (scope === "topic" && topicStore[key]) {
+        delete topicStore[key];
+        changed = true;
+      } else {
+        result = { ok: true, channelStore, topicStore, revision: prevRev };
+        return;
+      }
+    } else if (action === "replaceStores") {
+      if (msg.channelStore !== undefined) {
+        channelStore = evictOldestRecordKeys(
+          normalizeChannelGlossaryStore(msg.channelStore),
+          MAX_GLOSSARY_CHANNELS
+        );
+        changed = true;
+      }
+      if (msg.topicStore !== undefined) {
+        topicStore = evictOldestRecordKeys(
+          normalizeTopicGlossaryStore(msg.topicStore),
+          MAX_GLOSSARY_TOPICS
+        );
+        changed = true;
+      }
+    }
+
+    const nextRev = changed ? prevRev + 1 : prevRev;
+    if (changed) {
+      await localStore.set({
+        [AI_CHANNEL_GLOSSARY_STORE_KEY]: channelStore,
+        [AI_TOPIC_GLOSSARY_STORE_KEY]: topicStore,
+        [AI_CHANNEL_GLOSSARY_REVISION_KEY]: {
+          rev: nextRev,
+          channelId: revChannelId,
+          source: revSource,
+          at: now
+        }
+      });
+    }
+    result = { ok: true, channelStore, topicStore, revision: nextRev };
+  });
+  glossaryWriteChain = run.catch(() => {});
+  try {
+    await run;
+  } catch (err: unknown) {
+    return { ok: false, error: aiErrorMessage(err, "glossary mutation failed") };
+  }
+  return result;
 }

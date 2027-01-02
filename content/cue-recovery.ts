@@ -239,16 +239,15 @@ export function scheduleCueRecovery(delayOverride?: unknown): void {
       attempt: captionSession.cueRecoveryAttempt,
       captionButton: captionButtonDebugState()
     });
-    ensureCaptionsOn(6, "scheduled-recovery");
-    // Recovery runs only while no cue list exists, so always ask the MAIN
-    // bridge to retry the current video/config.
     // Reuse the current nonce: a lost bridge message is safely replayed, while
     // an already-running slow cue fetch is not invalidated by the watchdog.
     sendConfig("recovery", true);
-    // Every second failed attempt, force YouTube to issue a fresh timedtext
-    // request with a new pot instead of remaining stuck on a stale URL.
+    // Alternate between ensuring CC is enabled and forcing a fresh timedtext
+    // request so a single tick never toggles YouTube's CC button twice.
     if (captionSession.cueRecoveryAttempt % 2 === 0) {
       forceCaptionReload("scheduled-recovery");
+    } else {
+      ensureCaptionsOn(6, "scheduled-recovery");
     }
     scheduleCueRecovery();
   }, delay);

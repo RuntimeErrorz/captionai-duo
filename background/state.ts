@@ -1,4 +1,4 @@
-// Service-worker state, caches, diagnostics, validation and concurrency.
+// Service-worker state, response cache, validation and concurrency.
 // Routes cross-origin translation requests here so host_permissions apply
 // and content scripts never hit page-CORS restrictions.
 
@@ -12,18 +12,19 @@ import {
   compactAiPromptContextRows,
   compactAiPromptCueRows,
   normalizeAiMaxConcurrency,
-  normalizeAiTokenUsage,
-  preparePromptContexts
+  normalizeAiProviderType,
+  parseFiniteNumber,
+  preparePromptContexts,
+  utf8ByteLength
 } from "../shared/core.ts";
 import { aiConcurrencyStatus } from "../shared/commit-state.ts";
 import {
   channelGlossaryFingerprint,
   compressVideoMetadataForPrompt
 } from "../shared/context-metadata.ts";
-import { sanitizeDiagnosticValue } from "../shared/diagnostics.ts";
 import { isYoutubePageUrl } from "../shared/youtube-url.ts";
 import type {
-  AiTokenUsage,
+  CacheClearState,
   ChannelGlossaryEntry,
   PromptContextEntry,
   TranslationItem,
@@ -36,16 +37,35 @@ import type {
   AiControllerEntry,
   AiExtendedError,
   AiRuntimeConfig,
+  AiTokenUsageMeta,
   CleanBatchItem,
   DebugLogEntry,
   InflightBatchEntry
 } from "./types.ts";
 
+export {
+  appendDebug,
+  clearDebugLogs,
+  debugHydrated,
+  debugLogs,
+  exportDebugLogs,
+  rememberDebugSecrets
+} from "./diagnostics-store.ts";
+export {
+  aiTokenScopeKey,
+  currentAiTokenUsage,
+  recordAiTokenUsage,
+  resetAiTokenUsage,
+  setAiTokenPricing
+} from "./token-usage.ts";
+export type { StoredAiTokenUsage } from "./token-usage.ts";
+export { utf8ByteLength };
 export type {
   AiBatchSubscriber,
   AiControllerEntry,
   AiExtendedError,
   AiRuntimeConfig,
+  AiTokenUsageMeta,
   CleanBatchItem,
   DebugLogEntry,
   InflightBatchEntry
@@ -55,9 +75,6 @@ export const AI_BATCH_INFLIGHT = new Map<string, InflightBatchEntry>();
 
 export const AI_TIMEOUT_FAST_MS = 30000;
 export const AI_TIMEOUT_THINKING_MS = 90000;
-// Waiting for response headers is a different failure mode from consuming a
-// healthy SSE body. Retry a dead route promptly while still allowing the
-// complete response body to use the normal model deadline.
 export const AI_CONNECT_TIMEOUT_URGENT_MS = 8000;
 export const AI_CONNECT_TIMEOUT_PREFETCH_MS = 12000;
 export const AI_STREAM_COMPLETION_GRACE_MS = 750;
@@ -69,39 +86,15 @@ export { AI_PROMPT_CACHE_VERSION };
 const AI_RESPONSE_CACHE_KEY = "ytdsAiResponseCacheV1";
 const AI_RESPONSE_CACHE_MAX_ENTRIES = 96;
 const AI_RESPONSE_CACHE_MAX_CHARS = 2000000;
-const AI_TOKEN_USAGE_KEY = "ytdsAiTokenUsageV1";
 export const AI_RETRY_AFTER_ATTEMPT_MAX_MS = 10000;
 export const AI_RETRY_AFTER_FINAL_MAX_MS = 60000;
 const AI_RETRY_BACKOFF_BASE_MS = 600;
 const AI_RETRY_BACKOFF_MAX_MS = 5000;
 const AI_RETRY_JITTER_MS = 250;
-const DEBUG_FLUSH_DEBOUNCE_MS = 500;
+const MAX_CLEAR_VIDEO_HISTORY = 200;
 
-// chrome.storage.session has a 10 MB quota in Chromium >= 112 (manifest sets
-// that minimum, though forks may omit it) — degrade to in-memory state.
 const sessionStore = (chrome.storage && chrome.storage.session) || null;
-const debugStore = sessionStore || (chrome.storage && chrome.storage.local) || null;
-// Keep enough headroom for a 30-minute reproduction at the current event
-// rate. Detailed request/response/display payloads are retained in memory
-// below, while session persistence is bounded well below Chrome's 10 MB quota
-// so it never starves response cache, token usage, or status storage.
-const DEBUG_MIN_RETENTION_MS = 30 * 60 * 1000;
-const DEBUG_RETENTION_MS = DEBUG_MIN_RETENTION_MS + 15 * 60 * 1000;
-const DEBUG_MAX = 50000;
-const DEBUG_MAX_CHARS = 24000000;
-const DEBUG_PERSIST_MAX_CHARS = 3500000;
-const DEBUG_MAX_ENTRY_CHARS = 120000;
-const DEBUG_BUNDLE_SCHEMA_VERSION = 1;
 
-export let debugLogs: DebugLogEntry[] = [];
-let debugChars = 0;
-let debugPending: DebugLogEntry[] = [];
-const debugSeenSecrets = new Set<string>();
-let debugKnownSecrets: string[] = [];
-let debugReady = false;
-let debugFlushTimer: ReturnType<typeof setTimeout> | null = null;
-let debugPersistChain: Promise<unknown> = Promise.resolve();
-let debugSequence = 0;
 export const aiActiveByTab = new Map<string, { active: number }>();
 export const aiControllers = new Map<number, Set<AiControllerEntry>>();
 const aiResponseCache = new Map<string, { value: { translations: TranslationItem[]; deferredIds: string[] }; chars: number }>();
@@ -109,213 +102,8 @@ let aiResponseCacheChars = 0;
 let aiResponseCacheGeneration = 0;
 let aiResponseCachePersist: Promise<unknown> = Promise.resolve();
 
-interface StoredAiTokenUsage extends AiTokenUsage {
-  reportedRequests: number;
-  unreportedRequests: number;
-  updatedAt: number;
-  [key: string]: number;
-}
-
-const emptyAiTokenUsage = (): StoredAiTokenUsage => ({
-  promptTokens: 0,
-  completionTokens: 0,
-  totalTokens: 0,
-  cacheHitTokens: 0,
-  cacheMissTokens: 0,
-  reasoningTokens: 0,
-  reportedRequests: 0,
-  unreportedRequests: 0,
-  updatedAt: 0
-});
-let aiTokenUsage: StoredAiTokenUsage = emptyAiTokenUsage();
-let aiTokenUsagePersist: Promise<unknown> = Promise.resolve();
-
 export function parseStrictFiniteNumber(value: unknown): number {
-  if (typeof value !== "number" && typeof value !== "string") return NaN;
-  if (typeof value === "string" && value.trim() === "") return NaN;
-  const num = Number(value);
-  return Number.isFinite(num) ? num : NaN;
-}
-
-const aiTokenUsageReady = sessionStore
-  ? sessionStore.get({ [AI_TOKEN_USAGE_KEY]: null }).then((got) => {
-      const stored = got && (got[AI_TOKEN_USAGE_KEY] as Record<string, unknown> | null);
-      if (!stored || typeof stored !== "object") return;
-      for (const key of Object.keys(aiTokenUsage)) {
-        const value = parseStrictFiniteNumber(stored[key]);
-        if (Number.isFinite(value)) aiTokenUsage[key] = Math.max(0, Math.round(value));
-      }
-    }).catch(() => {})
-  : Promise.resolve();
-
-function debugSecretsFromLocalStorage(stored: Record<string, unknown> | null | undefined): string[] {
-  const secrets = new Set<string>();
-  const add = (value: unknown) => {
-    const text = String(value || "").trim();
-    if (text.length >= 4) secrets.add(text);
-  };
-  const keys = stored && stored.aiApiKeys;
-  if (keys && typeof keys === "object") Object.values(keys as Record<string, unknown>).forEach(add);
-  const profileStore = stored && (stored.aiConfigProfileStoreV1 as { profiles?: unknown[] } | null);
-  const profiles = profileStore && Array.isArray(profileStore.profiles)
-    ? profileStore.profiles : [];
-  for (const profile of profiles) add(profile && (profile as Record<string, unknown>).apiKey);
-  return Array.from(secrets).sort((a, b) => b.length - a.length);
-}
-
-export function rememberDebugSecrets(values: unknown): void {
-  for (const secret of Array.isArray(values) ? values : []) {
-    const text = String(secret || "").trim();
-    if (text.length >= 4) debugSeenSecrets.add(text);
-  }
-  debugKnownSecrets = Array.from(debugSeenSecrets).sort((a, b) => b.length - a.length);
-}
-
-async function refreshDebugKnownSecrets(): Promise<void> {
-  const localStore = chrome.storage && chrome.storage.local;
-  if (!localStore) return;
-  try {
-    const stored = await localStore.get({
-      aiApiKeys: {}, aiConfigProfileStoreV1: null
-    });
-    rememberDebugSecrets(debugSecretsFromLocalStorage(stored));
-  } catch (_e) { /* keep previously remembered secrets */ }
-}
-
-function sanitizeDebugValue(value: unknown): unknown {
-  return sanitizeDiagnosticValue(value, {
-    secrets: debugKnownSecrets,
-    maxArray: 512,
-    maxKeys: 128,
-    maxStringChars: 30000
-  });
-}
-
-function sanitizeDebugEntry(entry: unknown): DebugLogEntry {
-  const value = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
-  const event = String(sanitizeDebugValue(value.event || "event")).slice(0, 96);
-  const data = sanitizeDebugValue(value.data == null ? null : value.data);
-  const seq = parseStrictFiniteNumber(value.sequence);
-  return {
-    protocolVersion: DEBUG_BUNDLE_SCHEMA_VERSION,
-    sequence: Number.isFinite(seq) ? Math.max(0, Math.floor(seq)) : 0,
-    ts: String(sanitizeDebugValue(value.ts || new Date().toISOString())).slice(0, 48),
-    scope: String(sanitizeDebugValue(value.scope || "background")).slice(0, 48),
-    event,
-    data
-  };
-}
-
-const debugEntrySizes = new WeakMap<object, number>();
-
-export function utf8ByteLength(text: string): number {
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) { bytes += 4; i++; }
-    else bytes += 3;
-  }
-  return bytes;
-}
-
-function debugEntryCharSize(entry: DebugLogEntry | null | undefined): number {
-  if (!entry || typeof entry !== "object") return 0;
-  const cached = debugEntrySizes.get(entry);
-  if (typeof cached === "number") return cached;
-  let size = 0;
-  try { size = utf8ByteLength(JSON.stringify(entry)); } catch (_e) { size = 0; }
-  debugEntrySizes.set(entry, size);
-  return size;
-}
-
-export const debugHydrated = refreshDebugKnownSecrets().then(async () => {
-  let storedLogs: Record<string, unknown>[] = [];
-  if (debugStore) {
-    try {
-      const got = await debugStore.get({ ytdsDebugLogs: [] });
-      storedLogs = Array.isArray(got && got.ytdsDebugLogs)
-        ? (got.ytdsDebugLogs as Record<string, unknown>[]).slice(-DEBUG_MAX) : [];
-    } catch (_e) { /* in-memory diagnostics still work */ }
-  }
-  const hadPending = debugPending.length > 0;
-  let rawStoredJson = "";
-  if (storedLogs.length) {
-    try { rawStoredJson = JSON.stringify(storedLogs); } catch (_e) { rawStoredJson = ""; }
-  }
-  let maxSeq = 0;
-  const hydratedStored = storedLogs.map((entry) => {
-    const existingSeq = parseStrictFiniteNumber(entry && entry.sequence);
-    const seq = Number.isInteger(existingSeq) && existingSeq > 0 ? existingSeq : ++maxSeq;
-    if (seq > maxSeq) maxSeq = seq;
-    return sanitizeDebugEntry({ ...entry, sequence: seq });
-  });
-  debugSequence = maxSeq;
-  const hydratedPending = debugPending.map((entry) =>
-    sanitizeDebugEntry({ ...entry, sequence: ++debugSequence }));
-  debugLogs = [...hydratedStored, ...hydratedPending];
-  debugPending = [];
-  debugReady = true;
-  debugChars = debugLogs.reduce((n, entry) => n + debugEntryCharSize(entry), 0);
-  trimDebugLogs();
-  let changedStored = false;
-  if (!hadPending && storedLogs.length > 0) {
-    try { changedStored = JSON.stringify(debugLogs) !== rawStoredJson; }
-    catch (_e) { changedStored = true; }
-  }
-  if ((hadPending || changedStored) && debugStore) void persistDebugLogs();
-}).catch(() => { debugReady = true; });
-
-function persistedDebugLogsSlice(): DebugLogEntry[] {
-  const maxEntries = Math.min(debugLogs.length, DEBUG_MAX);
-  const out: DebugLogEntry[] = [];
-  let chars = 0;
-  for (let i = debugLogs.length - 1; i >= debugLogs.length - maxEntries; i--) {
-    const entry = debugLogs[i];
-    const size = debugEntryCharSize(entry) + 2;
-    if (out.length && chars + size > DEBUG_PERSIST_MAX_CHARS) break;
-    out.push(entry);
-    chars += size;
-  }
-  return out.reverse();
-}
-
-function persistDebugLogs(): Promise<unknown> {
-  if (!debugStore || !debugReady) return Promise.resolve();
-  const snapshot = persistedDebugLogsSlice();
-  debugPersistChain = debugPersistChain.catch(() => {}).then(() =>
-    debugStore.set({ ytdsDebugLogs: snapshot })
-  );
-  return debugPersistChain.catch(() => {});
-}
-
-if (chrome.storage && chrome.storage.onChanged &&
-    typeof chrome.storage.onChanged.addListener === "function") {
-  chrome.storage.onChanged.addListener((changes, areaName) => {
-    const credentialKeys = new Set(["aiApiKeys", "aiConfigProfileStoreV1"]);
-    if (areaName !== "local" || !Object.keys(changes || {}).some(
-      (key) => credentialKeys.has(key)
-    )) return;
-    const oldCredentials: Record<string, unknown> = {};
-    const newCredentials: Record<string, unknown> = {};
-    for (const key of credentialKeys) {
-      if (changes[key]) {
-        oldCredentials[key] = changes[key].oldValue;
-        newCredentials[key] = changes[key].newValue;
-      }
-    }
-    rememberDebugSecrets([
-      ...debugSecretsFromLocalStorage(oldCredentials),
-      ...debugSecretsFromLocalStorage(newCredentials)
-    ]);
-    Promise.all([debugHydrated, refreshDebugKnownSecrets()]).then(() => {
-      debugLogs = debugLogs.map(sanitizeDebugEntry);
-      debugChars = debugLogs.reduce((n, entry) => n + debugEntryCharSize(entry), 0);
-      trimDebugLogs();
-      return persistDebugLogs();
-    }).catch(() => {});
-  });
+  return parseFiniteNumber(value);
 }
 
 const aiResponseCacheReady = sessionStore
@@ -352,43 +140,6 @@ function trimAiResponseCache(): void {
     aiResponseCacheChars -= Number(first[1] && first[1].chars) || 0;
   }
   if (aiResponseCacheChars < 0) aiResponseCacheChars = 0;
-}
-
-function persistAiTokenUsage(snapshot: StoredAiTokenUsage): Promise<unknown> {
-  if (!sessionStore) return Promise.resolve();
-  aiTokenUsagePersist = aiTokenUsagePersist.catch(() => {}).then(() =>
-    sessionStore.set({ [AI_TOKEN_USAGE_KEY]: snapshot })
-  );
-  return aiTokenUsagePersist.catch(() => {});
-}
-
-export async function recordAiTokenUsage(rawUsage: unknown): Promise<AiTokenUsage | null> {
-  await aiTokenUsageReady;
-  const usage = normalizeAiTokenUsage(rawUsage);
-  if (usage) {
-    for (const key of [
-      "promptTokens", "completionTokens", "totalTokens",
-      "cacheHitTokens", "cacheMissTokens", "reasoningTokens"
-    ] as const) aiTokenUsage[key] += usage[key];
-    aiTokenUsage.reportedRequests++;
-  } else {
-    aiTokenUsage.unreportedRequests++;
-  }
-  aiTokenUsage.updatedAt = Date.now();
-  await persistAiTokenUsage({ ...aiTokenUsage });
-  return usage;
-}
-
-export async function currentAiTokenUsage(): Promise<StoredAiTokenUsage> {
-  await aiTokenUsageReady;
-  return { ...aiTokenUsage };
-}
-
-export async function resetAiTokenUsage(): Promise<StoredAiTokenUsage> {
-  await aiTokenUsageReady;
-  aiTokenUsage = emptyAiTokenUsage();
-  await persistAiTokenUsage({ ...aiTokenUsage });
-  return { ...aiTokenUsage };
 }
 
 function persistAiResponseCache(): Promise<unknown> {
@@ -434,8 +185,10 @@ export function aiResponseCacheId(
     ? compressVideoMetadataForPrompt(promptContext.videoMetadata) : "";
   const glossaryFp = promptContext && promptContext.channelGlossary
     ? channelGlossaryFingerprint(promptContext.channelGlossary) : "";
+  const providerType = normalizeAiProviderType(config.providerType, "openai");
   const canonical = JSON.stringify({
     version: AI_PROMPT_CACHE_VERSION,
+    ...(providerType !== "openai" ? { providerType } : {}),
     endpoint: String(config.endpoint || ""),
     endpointKind: String(config.endpointKind || ""),
     model: String(config.model || ""),
@@ -443,9 +196,6 @@ export function aiResponseCacheId(
     targetLang: String(targetLang || ""),
     sourceLang: String(sourceLang || ""),
     current: compactAiPromptCueRows(currentItems),
-    // The model sees request-local positions, but cached translations still
-    // contain the caller's absolute IDs. Keep those coordinates in the cache
-    // identity so equal text at different timeline locations cannot collide.
     absoluteIds: currentItems.map((item) => String((item && item.id) || "")),
     past: compactAiPromptContextRows(preparedContext.past),
     future: compactAiPromptContextRows(preparedContext.future),
@@ -476,9 +226,7 @@ function cloneCachedTranslations(
   const source = value && Array.isArray(value.translations) ? value.translations : [];
   const deferred = value && Array.isArray(value.deferredIds) ? value.deferredIds.slice() : [];
   const translations: TranslationListResult = source.map(cloneTranslationItem);
-  Object.defineProperty(translations, "deferredIds", {
-    value: deferred
-  });
+  Object.defineProperty(translations, "deferredIds", { value: deferred });
   Object.defineProperty(translations, "httpDiagnostics", {
     value: { attempts: [], cacheHit: !!cacheHit }
   });
@@ -533,13 +281,57 @@ function cancelAiTranslationsForVideo(videoId: string): void {
   }
 }
 
+function buildNextClearState(
+  prevRaw: unknown,
+  videoId: string,
+  now: number
+): CacheClearState {
+  const prev = prevRaw && typeof prevRaw === "object"
+    ? (prevRaw as Record<string, unknown>) : null;
+  const parsedRev = parseFiniteNumber(prev && prev.rev);
+  const prevRev = Number.isFinite(parsedRev) ? Math.max(0, Math.floor(parsedRev)) : 0;
+  const nextRev = prevRev + 1;
+  const parsedAll = parseFiniteNumber(prev && prev.allRev);
+  const legacyAll = !prev || !prev.videoId ? prevRev : 0;
+  const prevAllRev = Number.isFinite(parsedAll) ? Math.max(0, Math.floor(parsedAll)) : legacyAll;
+  const prevByVideo: Record<string, number> = {};
+  if (prev && prev.byVideo && typeof prev.byVideo === "object" && !Array.isArray(prev.byVideo)) {
+    for (const [vid, r] of Object.entries(prev.byVideo as Record<string, unknown>)) {
+      const n = parseFiniteNumber(r);
+      if (/^[A-Za-z0-9_-]{6,32}$/.test(vid) && Number.isFinite(n) && n > 0) {
+        prevByVideo[vid] = Math.floor(n);
+      }
+    }
+  } else if (prev && typeof prev.videoId === "string" &&
+      /^[A-Za-z0-9_-]{6,32}$/.test(prev.videoId) && prevRev > 0) {
+    prevByVideo[prev.videoId] = prevRev;
+  }
+  if (!videoId) {
+    return { rev: nextRev, allRev: nextRev, videoId: "", byVideo: {}, at: now };
+  }
+  prevByVideo[videoId] = nextRev;
+  const trimmedEntries = Object.entries(prevByVideo)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_CLEAR_VIDEO_HISTORY);
+  return {
+    rev: nextRev,
+    allRev: prevAllRev,
+    videoId,
+    byVideo: Object.fromEntries(trimmedEntries),
+    at: now
+  };
+}
+
 export async function clearAiTranslationCache(videoIdValue?: unknown): Promise<{
   clearedVideos: number;
   clearedResponses: number;
   videoId: string;
 }> {
   const rawVideoId = String(videoIdValue == null ? "" : videoIdValue).trim();
-  const videoId = rawVideoId && /^[A-Za-z0-9_-]{6,32}$/.test(rawVideoId) ? rawVideoId : "";
+  if (rawVideoId && !/^[A-Za-z0-9_-]{6,32}$/.test(rawVideoId)) {
+    throw new Error("invalid video id");
+  }
+  const videoId = rawVideoId;
   cancelAiTranslationsForVideo(videoId);
   await aiResponseCacheReady;
   aiResponseCacheGeneration++;
@@ -591,117 +383,15 @@ export async function clearAiTranslationCache(videoIdValue?: unknown): Promise<{
       if (indexChanged) await localStore.set({ [indexKey]: index }).catch(() => {});
     }
     const gotRev = await localStore.get({ [clearRevKey]: null }).catch(() => ({} as Record<string, unknown>));
-    const revObj = gotRev && (gotRev[clearRevKey] as { rev?: unknown } | null);
-    const parsedRev = parseStrictFiniteNumber(revObj && revObj.rev);
-    const prevRev = Number.isFinite(parsedRev) ? Math.max(0, Math.floor(parsedRev)) : 0;
-    await localStore.set({
-      [clearRevKey]: { rev: prevRev + 1, videoId, at: Date.now() }
-    }).catch(() => {});
+    const nextState = buildNextClearState(gotRev && gotRev[clearRevKey], videoId, Date.now());
+    await localStore.set({ [clearRevKey]: nextState }).catch(() => {});
   };
   if (typeof enqueueAiLedgerTx === "function") await enqueueAiLedgerTx(runClear);
   else await runClear();
   return { clearedVideos, clearedResponses, videoId };
 }
 
-export function appendDebug(scope: string, event: string, data: unknown): void {
-  let entry = sanitizeDebugEntry({
-    sequence: ++debugSequence,
-    ts: new Date().toISOString(),
-    scope: String(scope || "background"),
-    event: String(event || "event"),
-    data: data == null ? null : data
-  });
-  let serialized = "";
-  try { serialized = JSON.stringify(entry); } catch (_e) { serialized = ""; }
-  if (!serialized || serialized.length > DEBUG_MAX_ENTRY_CHARS) {
-    entry = sanitizeDebugEntry({
-      sequence: entry.sequence,
-      ts: entry.ts,
-      scope: entry.scope,
-      event: entry.event,
-      data: {
-        truncated: true,
-        originalChars: serialized.length,
-        keys: data && typeof data === "object" ? Object.keys(data as Record<string, unknown>).slice(0, 24) : []
-      }
-    });
-    serialized = JSON.stringify(entry);
-  }
-  const entryBytes = utf8ByteLength(serialized);
-  debugEntrySizes.set(entry, entryBytes);
-  if (!debugReady) {
-    if (debugPending.length < DEBUG_MAX) debugPending.push(entry);
-    return;
-  }
-  debugLogs.push(entry);
-  debugChars += entryBytes;
-  trimDebugLogs();
-  if (!debugStore || debugFlushTimer) return;
-  debugFlushTimer = setTimeout(() => {
-    debugFlushTimer = null;
-    void persistDebugLogs();
-  }, DEBUG_FLUSH_DEBOUNCE_MS);
-}
-
-function trimDebugLogs(): void {
-  const cutoff = Date.now() - DEBUG_RETENTION_MS;
-  const isTooOld = (entry: DebugLogEntry) => {
-    const timestamp = Date.parse(String((entry && entry.ts) || ""));
-    return Number.isFinite(timestamp) && timestamp < cutoff;
-  };
-  let drop = 0;
-  while (drop < debugLogs.length &&
-      (debugLogs.length - drop > DEBUG_MAX || debugChars > DEBUG_MAX_CHARS ||
-       isTooOld(debugLogs[drop]))) {
-    debugChars -= debugEntryCharSize(debugLogs[drop]);
-    drop++;
-  }
-  if (drop > 0) debugLogs.splice(0, drop);
-  if (debugChars < 0) debugChars = 0;
-}
-
-export async function exportDebugLogs(): Promise<string> {
-  await debugHydrated;
-  // Re-sanitize at the final boundary so legacy session entries and a key
-  // added after the event was recorded cannot leak through the clipboard.
-  await refreshDebugKnownSecrets();
-  const entries = debugLogs.map(sanitizeDebugEntry);
-  const firstTs = entries.length ? entries[0].ts : "";
-  const lastTs = entries.length ? entries[entries.length - 1].ts : "";
-  const firstMs = Date.parse(firstTs);
-  const lastMs = Date.parse(lastTs);
-  return JSON.stringify({
-    schemaVersion: DEBUG_BUNDLE_SCHEMA_VERSION,
-    exportedAt: new Date().toISOString(),
-    extensionVersion: String(chrome.runtime.getManifest().version || ""),
-    entryCount: entries.length,
-    coverageMs: Number.isFinite(firstMs) && Number.isFinite(lastMs)
-      ? Math.max(0, lastMs - firstMs) : 0,
-    firstEntryAt: firstTs,
-    lastEntryAt: lastTs,
-    entries
-  }, null, 2);
-}
-
-export async function clearDebugLogs(): Promise<void> {
-  await debugHydrated;
-  if (debugFlushTimer) {
-    clearTimeout(debugFlushTimer);
-    debugFlushTimer = null;
-  }
-  debugLogs = [];
-  debugChars = 0;
-  if (debugStore) {
-    debugPersistChain = debugPersistChain.catch(() => {}).then(() =>
-      debugStore.set({ ytdsDebugLogs: [] })
-    );
-    await debugPersistChain.catch(() => {});
-  }
-}
-
 export function senderPageUrls(sender: chrome.runtime.MessageSender | null | undefined): string[] {
-  // tab.url reflects the current SPA location more reliably; sender.url can
-  // still be the restored/home document URL during the browser's first video.
   return [
     sender && sender.tab && sender.tab.url,
     sender && sender.url
@@ -756,15 +446,15 @@ export function cleanBatchItems(value: unknown): CleanBatchItem[] | null {
     const id = String(entry && entry.id);
     const cueId = String(entry && entry.cueId);
     const text = cleanText(entry && entry.text);
-    const startMs = parseStrictFiniteNumber(entry && entry.startMs);
-    const endMs = parseStrictFiniteNumber(entry && entry.endMs);
+    const startMs = parseFiniteNumber(entry && entry.startMs);
+    const endMs = parseFiniteNumber(entry && entry.endMs);
     totalChars += text.length;
     if (!/^\d{1,8}$/.test(id) || !/^\d{1,8}$/.test(cueId) || seen.has(id) || !text ||
         totalChars > MAX_BATCH_TOTAL_CHARS ||
         !Number.isFinite(startMs) || !Number.isFinite(endMs) ||
         startMs < 0 || endMs < startMs || endMs > 7 * 24 * 60 * 60 * 1000) return null;
     seen.add(id);
-    const pauseMs = parseStrictFiniteNumber(entry && entry.pauseAfterMs);
+    const pauseMs = parseFiniteNumber(entry && entry.pauseAfterMs);
     out.push({
       id,
       cueId,
@@ -813,8 +503,6 @@ export function persistAiStatus(kind: string, errorCode: string): void {
   sessionStore.set({
     ytdsAiStatus: kind ? {
       kind,
-      // The popup only needs the normalized code. Do not persist provider
-      // error text, which may echo prompt data or credentials.
       message: "",
       errorCode: String(errorCode || "").slice(0, 64),
       ts: Date.now()
@@ -845,15 +533,13 @@ export function retryDelayMs(res: Response | null | undefined, attempt: number):
     Math.round(Math.random() * AI_RETRY_JITTER_MS);
 }
 
-// A newly granted API host is new request material: bump the shared revision
-// so open video tabs retry, even if the popup closed during the prompt.
 if (chrome.permissions && chrome.permissions.onAdded &&
     typeof chrome.permissions.onAdded.addListener === "function") {
   chrome.permissions.onAdded.addListener(async (granted) => {
     if (!granted || !Array.isArray(granted.origins) || !granted.origins.length) return;
     try {
       const stored = await chrome.storage.sync.get({ aiExtraBodyRevision: 0 });
-      const prevRev = parseStrictFiniteNumber(stored.aiExtraBodyRevision);
+      const prevRev = parseFiniteNumber(stored.aiExtraBodyRevision);
       await chrome.storage.sync.set({
         aiExtraBodyRevision: (Number.isFinite(prevRev) ? Math.max(0, Math.floor(prevRev)) : 0) + 1
       });

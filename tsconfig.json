@@ -9,7 +9,7 @@
     "erasableSyntaxOnly": true,
     "isolatedModules": true,
     "strict": true,
-    "noUnusedLocals": false,
+    "noUnusedLocals": true,
     "noUnusedParameters": false,
     "skipLibCheck": true,
     "types": ["chrome"]

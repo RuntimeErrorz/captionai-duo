@@ -21,6 +21,8 @@ const SHARED_FILES = Object.freeze([
   "shared/alignment.ts",
   "shared/display.ts",
   "shared/stream.ts",
+  "shared/video-metadata.ts",
+  "shared/glossary.ts",
   "shared/context-metadata.ts",
   "shared/transcript.ts",
   "shared/index.ts"
@@ -29,7 +31,10 @@ const SHARED_FILES = Object.freeze([
 const CONTENT_FILES = Object.freeze([
   "content/types.ts",
   "content/dom-hooks.ts",
+  "content/session-state.ts",
+  "content/overlay.ts",
   "content/state-ui.ts",
+  "content/watch-host.ts",
   "content/cue-recovery.ts",
   "content/player-toggle.ts",
   "content/diagnostics.ts",
@@ -43,8 +48,10 @@ const CONTENT_FILES = Object.freeze([
   "content/semantic-lookahead.ts",
   "content/semantic-progress.ts",
   "content/semantic.ts",
+  "content/semantic-retranslate.ts",
   "content/translation-ledger.ts",
   "content/transcript-data.ts",
+  "content/transcript-sidebar-dom.ts",
   "content/transcript-sidebar.ts",
   "content/cue-indicator.ts",
   "content/export.ts",
@@ -56,13 +63,18 @@ const CONTENT_FILES = Object.freeze([
 
 const BACKGROUND_FILES = Object.freeze([
   "background/types.ts",
+  "background/diagnostics-store.ts",
+  "background/token-usage.ts",
+  "background/ledger.ts",
   "background/state.ts",
   "background/network.ts",
   "background/rate-limit.ts",
+  "background/provider-adapters.ts",
+  "background/sse.ts",
   "background/http.ts",
+  "background/jsonl-observer.ts",
   "background/translation.ts",
   "background/glossary.ts",
-  "background/ledger.ts",
   "background/messages.ts",
   "background/index.ts",
   "background/sim-entry.ts"
@@ -85,12 +97,14 @@ const MAIN_SHARED_FILES = Object.freeze([
 ]);
 
 const MAIN_FILES = Object.freeze([
+  "inject/player-adapter.ts",
   "inject/caption-tracks.ts",
   "inject/video-metadata.ts",
   "inject/track-transport.ts",
   "inject/translation-track.ts",
   "inject/network-hooks.ts",
   "inject/player-session.ts",
+  "inject/source-track.ts",
   "inject/index.ts"
 ]);
 
@@ -182,6 +196,7 @@ const POPUP_STATE_KEYS = new Set([
   "exportVariant",
   "aiConfigProfileStore",
   "aiConfigProfileReady",
+  "aiDomHydrating",
   "aiConfigProfilePersist",
   "aiExtraBodySavePending",
   "aiExtraBodySaveTimer",
@@ -209,10 +224,35 @@ function loadTsModulesInVm(context, files, options = {}) {
   const fileList = (Array.isArray(files) ? files : [files]).map(normalizeRel);
   const sourceOverrides = options.sources || {};
   const loadedSet = new Set(fileList);
+  if (loadedSet.has("background/state.ts")) {
+    loadedSet.add("background/diagnostics-store.ts");
+    loadedSet.add("background/token-usage.ts");
+  }
+  if (loadedSet.has("background/http.ts")) {
+    loadedSet.add("background/provider-adapters.ts");
+    loadedSet.add("background/sse.ts");
+  }
+  if (loadedSet.has("background/translation.ts")) {
+    loadedSet.add("background/jsonl-observer.ts");
+  }
+  if (loadedSet.has("content/session.ts")) loadedSet.add("content/session-state.ts");
+  if (loadedSet.has("content/state-ui.ts")) loadedSet.add("content/overlay.ts");
+  if (loadedSet.has("content/player-toggle.ts")) loadedSet.add("content/watch-host.ts");
   if (loadedSet.has("content/semantic.ts")) loadedSet.add("content/semantic-progress.ts");
-  if (loadedSet.has("content/transcript-sidebar.ts")) loadedSet.add("content/transcript-data.ts");
+  if (loadedSet.has("content/export.ts")) loadedSet.add("content/transcript-data.ts");
+  if (loadedSet.has("content/transcript-sidebar.ts")) {
+    loadedSet.add("content/transcript-data.ts");
+    loadedSet.add("content/transcript-sidebar-dom.ts");
+    loadedSet.add("content/semantic-retranslate.ts");
+    loadedSet.add("content/watch-host.ts");
+  }
   if (loadedSet.has("popup/index.ts")) {
     for (const f of POPUP_FILES) loadedSet.add(f);
+  }
+  if (loadedSet.has("inject/caption-tracks.ts") ||
+      loadedSet.has("inject/video-metadata.ts") ||
+      loadedSet.has("inject/player-session.ts")) {
+    loadedSet.add("inject/player-adapter.ts");
   }
   if (loadedSet.has("inject/index.ts")) {
     for (const f of MAIN_FILES) loadedSet.add(f);

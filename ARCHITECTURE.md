@@ -18,32 +18,43 @@ an unpacked extension in Chrome.
 - `shared/` contains pure, cross-context TypeScript modules (`types.ts`,
   `youtube-url.ts`, `diagnostics.ts`, `core.ts`, `cues.ts`, `commit-state.ts`,
   `schedule.ts`, `jsonl.ts`, `translation.ts`, `translation-jsonl.ts`,
-  `alignment.ts`, `display.ts`, `stream.ts`), including the mandatory
-  diagnostic redaction boundary. `shared/index.ts` re-exports the public API
-  for tests and tooling.
+  `alignment.ts`, `display.ts`, `stream.ts`, `video-metadata.ts`,
+  `glossary.ts`, `context-metadata.ts`, `transcript.ts`), including the
+  mandatory diagnostic redaction boundary and script-family-aware validation.
+  `shared/index.ts` re-exports the public API for tests and tooling.
 - The MAIN world shares the page's JavaScript realm, so `inject/*` may import
   from `shared/` only via `MAIN_SHARED_FILES` (`shared/youtube-url.ts` plus
-  type-only `shared/types.ts`). The architecture check fails if `inject/*`
-  imports any other `shared/` module.
+  type-only `shared/types.ts`). `scripts/check-architecture.js` enforces the
+  full cross-world import matrix across all five worlds.
 - `content/` contains the isolated-world subtitle runtime: shared types and
-  simulator leaf hooks (`types.ts`, `dom-hooks.ts`), UI state (`state-ui.ts`),
+  simulator leaf hooks (`types.ts`, `dom-hooks.ts`), zero-upward-dependency
+  session state and typed event bus (`session-state.ts`), subtitle overlay DOM
+  and drag/style helpers (`overlay.ts`), UI settings state (`state-ui.ts`),
+  unified watch-page `MutationObserver` host controller (`watch-host.ts`),
   YouTube CC auto-enable and timedtext recovery (`cue-recovery.ts`), player
-  toggle (`player-toggle.ts`), the explicit `captionSession` owner (`session.ts`),
-  versioned diagnostics (`diagnostics.ts`), semantic request/retry ownership
+  toggle (`player-toggle.ts`), session lifecycle transitions (`session.ts`),
+  versioned diagnostics (`diagnostics.ts`), channel/topic glossary hydration and
+  auto-distillation (`channel-glossary.ts`), scheduling policy
+  (`semantic-policy.ts`), cue playback and seeking (`cue-playback.ts`), display
+  pagination (`display.ts`), semantic request/retry ownership
   (`semantic-requests.ts`: the only writer of request owners and retry holds),
   batch-result commit and retry (`semantic-results.ts`), commit-lane lookahead
   and request-limited region spans (`semantic-lookahead.ts`), streamed JSONL
   progress recovery (`semantic-progress.ts`), semantic timeline and request
-  pipeline (`semantic.ts`), the per-video translation ledger
-  (`translation-ledger.ts`), cue indicator (`cue-indicator.ts`), export
-  (`export.ts`), bridge (`bridge.ts`), lifecycle (`lifecycle.ts`), production
-  entry (`index.ts`), and simulator entry (`sim-entry.ts`).
+  pipeline (`semantic.ts`), targeted sentence/term re-translation
+  (`semantic-retranslate.ts`), delta-flushing per-video translation ledger
+  (`translation-ledger.ts`), transcript data, pure DOM builders, and
+  incremental/virtualized sidebar (`transcript-data.ts`,
+  `transcript-sidebar-dom.ts`, `transcript-sidebar.ts`), cue indicator
+  (`cue-indicator.ts`), export (`export.ts`), `MessageChannel` + fallback bridge
+  (`bridge.ts`), lifecycle (`lifecycle.ts`), production entry (`index.ts`), and
+  simulator entry (`sim-entry.ts`).
 
 ## Translation pipeline invariants
 
 - **Request ownership.** `semanticRequestMeta` holds live request owners;
   `transInflight` is every owner key plus retry holds. Only the ownership
-  functions at the top of `content/semantic-requests.js` change them, and a
+  functions at the top of `content/semantic-requests.ts` change them, and a
   retry hold is a token only its own timer can release.
 - **Seeks keep wanted work.** A seek keeps the commit writer covering the new
   target and every lookahead lane that runs from its region's cursor within
@@ -72,12 +83,14 @@ an unpacked extension in Chrome.
 - **Blocks start at sentences.** A recovered alignment chunk carries its
   sentence start, so a committed block never opens mid-sentence.
 
-- **Output protocol.** Every provider gets the same prompt: one JSONL line
-  per sentence, each chunk `[start,end,"translation"]`. The parser also
-  tolerates end-only `[end,"translation"]` chunks (start implied by the
-  previous chunk) and accepts closed sentences while their line is still
-  streaming. End-only prompting was benchmarked and showed no significant
-  difference, so the prompt stays provider-independent.
+- **Output protocol & multi-provider adapters.** Every provider gets the same
+  prompt: one JSONL line per sentence, each chunk `[start,end,"translation"]`.
+  The parser also tolerates end-only `[end,"translation"]` chunks (start implied
+  by the previous chunk) and accepts closed sentences while their line is still
+  streaming. `background/provider-adapters.ts` and `background/sse.ts` translate
+  that protocol onto native endpoints (OpenAI Chat Completions, Anthropic
+  Messages with prompt caching, Google Gemini native `streamGenerateContent`,
+  and OpenAI Responses API) while surfacing inline `200 OK` SSE error frames.
 - **Stuck is measured, not timed.** `schedule*` (`shared/schedule.ts`)
   decides when a writer is stuck from the provider's measured latency per
   endpoint and model: first streamed progress and committed items per
@@ -93,9 +106,9 @@ an unpacked extension in Chrome.
   chunk on the next sentence's opening word (15-17% of chunks in real Gemini
   replays; uncorrected, the judged segmentation fell from 4.98 to 4.18). The
   parser moves that word to the next unit when the item before it closes a
-  sentence and it opens a capitalized word, unless the closing token is
-  abbreviation-shaped (a capital plus at most two letters, or initials). No
-  word list is used.
+  sentence and it opens a capitalized word in a bicameral script, unless the
+  closing token is abbreviation-shaped (a capital plus at most two letters, or
+  initials). No word list is used.
 - **Chunks tile exactly; a lost count is never healed.** A chunk that starts
   inside the previous one, or whose translation opens with clause
   punctuation (`，`, `、`, `;`, ...), shows the model's positions drifted from
@@ -107,23 +120,41 @@ an unpacked extension in Chrome.
   decides each commit-lane request window from plain numbers. The content
   scheduler, the deterministic simulator (`tests/sim/`) and the tests all run
   it, so a scheduling change is measured exactly as it ships.
-- **Ledger.** Committed units are stored per video in `chrome.storage.local`
-  under a key covering the caption track, target language, provider, model,
-  extra parameters, context sizes and `AI_PROMPT_CACHE_VERSION`, serialized and
-  merged across concurrent tabs by `background/ledger.ts`. A unit is reused
-  only if its source text still matches. Requests wait for the ledger to load
-  (at most 1.5 s), and a commit lane skips committed blocks instead of stopping
-  at them. At most 60 videos / ~4 MB (UTF-8 bytes) are kept, least recently
-  written first out.
-- `background/` contains service-worker types (`types.ts`), state (`state.ts`),
-  serialized translation-ledger persistence (`ledger.ts`), Chromium network
-  diagnostics (`network.ts`), adaptive latency/RPM rate limiting and tab
-  cancellation (`rate-limit.ts`), HTTP transport (`http.ts`), translation
+- **Ledger & versioned cache clearing.** Committed units are stored per video in
+  `chrome.storage.local` under a key covering the caption track, target
+  language, provider protocol, base URL, model, extra parameters, context sizes
+  and `AI_PROMPT_CACHE_VERSION`, delta-flushed by `content/translation-ledger.ts`
+  and serialized/merged across concurrent tabs by `background/ledger.ts`. Cache
+  clears carry versioned `allRev` + per-video `byVideo` revisions so interleaved
+  clears never resurrect cleared entries. A unit is reused only if its source
+  text still matches. Requests wait for the ledger to load (at most 1.5 s), and
+  a commit lane skips committed blocks instead of stopping at them. At most 60
+  videos / ~4 MB (UTF-8 bytes) are kept, least recently written first out.
+- **Single-writer glossary & targeted re-translation.** Glossary writes from
+  popup, sidebar term-lock, and background auto-distillation all serialize
+  through `background/glossary.ts` (`mutateGlossary` + `glossaryWriteChain`).
+  `content/semantic-retranslate.ts` re-translates individual sidebar rows or
+  newly term-locked sentences via `bypassCache: true` and updates in-memory
+  caches, the translation ledger, the active overlay, and the sidebar in place.
+- `background/` contains service-worker types (`types.ts`), diagnostics ring
+  store (`diagnostics-store.ts`), per-scope token usage and local USD pricing
+  (`token-usage.ts`), serialized translation-ledger persistence (`ledger.ts`),
+  shared config/cache state (`state.ts`), two-layer AI glossary distillation,
+  term classification, and serialized mutations (`glossary.ts`), Chromium
+  network diagnostics (`network.ts`), adaptive latency/RPM rate limiting and tab
+  cancellation (`rate-limit.ts`), multi-provider adapters (`provider-adapters.ts`),
+  provider-aware SSE/JSON parser (`sse.ts`), HTTP transport (`http.ts`),
+  streamed JSONL observer (`jsonl-observer.ts`), translation batch orchestrator
   (`translation.ts`), message routing (`messages.ts`), production entry
   (`index.ts`), and simulator entry (`sim-entry.ts`). Network diagnostics
   observe only extension-initiated requests (`tabId: -1`).
+- `inject/player-adapter.ts` abstracts Watch and Shorts player lookup,
+  player-response extraction, and YouTube SPA navigation event subscriptions in
+  the MAIN world.
 - `inject/caption-tracks.ts` catalogs the current video's YouTube caption
   tracks in the MAIN world while keeping proof-bearing URLs private.
+- `inject/video-metadata.ts` extracts video title, channel, description,
+  keywords, and chapters in the MAIN world.
 - `inject/track-transport.ts` fetches and parses proof-bearing json3 tracks in
   the MAIN world for both the source and an optional manual translation track.
 - `inject/translation-track.ts` owns the optional manual translation-track
@@ -132,14 +163,18 @@ an unpacked extension in Chrome.
   hooks in the MAIN world.
 - `inject/player-session.ts` owns player-response lookup, live-stream detection,
   catalog reconciliation, and visibility-aware video polling in the MAIN world.
-- `inject/index.ts` is the MAIN-world timedtext interceptor and caption source
-  loader bundled into `dist/inject.js` as a self-contained IIFE with no
-  bootstrap globals on `window`.
-- `popup/` contains shared popup state/helpers (`state.ts`), local connection
-  profile/configuration logic (`ai-profiles.ts`, `profile-menu.ts`,
-  `config-transfer.ts`), AI connection controls (`ai-controls.ts`, including
-  per-origin host-permission requests), the Tools workspace (`tools.ts`), and
-  the popup controller entry (`index.ts`).
+- `inject/source-track.ts` owns source timedtext capture, refetch, and track
+  quarantine recovery in the MAIN world.
+- `inject/index.ts` is the MAIN-world timedtext interceptor and `MessageChannel`
+  (+ `postMessage` fallback) bridge bundled into `dist/inject.js` as a
+  self-contained IIFE with no bootstrap globals on `window`.
+- `popup/` contains shared popup state/helpers with serialized sync writes
+  (`state.ts`), local connection profile/configuration logic (`ai-profiles.ts`,
+  `profile-menu.ts`, `config-transfer.ts`), AI connection & provider protocol
+  controls (`ai-controls.ts`, including per-origin host-permission requests),
+  the channel/topic glossary manager (`channel-glossary.ts`), the Tools
+  workspace with per-model token/cost dashboard (`tools.ts`), and the popup
+  controller entry (`index.ts`).
 
 ## Permissions
 

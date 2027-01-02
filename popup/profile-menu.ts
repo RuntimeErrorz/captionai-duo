@@ -108,9 +108,11 @@ function wireAiProfileDrag(menu: HTMLElement): void {
     };
     popupState.aiProfileDrag.timer = setTimeout(() => {
       if (!popupState.aiProfileDrag || popupState.aiProfileDrag.item !== item) return;
-      if (item.setPointerCapture) {
+      const captureTarget = typeof menu.setPointerCapture === "function"
+        ? menu : (typeof item.setPointerCapture === "function" ? item : null);
+      if (captureTarget) {
         try {
-          item.setPointerCapture(event.pointerId);
+          captureTarget.setPointerCapture(event.pointerId);
         } catch (_e) {
           cancelAiProfileDrag();
           return;
@@ -149,7 +151,12 @@ function wireAiProfileDrag(menu: HTMLElement): void {
     ? window : menu;
   releaseTarget.addEventListener("pointerup", finishAiProfileDrag as EventListener);
   releaseTarget.addEventListener("pointercancel", finishAiProfileDrag as EventListener);
-  menu.addEventListener("lostpointercapture", cancelAiProfileDrag);
+  menu.addEventListener("lostpointercapture", () => {
+    const drag = popupState.aiProfileDrag;
+    if (!drag) return;
+    if (drag.active) finishAiProfileDrag({ pointerId: drag.pointerId } as PointerEvent);
+    else cancelAiProfileDrag();
+  });
 }
 
 export function wireAiConfigProfileManager(): void {

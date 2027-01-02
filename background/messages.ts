@@ -26,7 +26,8 @@ import {
   parseStrictFiniteNumber,
   persistAiStatus,
   resetAiTokenUsage,
-  senderPageUrls
+  senderPageUrls,
+  setAiTokenPricing
 } from "./state.ts";
 import type { AiExtendedError } from "./state.ts";
 import {
@@ -35,15 +36,31 @@ import {
   promoteAiRequestForSender,
   registerAiController
 } from "./rate-limit.ts";
-import { sendTranslationBatchProgress } from "./http.ts";
 import { aiTranslateBatch } from "./translation.ts";
 import {
   classifyLockedTermTopic,
   distillVideoGlossary,
+  mutateGlossary,
   parseClassifyLockedTermRequest,
   parseGlossaryDistillRequest
 } from "./glossary.ts";
 import { ledgerReadEntry, ledgerWriteEntry } from "./ledger.ts";
+
+export function sendTranslationBatchProgress(
+  sender: chrome.runtime.MessageSender | null | undefined,
+  payload: unknown
+): void {
+  const tabId = sender && sender.tab && sender.tab.id;
+  if (!Number.isInteger(tabId)) return;
+  const callback = () => { void chrome.runtime.lastError; };
+  try {
+    if (sender && Number.isInteger(sender.frameId)) {
+      chrome.tabs.sendMessage(tabId!, payload, { frameId: sender.frameId }, callback);
+    } else {
+      chrome.tabs.sendMessage(tabId!, payload, callback);
+    }
+  } catch (_e) { /* content frame closed or navigated */ }
+}
 
 const AI_REQUEST_ID_PATTERN = /^[A-Za-z0-9:_-]{1,128}$/;
 const DEBUG_MESSAGE_MAX_CHARS = 50000;
@@ -357,14 +374,14 @@ export function batchFailureResponse(
   const httpDiagnostics = (err && err.httpDiagnostics) || { attempts: [] };
   if (batch.debug) appendDebug("background", "batch-error", {
     durationMs: Date.now() - batchStarted,
-    error: aiErrorMessage(err, "AI local concurrency guard busy"),
+    error: aiErrorMessage(err, "AI request failed"),
     errorCode: errorInfo.code,
     providerCode: errorInfo.providerCode,
     httpDiagnostics
   });
   return {
     ok: false,
-    error: aiErrorMessage(err, "AI local concurrency guard busy"),
+    error: aiErrorMessage(err, "AI request failed"),
     errorCode: errorInfo.code,
     providerCode: errorInfo.providerCode,
     netfail: !!(err && err.netfail),
@@ -555,11 +572,36 @@ function handleClassifyLockedTerm(
   );
 }
 
+function handleMutateGlossary(
+  msg: Record<string, unknown>,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: SendResponseFn
+): boolean {
+  const fromExtension = isExtensionPageSender(sender);
+  const fromYoutube = !fromExtension && isYoutubeSender(sender);
+  if (!fromExtension && !fromYoutube) {
+    sendResponse({ ok: false, error: "untrusted sender", errorCode: "AI_UNTRUSTED_SENDER" });
+    return false;
+  }
+  return respondAsync(
+    mutateGlossary(msg, fromExtension),
+    sendResponse,
+    (result) => result
+  );
+}
+
 const RUNTIME_MESSAGE_HANDLERS: Readonly<Record<string, MessageHandler>> = Object.freeze({
   getAiTokenUsage: (_msg, sender, sendResponse) =>
     respondPopupAsync(sender, sendResponse, () => currentAiTokenUsage(), (usage) => ({ ok: true, usage })),
   resetAiTokenUsage: (_msg, sender, sendResponse) =>
     respondPopupAsync(sender, sendResponse, () => resetAiTokenUsage(), (usage) => ({ ok: true, usage })),
+  setAiTokenPricing: (msg, sender, sendResponse) =>
+    respondPopupAsync(
+      sender,
+      sendResponse,
+      () => setAiTokenPricing(msg.scope, msg.pricing),
+      (usage) => ({ ok: true, usage })
+    ),
   debugLog: handleDebugLog,
   getDebugLogs: (_msg, sender, sendResponse) =>
     respondPopupAsync(sender, sendResponse, () => exportDebugLogs(), (logs) => ({ ok: true, logs })),
@@ -570,6 +612,7 @@ const RUNTIME_MESSAGE_HANDLERS: Readonly<Record<string, MessageHandler>> = Objec
   ledgerWrite: handleLedgerWrite,
   distillGlossary: handleDistillGlossary,
   classifyLockedTerm: handleClassifyLockedTerm,
+  mutateGlossary: handleMutateGlossary,
   cancelAiTranslation: handleCancelAiTranslation,
   cancelAiTranslationRequest: handleCancelAiTranslationRequest,
   promoteAiTranslationRequest: handlePromoteAiTranslationRequest,

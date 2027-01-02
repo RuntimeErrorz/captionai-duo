@@ -93,6 +93,23 @@ function makeMockElement(tagName) {
       this.children = [];
       for (const node of nodes) this.appendChild(node);
     },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+        setConnected(child, false);
+      }
+      return child;
+    },
+    contains(target) {
+      if (!target) return false;
+      if (target === this) return true;
+      for (const ch of this.children) {
+        if (ch === target || (typeof ch.contains === "function" && ch.contains(target))) return true;
+      }
+      return false;
+    },
     remove() {
       if (this.parentNode) {
         const idx = this.parentNode.children.indexOf(this);
@@ -559,4 +576,158 @@ test("selecting a word or acronym in the transcript sidebar locks it immediately
   assert.equal(sentRuntime[1].source, "single leg takedown");
   assert.equal(sentRuntime[1].target, "单腿抱摔");
   assert.match(root.querySelectorAll(".ytds-ts-status")[0].textContent, /LLM/);
+});
+
+function makeSimpleSidebarContext(opts = {}) {
+  const secondaryInner = makeMockElement("div");
+  secondaryInner.id = "secondary-inner";
+  secondaryInner.getBoundingClientRect = () => ({ width: 400, height: 800 });
+  setConnected(secondaryInner, true);
+
+  const localData = { ytdsTranscriptSidebarOpen: true };
+  const doc = {
+    body: secondaryInner,
+    documentElement: secondaryInner,
+    createElement: (tag) => makeMockElement(tag),
+    createTextNode: (text) => ({ _isText: true, textContent: String(text) }),
+    createDocumentFragment: () => ({
+      _isFragment: true,
+      children: [],
+      appendChild(ch) { this.children.push(ch); return ch; }
+    }),
+    getElementById: () => null,
+    querySelector: (sel) => (sel.includes("secondary") ? secondaryInner : null),
+    querySelectorAll: (sel) => (sel.includes("secondary") ? [secondaryInner] : [])
+  };
+  const win = { addEventListener() {}, removeEventListener() {}, getSelection: () => null };
+  const context = {
+    Map, Set, Math, Number, String, Array, Object, Promise, JSON, Date,
+    setTimeout, clearTimeout,
+    YTDS_SHARED: shared,
+    document: doc,
+    window: win,
+    location: { href: "https://www.youtube.com/watch?v=abcdefghijk", pathname: "/watch" },
+    chrome: {
+      runtime: { id: "ext-test" },
+      storage: {
+        local: {
+          get: (defaults, cb) => {
+            const out = {};
+            for (const [k, fb] of Object.entries(defaults || {})) {
+              out[k] = k in localData ? structuredClone(localData[k]) : structuredClone(fb);
+            }
+            if (typeof cb === "function") { cb(out); return undefined; }
+            return Promise.resolve(out);
+          },
+          set: (patch) => { Object.assign(localData, structuredClone(patch)); return Promise.resolve(); }
+        }
+      }
+    },
+    settings: { enabled: true, targetLang: "zh-CN", order: "trans-top" },
+    captionSession: {
+      currentVideoId: "abcdefghijk",
+      cueVideoId: "abcdefghijk",
+      cueSourceLang: "en",
+      selectedTranslationTrackId: "ai",
+      cueList: [],
+      sentGroups: [],
+      transCache: new Map(),
+      semanticUnitCache: new Map(),
+      semanticSourceCache: new Map(),
+      channelGlossary: [],
+      videoMetadata: { videoId: "abcdefghijk", channelId: "UC1", channelName: "Ch", title: "T", description: "", chapters: [] }
+    },
+    groupKey: (g) => `abcdefghijk g${g}`,
+    mergeCueTexts: (parts) => parts.map((p) => p.text).join(" "),
+    manualTranslationSelected: () => false,
+    manualTranslationTextAt: () => "",
+    videoTitle: () => "T",
+    extensionContextAlive: () => true,
+    getVideo: () => opts.video || { currentTime: 0, paused: true, play() {} },
+    videoIdFromLocation: () => "abcdefghijk",
+    t: (_k, fb) => fb
+  };
+  vm.createContext(context);
+  return { context, doc, win };
+}
+
+test("transcript sidebar reuses unchanged row DOM nodes and defers destructive repaints during active text selection", async () => {
+  let selectionInsideList = false;
+  const { context, doc, win } = makeSimpleSidebarContext({
+    video: { currentTime: 0.5, paused: false, play() {} }
+  });
+  context.captionSession.cueList = [
+    { start: 0, end: 2000, dur: 2000, text: "Hello world." },
+    { start: 2000, end: 4000, dur: 2000, text: "Second sentence." }
+  ];
+  context.captionSession.sentGroups = [
+    { startIdx: 0, endIdx: 0, start: 0, end: 2000, text: "Hello world.", hardAfter: true },
+    { startIdx: 1, endIdx: 1, start: 2000, end: 4000, text: "Second sentence.", hardAfter: true }
+  ];
+  loadTsModulesInVm(context, ["content/transcript-sidebar.ts"]);
+
+  const root = context.ensureTranscriptSidebar();
+  await Promise.resolve();
+  const listEl = root.querySelectorAll(".ytds-ts-list")[0];
+  doc.getSelection = () => (selectionInsideList ? {
+    isCollapsed: false,
+    toString: () => "Hello",
+    anchorNode: listEl.children[0],
+    focusNode: listEl.children[0]
+  } : { isCollapsed: true, toString: () => "", anchorNode: null, focusNode: null });
+  win.getSelection = doc.getSelection;
+
+  context.notifyTranscriptDataChanged(true);
+  context.syncTranscriptPlayback(500, 0);
+  const firstRowRef = listEl.querySelectorAll(".ytds-ts-item")[0];
+  const secondRowRef = listEl.querySelectorAll(".ytds-ts-item")[1];
+  assert.equal(firstRowRef.dataset.entryId, "raw-0-0");
+  assert.equal(firstRowRef.classList.contains("ytds-ts-active"), true);
+
+  // While user holds a text selection inside listEl, repaint is deferred so selection isn't wiped!
+  selectionInsideList = true;
+  context.captionSession.transCache.set("abcdefghijk g0", "你好世界。");
+  context.captionSession.semanticUnitCache.set("abcdefghijk g0", "semantic-0-0");
+  context.captionSession.semanticSourceCache.set("abcdefghijk g0", "Hello world.");
+  context.notifyTranscriptDataChanged(true);
+  assert.equal(listEl.querySelectorAll(".ytds-ts-item")[0], firstRowRef);
+  assert.equal(firstRowRef.dataset.entryId, "raw-0-0");
+
+  // Once selection clears, repaint runs: row 1 ("raw-1-1") reuses the exact same DOM node,
+  // and active row seamlessly re-resolves from raw-0-0 to semantic-0-0!
+  selectionInsideList = false;
+  context.notifyTranscriptDataChanged(true);
+  const rowsAfter = listEl.querySelectorAll(".ytds-ts-item");
+  assert.equal(rowsAfter[0].dataset.entryId, "semantic-0-0");
+  assert.equal(rowsAfter[0].classList.contains("ytds-ts-active"), true);
+  assert.equal(rowsAfter[1], secondRowRef);
+});
+
+test("transcript sidebar virtualizes long transcripts (>300 entries) into a bounded DOM window", async () => {
+  const { context } = makeSimpleSidebarContext({
+    video: { currentTime: 0, paused: true, play() {} }
+  });
+  for (let i = 0; i < 360; i++) {
+    const start = i * 3000;
+    const end = (i + 1) * 3000;
+    context.captionSession.cueList.push({ start, end, dur: 3000, text: `Line ${i} source text.` });
+    context.captionSession.sentGroups.push({ startIdx: i, endIdx: i, start, end, text: `Line ${i} source text.`, hardAfter: true });
+    context.captionSession.transCache.set(`abcdefghijk g${i}`, `第 ${i} 句译文。`);
+    context.captionSession.semanticUnitCache.set(`abcdefghijk g${i}`, `semantic-${i}-${i}`);
+    context.captionSession.semanticSourceCache.set(`abcdefghijk g${i}`, `Line ${i} source text.`);
+  }
+  loadTsModulesInVm(context, ["content/transcript-sidebar.ts"]);
+
+  const root = context.ensureTranscriptSidebar();
+  await Promise.resolve();
+  const listEl = root.querySelectorAll(".ytds-ts-list")[0];
+  listEl.clientHeight = 400;
+  listEl.scrollTop = 6000;
+  context.notifyTranscriptDataChanged(true);
+
+  const renderedRows = listEl.querySelectorAll(".ytds-ts-item");
+  assert.ok(renderedRows.length > 0 && renderedRows.length < 120,
+    `expected bounded virtualized window, got ${renderedRows.length} rows`);
+  const spacers = listEl.querySelectorAll(".ytds-ts-spacer");
+  assert.equal(spacers.length, 2);
 });

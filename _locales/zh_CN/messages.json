@@ -187,5 +187,20 @@
   "transcriptTermNoChannel": { "message": "未检测到频道信息" },
   "transcriptTermLocked": { "message": "已锁入术语：$1 → $2" },
   "transcriptTermLockedTopic": { "message": "已归入主题「$1」：$2 → $3" },
-  "transcriptTermLockFailed": { "message": "保存术语失败" }
+  "transcriptTermLockFailed": { "message": "保存术语失败" },
+  "transcriptRetranslateRow": { "message": "重新翻译这一句" },
+  "transcriptRetranslating": { "message": "正在重译 $1 句…" },
+  "transcriptRetranslated": { "message": "已重译 $1 句" },
+  "transcriptRetranslateFailed": { "message": "重译失败，请稍后重试" },
+  "transcriptRetranslateMatches": { "message": "立即重译命中句 ($1)" },
+  "aiProviderLabel": { "message": "API 协议" },
+  "aiProviderOpenAI": { "message": "OpenAI 兼容 (Chat Completions)" },
+  "aiProviderAnthropic": { "message": "Anthropic Claude (Messages)" },
+  "aiProviderGemini": { "message": "Google Gemini (原生)" },
+  "aiProviderOpenAIResponses": { "message": "OpenAI Responses API" },
+  "tokenCostEstimate": { "message": "≈ $1" },
+  "tokenPricePerMillion": { "message": "$/1M" },
+  "tokenPriceInput": { "message": "输入" },
+  "tokenPriceOutput": { "message": "输出" },
+  "configIncludeSecrets": { "message": "导出时包含 API 密钥" }
 }

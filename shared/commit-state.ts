@@ -375,6 +375,20 @@ export function commitStateAdvance(
   return true;
 }
 
+// A batch already advanced state.cursor via streaming progress, then finished
+// with deferred items; shrink the next window without moving cursor backwards.
+export function commitStateShrinkForDeferral(
+  state: CommitLaneState | null | undefined,
+  windowItems: unknown
+): boolean {
+  if (!state) return false;
+  state.windowItems = Math.max(1, commitStateInt(windowItems, state.windowItems));
+  state.recoveryWindowItems = false;
+  state.deferralShrunk = true;
+  state.noProgressRange = "";
+  return true;
+}
+
 // A new random-access lane around a target: all old demand is dropped.
 export function commitStateReseed(
   state: CommitLaneState | null | undefined,

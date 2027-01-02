@@ -17,12 +17,12 @@ import {
   semanticCommitState
 } from "./semantic.ts";
 import { aiConfiguredRequestItems, aiMaxSpeculativeRequests } from "./semantic-policy.ts";
+import { aiUnitPreservingSlice } from "./semantic-requests.ts";
 import { captureCaptionSession, captionSession, isCaptionSessionCurrent } from "./session.ts";
 import {
   SEMANTIC_COMMIT_GUARD_ITEMS,
   SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS,
-  settings,
-  strictFiniteNumber
+  settings
 } from "./state-ui.ts";
 import { aiLedgerBlocksRequests, aiSkipCommittedBlock } from "./translation-ledger.ts";
 import type { SemanticRequestMeta, SemanticSpanRegion } from "./types.ts";
@@ -222,12 +222,7 @@ export function distributeAiSpanResponse(
     const state = semanticCommitState(span.regionIndex);
     if (!state) continue;
     if (state.cursor === span.start) {
-      const translations = resp.translations.filter((item) => {
-        const raw = item && item.id;
-        const id = typeof strictFiniteNumber === "function" ? strictFiniteNumber(raw)
-          : (typeof raw === "number" || (typeof raw === "string" && raw.trim() !== "") ? Number(raw) : NaN);
-        return Number.isInteger(id) && id >= span.start && id <= span.end;
-      });
+      const translations = aiUnitPreservingSlice(resp.translations, span.start, span.end);
       if (translations.length) {
         const spanItems = span.end - span.start + 1;
         const spanGuard = semanticEffectiveGuardItems(spanItems, SEMANTIC_COMMIT_GUARD_ITEMS);

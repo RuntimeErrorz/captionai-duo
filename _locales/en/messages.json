@@ -187,5 +187,20 @@
   "transcriptTermNoChannel": { "message": "Channel not detected yet" },
   "transcriptTermLocked": { "message": "Locked term: $1 → $2" },
   "transcriptTermLockedTopic": { "message": "Filed under topic \"$1\": $2 → $3" },
-  "transcriptTermLockFailed": { "message": "Could not save term" }
+  "transcriptTermLockFailed": { "message": "Could not save term" },
+  "transcriptRetranslateRow": { "message": "Re-translate this line" },
+  "transcriptRetranslating": { "message": "Re-translating $1 line(s)…" },
+  "transcriptRetranslated": { "message": "Re-translated $1 line(s)" },
+  "transcriptRetranslateFailed": { "message": "Re-translation failed. Try again." },
+  "transcriptRetranslateMatches": { "message": "Re-translate $1 matching line(s)" },
+  "aiProviderLabel": { "message": "API protocol" },
+  "aiProviderOpenAI": { "message": "OpenAI-compatible (Chat Completions)" },
+  "aiProviderAnthropic": { "message": "Anthropic Claude (Messages)" },
+  "aiProviderGemini": { "message": "Google Gemini (Native)" },
+  "aiProviderOpenAIResponses": { "message": "OpenAI Responses API" },
+  "tokenCostEstimate": { "message": "≈ $1" },
+  "tokenPricePerMillion": { "message": "$/1M" },
+  "tokenPriceInput": { "message": "In" },
+  "tokenPriceOutput": { "message": "Out" },
+  "configIncludeSecrets": { "message": "Include API keys in export" }
 }

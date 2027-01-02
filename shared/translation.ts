@@ -1,6 +1,6 @@
 // Translation response parsing and alignment protocol helpers.
 
-import { isSameLanguage, parseFiniteNumber } from "./core.ts";
+import { isBicameralScript, isSameLanguage, parseFiniteNumber, scriptFamilyOf } from "./core.ts";
 import { compactJsonlCoordinate, extractLeadingSegmentObjects } from "./jsonl.ts";
 import type { PromptCueItem, TranslationListResult } from "./types.ts";
 
@@ -63,10 +63,9 @@ const TRANSLATION_FUNCTION_WORDS: Readonly<Record<string, Set<string>>> = Object
 });
 
 // Exact source echoes are usually a provider failure when the source and
-// target languages differ. Keep this deliberately conservative: short
-// names, acronyms, URLs, numbers, and title-like proper names may validly
-// survive translation. A caller without both language tags cannot prove an
-// echo is wrong, so it leaves the response untouched.
+// target languages differ. Decisions are script-pair-aware: same-script pairs
+// (e.g. Latin<->Latin, Cyrillic<->Cyrillic, Han<->Han) tolerate single-word
+// cognates and short loanwords, while cross-script pairs flag long echoes.
 function isLikelyUntranslated(
   sourceValue: unknown,
   translationValue: unknown,
@@ -81,6 +80,10 @@ function isLikelyUntranslated(
   }
   const sourcePrimary = String(sourceLang).trim().toLowerCase().split(/[-_]/)[0];
   const targetPrimary = String(targetLang).trim().toLowerCase().split(/[-_]/)[0];
+  const sourceFamily = scriptFamilyOf(sourceLang);
+  const targetFamily = scriptFamilyOf(targetLang);
+  const sameScriptFamily = sourceFamily !== "other" && sourceFamily === targetFamily;
+
   // Chinese script conversion (e.g. zh-TW -> zh-CN) legitimately preserves
   // clauses whose characters are identical across both scripts.
   if (sourcePrimary === "zh" && targetPrimary === "zh") return false;
@@ -98,10 +101,16 @@ function isLikelyUntranslated(
         words.every((word) => /^\p{Script=Han}+$/u.test(word))) {
       return false;
     }
+    // Same non-Latin script pairs (e.g. ru<->uk Cyrillic, ar<->fa Arabic) can
+    // share single-word cognates; require multi-word echoes before rejecting.
+    if (sameScriptFamily && !/\s/.test(source) && words.length === 1) return false;
     const letterChars = words.join("").length;
-    return words.length >= 3 || letterChars >= 4;
+    return sameScriptFamily
+      ? (words.length >= 3 || letterChars >= 10)
+      : (words.length >= 3 || letterChars >= 4);
   }
   if (!/\s/.test(source) && words.length === 1) {
+    if (targetFamily === "latin") return false;
     const word = words[0];
     const brandOrAcronym = /^\p{Lu}\p{Ll}+$/u.test(word) ||
       /^[\p{Lu}0-9][\p{Lu}0-9_-]*$/u.test(word) ||
@@ -110,7 +119,7 @@ function isLikelyUntranslated(
   }
   if (words.filter((word) => word.length >= 2).length < 2) return false;
 
-  const titleLike = words.every((word) =>
+  const titleLike = isBicameralScript(sourceFamily) && words.every((word) =>
     /^\p{Lu}\p{Ll}+$/u.test(word) || /^[\p{Lu}0-9][\p{Lu}0-9_-]*$/u.test(word)
   );
   const hasLowercaseWord = words.some((word) =>

@@ -3,25 +3,22 @@
 import {
   AI_DEFAULT_BASE_URL,
   AI_DEFAULT_MODEL,
-  aiChatCompletionBody,
-  aiChatCompletionsUrl,
-  aiCompletionText,
   aiCredentialScope,
   aiEndpointKind,
   aiHostPermissionPattern,
   aiRequestProfileScope,
+  inferAiProviderType,
   normalizeAiBaseUrl,
   normalizeAiContextCount,
+  normalizeAiProviderType,
   normalizeAiRateLimitRpm,
   parseAiExtraBody
 } from "../shared/core.ts";
-import { aiSseEvents } from "../shared/stream.ts";
-import type { ChannelGlossaryEntry, VideoMetadata } from "../shared/types.ts";
+import type { AiProviderType, ChannelGlossaryEntry, VideoMetadata } from "../shared/types.ts";
 import {
   AI_MAX_ATTEMPTS,
   AI_RETRY_AFTER_ATTEMPT_MAX_MS,
   AI_RETRY_AFTER_FINAL_MAX_MS,
-  AI_STREAM_COMPLETION_GRACE_MS,
   appendDebug,
   parseRetryAfterMs,
   recordAiTokenUsage,
@@ -46,27 +43,23 @@ import {
   recordAiFirstByte,
   waitForAiRequestSlot
 } from "./rate-limit.ts";
+import {
+  buildProviderRequest,
+  resolveProviderEndpointUrl
+} from "./provider-adapters.ts";
+import {
+  readBoundedResponseText,
+  readNonSseResponse,
+  readSseResponse
+} from "./sse.ts";
+import type {
+  AiStreamAttemptResult,
+  StreamControlSignal,
+  TextDeltaHandler
+} from "./sse.ts";
 
-export interface StreamControlSignal {
-  stop?: boolean;
-  reason?: string;
-  coverageComplete?: boolean;
-  protocolDone?: boolean;
-}
-
-export type TextDeltaHandler = (delta: string, flush: boolean) => StreamControlSignal | void;
-
-export interface AiStreamAttemptResult {
-  response: Response;
-  text: string;
-  usage?: unknown;
-  finishReason?: string;
-  streamed?: boolean;
-  earlyStopped?: boolean;
-  earlyStopReason?: string;
-  firstByteMs: number;
-  totalMs: number;
-}
+export { readBoundedResponseText, readNonSseResponse, readSseResponse };
+export type { AiStreamAttemptResult, StreamControlSignal, TextDeltaHandler };
 
 export interface AiCompletionTrace {
   debug?: boolean;
@@ -84,220 +77,7 @@ export interface AiCompletionTrace {
   channelGlossary?: ChannelGlossaryEntry[] | null;
 }
 
-function extractCompletionUsage(payload: unknown): unknown {
-  const obj = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
-  if (!obj) return null;
-  const interaction = obj.interaction && typeof obj.interaction === "object"
-    ? (obj.interaction as Record<string, unknown>) : null;
-  return obj.usage || obj.usageMetadata || obj.usage_metadata || (interaction && interaction.usage) || null;
-}
-
-function extractFinishReason(payload: unknown): string {
-  const obj = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
-  const choice = obj && Array.isArray(obj.choices)
-    ? (obj.choices[0] as Record<string, unknown> | undefined) : null;
-  return choice && typeof choice.finish_reason === "string" && choice.finish_reason
-    ? choice.finish_reason.slice(0, 64) : "";
-}
-
-async function readNonSseResponse(
-  response: Response,
-  firstByteMs: number,
-  started: number,
-  onTextDelta?: TextDeltaHandler | null
-): Promise<AiStreamAttemptResult> {
-  const payloadText = await response.text();
-  let payload: unknown;
-  try { payload = JSON.parse(payloadText); }
-  catch (_e) {
-    const error = new Error("AI service returned invalid completion JSON") as AiExtendedError;
-    error.errorCode = "AI_RESPONSE_INVALID_JSON";
-    throw error;
-  }
-  const text = aiCompletionText(payload);
-  if (typeof onTextDelta === "function") onTextDelta(text, true);
-  return {
-    response,
-    text,
-    usage: extractCompletionUsage(payload),
-    finishReason: extractFinishReason(payload),
-    streamed: false,
-    firstByteMs,
-    totalMs: Date.now() - started
-  };
-}
-
-export async function readSseResponse(
-  response: Response,
-  firstByteMs: number,
-  started: number,
-  onTextDelta: TextDeltaHandler | null | undefined,
-  markStopped: (reason: string) => void
-): Promise<AiStreamAttemptResult> {
-  if (!response.body || typeof response.body.getReader !== "function") {
-    const error = new Error("AI streaming response has no readable body") as AiExtendedError;
-    error.errorCode = "AI_STREAM_BODY_UNREADABLE";
-    throw error;
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let content = "";
-  let usage: unknown = null;
-  let finishReason = "";
-  let done = false;
-  let stopDeadline = 0;
-  let earlyStopped = false;
-  let earlyStopReason = "";
-  const applyStreamControl = (control: StreamControlSignal | void): boolean => {
-    if (!control || typeof control !== "object") return false;
-    if ((control.coverageComplete || control.protocolDone) && !stopDeadline) {
-      stopDeadline = Date.now() + AI_STREAM_COMPLETION_GRACE_MS;
-    }
-    if (control.stop) {
-      earlyStopped = true;
-      earlyStopReason = String(control.reason || "observer-stop");
-      return true;
-    }
-    return false;
-  };
-  type ReadOutcome = ReadableStreamReadResult<Uint8Array> | { ytdsGraceExpired: true };
-  const readNextPart = async (): Promise<ReadOutcome> => {
-    if (!stopDeadline) return reader.read();
-    const remainingMs = stopDeadline - Date.now();
-    if (remainingMs <= 0) return { ytdsGraceExpired: true };
-    let graceTimer: ReturnType<typeof setTimeout> | null = null;
-    const readPromise = reader.read();
-    try {
-      const winner = await Promise.race<ReadOutcome>([
-        readPromise,
-        new Promise((resolve) => {
-          graceTimer = setTimeout(
-            () => resolve({ ytdsGraceExpired: true }), remainingMs
-          );
-        })
-      ]);
-      if ("ytdsGraceExpired" in winner && winner.ytdsGraceExpired) readPromise.catch(() => {});
-      return winner;
-    } finally {
-      if (graceTimer) clearTimeout(graceTimer);
-    }
-  };
-  try {
-    while (!done) {
-      const part = await readNextPart();
-      if ("ytdsGraceExpired" in part && part.ytdsGraceExpired) {
-        earlyStopped = true;
-        earlyStopReason = "completion-grace-expired";
-        markStopped(earlyStopReason);
-        try { await reader.cancel(earlyStopReason); } catch (_e) { /* already closed */ }
-        break;
-      }
-      const chunkPart = part as ReadableStreamReadResult<Uint8Array>;
-      buffer += decoder.decode(chunkPart.value || new Uint8Array(), { stream: !chunkPart.done });
-      const parsed = aiSseEvents(buffer, !!chunkPart.done);
-      buffer = parsed.rest;
-      let observerStopped = false;
-      for (const event of parsed.events) {
-        if (event === "[DONE]") {
-          done = true;
-          break;
-        }
-        let chunk: unknown;
-        try { chunk = JSON.parse(event); }
-        catch (_e) {
-          const error = new Error("AI service returned invalid SSE JSON") as AiExtendedError;
-          error.errorCode = "AI_SSE_INVALID_JSON";
-          throw error;
-        }
-        const chunkUsage = extractCompletionUsage(chunk);
-        if (chunkUsage) usage = chunkUsage;
-        const reason = extractFinishReason(chunk);
-        if (reason) finishReason = reason;
-        const delta = aiCompletionText(chunk);
-        content += delta;
-        if (delta && typeof onTextDelta === "function" &&
-            applyStreamControl(onTextDelta(delta, false))) {
-          observerStopped = true;
-          break;
-        }
-      }
-      if (observerStopped) {
-        markStopped(earlyStopReason);
-        try { await reader.cancel(earlyStopReason); } catch (_e) { /* already closed */ }
-        break;
-      }
-      if (done && !chunkPart.done) {
-        markStopped("sse-done");
-        try { await reader.cancel("sse-done"); } catch (_e) { /* already closed */ }
-        break;
-      }
-      if (chunkPart.done) break;
-    }
-  } catch (err: unknown) {
-    // Only mark extension-initiated parse aborts as stopped; a reader.read()
-    // rejection may come from a mid-stream Chromium net::ERR_* failure or an
-    // already-recorded timeout/cancellation whose reason must be preserved.
-    if (err && typeof err === "object" && (err as AiExtendedError).errorCode === "AI_SSE_INVALID_JSON") {
-      markStopped("AI_SSE_INVALID_JSON");
-      try { await reader.cancel("sse-error"); } catch (_e) { /* already closed */ }
-    }
-    throw err;
-  } finally {
-    try { reader.releaseLock(); } catch (_e) { /* already released */ }
-  }
-  // Some compatible servers close a valid SSE body without a final [DONE].
-  if (!done && !content && !finishReason && !usage) {
-    const error = new Error("AI SSE stream ended without content") as AiExtendedError;
-    error.errorCode = "AI_SSE_EMPTY";
-    throw error;
-  }
-  if (!earlyStopped && typeof onTextDelta === "function") onTextDelta("", true);
-  return {
-    response,
-    text: content,
-    usage,
-    streamed: true,
-    finishReason,
-    earlyStopped,
-    earlyStopReason,
-    firstByteMs,
-    totalMs: Date.now() - started
-  };
-}
-
 const AI_ERROR_BODY_MAX_BYTES = 65536;
-
-export async function readBoundedResponseText(response: Response | null | undefined, maxBytes?: number): Promise<string> {
-  const limit = Math.max(1024, Number(maxBytes) || AI_ERROR_BODY_MAX_BYTES);
-  if (!response || !response.body || typeof response.body.getReader !== "function") {
-    const raw = response && typeof response.text === "function" ? await response.text() : "";
-    return String(raw || "").slice(0, limit);
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let bytes = 0;
-  let out = "";
-  try {
-    while (bytes < limit) {
-      const part = await reader.read();
-      if (part.done) break;
-      const chunk = part.value || new Uint8Array();
-      const remaining = limit - bytes;
-      const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
-      bytes += slice.byteLength;
-      out += decoder.decode(slice, { stream: bytes < limit });
-      if (bytes >= limit) {
-        try { await reader.cancel("error-body-limit"); } catch (_e) { /* ignore */ }
-        break;
-      }
-    }
-    out += decoder.decode();
-  } finally {
-    try { reader.releaseLock(); } catch (_e) { /* ignore */ }
-  }
-  return out;
-}
 
 export async function fetchAiStreamWithTimeout(
   url: string,
@@ -306,7 +86,8 @@ export async function fetchAiStreamWithTimeout(
   connectTimeoutMs: number,
   externalSignal?: AbortSignal | null,
   onHeaders?: ((response: Response, firstByteMs: number) => void) | null,
-  onTextDelta?: TextDeltaHandler | null
+  onTextDelta?: TextDeltaHandler | null,
+  providerType?: AiProviderType
 ): Promise<AiStreamAttemptResult> {
   const controller = new AbortController();
   const started = Date.now();
@@ -345,14 +126,14 @@ export async function fetchAiStreamWithTimeout(
     const firstByteMs = Date.now() - started;
     if (typeof onHeaders === "function") onHeaders(response, firstByteMs);
     if (!response.ok) {
-      const text = await readBoundedResponseText(response, AI_ERROR_BODY_MAX_BYTES);
+      const text = await readBoundedResponseText(response, AI_ERROR_BODY_MAX_BYTES, markStopped);
       return { response, text, firstByteMs, totalMs: Date.now() - started };
     }
     const contentType = String(response.headers.get("Content-Type") || "").toLowerCase();
     if (!contentType.includes("text/event-stream")) {
-      return await readNonSseResponse(response, firstByteMs, started, onTextDelta);
+      return await readNonSseResponse(response, firstByteMs, started, onTextDelta, providerType);
     }
-    return await readSseResponse(response, firstByteMs, started, onTextDelta, markStopped);
+    return await readSseResponse(response, firstByteMs, started, onTextDelta, markStopped, providerType);
   } catch (cause: unknown) {
     const c = cause && typeof cause === "object" ? (cause as AiExtendedError) : null;
     const err = new Error((c && c.message) || "AI HTTP attempt failed") as AiExtendedError;
@@ -362,6 +143,7 @@ export async function fetchAiStreamWithTimeout(
     err.timedOut = timedOut;
     err.connectTimedOut = connectTimedOut;
     err.errorCode = String((c && c.errorCode) || "");
+    if (c && c.providerCode) err.providerCode = String(c.providerCode);
     throw err;
   } finally {
     clearTimeout(timer);
@@ -381,6 +163,7 @@ function aiProviderErrorCode(responseText: unknown): string {
   const nestedObj = nested && typeof nested === "object" ? (nested as Record<string, unknown>) : null;
   const candidates = [
     nestedObj ? nestedObj.code : "",
+    nestedObj ? nestedObj.status : "",
     nestedObj ? nestedObj.type : "",
     typeof nested === "string" ? nested : "",
     payload.code,
@@ -409,26 +192,10 @@ function annotateAiHttpError(
   return error;
 }
 
-export function sendTranslationBatchProgress(
-  sender: chrome.runtime.MessageSender | null | undefined,
-  payload: unknown
-): void {
-  const tabId = sender && sender.tab && sender.tab.id;
-  if (!Number.isInteger(tabId)) return;
-  const callback = () => { void chrome.runtime.lastError; };
-  try {
-    if (sender && Number.isInteger(sender.frameId)) {
-      chrome.tabs.sendMessage(tabId!, payload, { frameId: sender.frameId }, callback);
-    } else {
-      chrome.tabs.sendMessage(tabId!, payload, callback);
-    }
-  } catch (_e) { /* content frame closed or navigated */ }
-}
-
 export async function getAiConfig(): Promise<AiRuntimeConfig> {
   const [stored, local] = await Promise.all([
     chrome.storage.sync.get([
-      "aiBaseUrl", "aiModel", "aiRateLimitRpm", "aiContextPast", "aiContextFuture"
+      "aiProviderType", "aiBaseUrl", "aiModel", "aiRateLimitRpm", "aiContextPast", "aiContextFuture"
     ]),
     chrome.storage.local.get({ aiExtraBodyProfiles: {} })
   ]);
@@ -436,15 +203,22 @@ export async function getAiConfig(): Promise<AiRuntimeConfig> {
   const baseUrl = normalizeAiBaseUrl(rawBaseUrl);
   const rawModel = stored.aiModel === undefined ? AI_DEFAULT_MODEL : stored.aiModel;
   const model = String(rawModel == null ? "" : rawModel).trim().slice(0, 160);
+  const inferredProvider = inferAiProviderType(baseUrl);
+  const providerType = stored.aiProviderType === undefined
+    ? inferredProvider
+    : normalizeAiProviderType(stored.aiProviderType, inferredProvider);
   const endpointKind = aiEndpointKind(baseUrl);
   const profiles = local.aiExtraBodyProfiles && typeof local.aiExtraBodyProfiles === "object"
     ? (local.aiExtraBodyProfiles as Record<string, unknown>) : {};
-  const profileScope = aiRequestProfileScope(baseUrl, model);
-  const parsedExtra = parseAiExtraBody(profileScope ? profiles[profileScope] || "" : "");
+  const profileScope = aiRequestProfileScope(baseUrl, model, providerType);
+  const legacyScope = aiRequestProfileScope(baseUrl, model);
+  const rawExtra = (profileScope && profiles[profileScope]) || (legacyScope && profiles[legacyScope]) || "";
+  const parsedExtra = parseAiExtraBody(rawExtra);
   return {
+    providerType,
     endpointKind,
     baseUrl,
-    endpoint: aiChatCompletionsUrl(baseUrl),
+    endpoint: resolveProviderEndpointUrl(baseUrl, providerType, model, true),
     model,
     extraBody: parsedExtra.ok ? parsedExtra.value : {},
     extraBodyCanonical: parsedExtra.ok ? parsedExtra.canonical : "{}",
@@ -460,8 +234,6 @@ export async function aiApiKeyForConfig(config: Partial<AiRuntimeConfig> | null 
   const stored = await chrome.storage.local.get({ aiApiKeys: {} });
   const keys = stored.aiApiKeys && typeof stored.aiApiKeys === "object"
     ? (stored.aiApiKeys as Record<string, unknown>) : {};
-  // A key is optional: local or keyless endpoints work without one, and a
-  // provider that needs it answers 401/403, which is reported as such.
   const key = String(keys[scope] || "").trim();
   if (key && typeof rememberDebugSecrets === "function") rememberDebugSecrets([key]);
   return key;
@@ -480,27 +252,6 @@ export async function ensureAiHostPermission(config: Partial<AiRuntimeConfig>): 
   err.needsPermission = true;
   err.errorCode = "AI_HOST_PERMISSION_MISSING";
   throw err;
-}
-
-function aiCompletionRequestOptions(
-  config: Partial<AiRuntimeConfig>,
-  apiKey: string,
-  messages: unknown,
-  maxTokens?: number,
-  temperature?: number,
-  jsonLines?: boolean
-): { method: string; credentials: RequestCredentials; headers: Record<string, string>; body: string } {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-  return {
-    method: "POST",
-    credentials: "omit",
-    headers,
-    body: JSON.stringify(aiChatCompletionBody(
-      config, messages, maxTokens || 2048, temperature == null ? 0.2 : temperature,
-      { jsonLines }
-    ))
-  };
 }
 
 function recordAiAttemptResult(attemptInfo: Record<string, unknown>, result: AiStreamAttemptResult): void {
@@ -526,7 +277,7 @@ function aiAttemptNetworkError(
   const aborted = !!(cause && (cause.name === "AbortError" || cause.timedOut || cause.connectTimedOut));
   const err = new Error(aborted
     ? (cancelled ? "AI request cancelled" : "AI request timed out")
-    : "AI request failed") as AiExtendedError;
+    : (cause && cause.errorCode === "AI_SSE_PROVIDER_ERROR" && cause.message) || "AI request failed") as AiExtendedError;
   err.netfail = !cancelled;
   err.cancelled = cancelled;
   err.timeout = aborted && !cancelled;
@@ -536,6 +287,7 @@ function aiAttemptNetworkError(
     (err.connectTimeout ? "AI_CONNECT_TIMEOUT" :
       err.timeout ? "AI_TIMEOUT" :
       (String(attemptInfo.netError || "") || "AI_NETWORK_ERROR"));
+  if (cause && cause.providerCode) err.providerCode = String(cause.providerCode);
   if (attemptInfo.netError) err.netError = String(attemptInfo.netError);
   err.httpDiagnostics = { attempts };
   return err;
@@ -563,6 +315,7 @@ async function fetchAiCompletionAttempt(
     ...requestOptions,
     headers: { ...requestOptions.headers, [AI_NETWORK_TRACE_HEADER]: String(attemptInfo.networkTraceId) }
   };
+  const providerType = normalizeAiProviderType(config.providerType, "openai");
   const result = await fetchAiStreamWithTimeout(
     config.endpoint,
     attemptOptions,
@@ -579,7 +332,8 @@ async function fetchAiCompletionAttempt(
         status: response.status
       });
     },
-    typeof trace.onTextDelta === "function" ? trace.onTextDelta : null
+    typeof trace.onTextDelta === "function" ? trace.onTextDelta : null,
+    providerType
   );
   recordAiAttemptResult(attemptInfo, result);
   if (result.response.ok && !attemptInfo.earlyStopped) recordAiCompleteResponse(config, result.totalMs);
@@ -597,8 +351,6 @@ async function fetchAiCompletionAttempt(
   return result;
 }
 
-// Network-level failures retry only while nothing has streamed: once units
-// were delivered, a replay could duplicate or reorder committed captions.
 async function noteAiAttemptFailure(
   cause: AiExtendedError | null,
   attemptInfo: Record<string, unknown>,
@@ -610,8 +362,6 @@ async function noteAiAttemptFailure(
   attemptInfo.totalMs = Number(cause && cause.elapsedMs) || 0;
   attemptInfo.timeout = !!(cause && cause.timedOut);
   attemptInfo.connectTimeout = !!(cause && cause.connectTimedOut);
-  // webRequest's onErrorOccurred normally precedes the rejected Fetch
-  // promise, but yield once so its net::ERR_* detail can join this attempt.
   await aiDelay(0);
   const networkFailure = typeof aiNetworkFailureForTrace === "function"
     ? aiNetworkFailureForTrace(attemptInfo.networkTraceId) : null;
@@ -659,8 +409,8 @@ export async function aiRawCompletion(
   const apiKey = await aiApiKeyForConfig(config);
   await ensureAiHostPermission(config);
   const trace: AiCompletionTrace = traceValue && typeof traceValue === "object" ? traceValue : {};
-  const requestOptions = aiCompletionRequestOptions(
-    config, apiKey, messages, maxTokens, temperature, !!trace.jsonLines
+  const requestOptions = buildProviderRequest(
+    config, apiKey, messages, maxTokens, temperature, { jsonLines: !!trace.jsonLines }
   );
 
   let res: Response | undefined;
@@ -746,9 +496,6 @@ export async function aiRawCompletion(
     }
     if ([408, 429, 500, 502, 503, 504].includes(res.status) &&
         attempt + 1 < AI_MAX_ATTEMPTS) {
-      // If a 429 explicitly asks for a backoff longer than our per-attempt cap,
-      // release the worker slot and surface retryAfterMs to the content scheduler
-      // instead of burning RPM quota retrying prematurely.
       if (res.status === 429 && finalRetryAfterMs(res) > AI_RETRY_AFTER_ATTEMPT_MAX_MS) {
         break;
       }
@@ -786,7 +533,13 @@ export async function aiRawCompletion(
     throw err;
   }
   const usage = typeof recordAiTokenUsage === "function"
-    ? await recordAiTokenUsage(responseUsage) : null;
+    ? await recordAiTokenUsage(responseUsage, {
+        providerType: normalizeAiProviderType(config.providerType, "openai"),
+        baseUrl: config.baseUrl,
+        model: config.model,
+        requestClass
+      })
+    : null;
   const raw = String(responseText || "").trim();
   if (trace.debug) appendDebug("background", "ai-token-usage", {
     requestId: trace.requestId || "",
@@ -798,7 +551,7 @@ export async function aiRawCompletion(
     const last = attempts[attempts.length - 1] || {};
     const finishReason = String(last.finishReason || "").toLowerCase();
     const filtered = /filter|safety|recitation|block/.test(finishReason);
-    const exhausted = finishReason === "length" || finishReason === "max_tokens";
+    const exhausted = finishReason === "length" || finishReason === "max_tokens" || finishReason === "incomplete";
     const err = new Error(filtered
       ? "AI provider blocked the response"
       : exhausted ? "AI response hit its output limit before any text"

@@ -218,9 +218,13 @@ export function cueReferenceAtoms(cues: unknown): CueItem[] {
       let value = useTimedOffsets ? start + timed[index].offsetMs : fallback;
       if (!Number.isFinite(value)) value = fallback;
       value = Math.max(start, Math.min(end, value));
-      if (index && value <= starts[index - 1] && starts[index - 1] < end) {
-        const remaining = Math.max(1, matches.length - index);
-        value = Math.min(end, starts[index - 1] + Math.max(1, (end - starts[index - 1]) / remaining));
+      if (index && value <= starts[index - 1]) {
+        if (starts[index - 1] < end) {
+          const remaining = Math.max(1, matches.length - index);
+          value = Math.min(end, starts[index - 1] + Math.max(1, (end - starts[index - 1]) / remaining));
+        } else {
+          value = starts[index - 1];
+        }
       }
       starts.push(value);
     }

@@ -5,6 +5,7 @@ import {
   monotonicSemanticCommitPlan,
   semanticEffectiveGuardItems
 } from "../shared/commit-state.ts";
+import { parseFiniteNumber } from "../shared/core.ts";
 import type { CommitLaneState, TranslationItem } from "../shared/types.ts";
 import { emitDebug } from "./diagnostics.ts";
 import { repaintActiveAiTranslation } from "./display.ts";
@@ -14,6 +15,7 @@ import {
   aiAlignedRecoveryInput,
   aiBatchRetryKey,
   aiRequestById,
+  aiUnitPreservingSlice,
   noteAiRequestProgress
 } from "./semantic-requests.ts";
 import type { BatchResponsePayload } from "./semantic-results.ts";
@@ -24,8 +26,7 @@ import {
 } from "./session.ts";
 import {
   SEMANTIC_COMMIT_GUARD_ITEMS,
-  SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS,
-  strictFiniteNumber
+  SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS
 } from "./state-ui.ts";
 import { aiSkipCommittedBlock } from "./translation-ledger.ts";
 import type { SemanticRequestMeta, SemanticSpanRegion } from "./types.ts";
@@ -55,16 +56,17 @@ export function aiResponseWithBufferedProgress(
     ? request.limitEnd : primaryEnd;
   const byId = new Map<number, TranslationItem>();
   for (const item of buffered) {
-    const id = Number(item && item.id);
+    const id = parseFiniteNumber(item && item.id);
     if (Number.isInteger(id) && (!Number.isInteger(fullRequestEnd) || id <= fullRequestEnd) && !byId.has(id)) {
       byId.set(id, item);
     }
   }
   if (!byId.size) return response;
-  const allTranslations = Array.from(byId.values()).sort((a, b) => Number(a.id) - Number(b.id));
-  const primaryCandidate = allTranslations.filter((item) =>
-    !Number.isInteger(primaryEnd) || Number(item.id) <= primaryEnd
-  );
+  const allTranslations = Array.from(byId.values()).sort((a, b) => parseFiniteNumber(a.id) - parseFiniteNumber(b.id));
+  const primaryCandidate = allTranslations.filter((item) => {
+    const id = parseFiniteNumber(item.id);
+    return Number.isInteger(id) && (!Number.isInteger(primaryEnd) || id <= primaryEnd);
+  });
   // Keep whole units reaching cursor (including members < cursor) so
   // monotonicSemanticCommitPlan can reject units that straddle cursor.
   const primaryInput = Number.isInteger(cursor)
@@ -84,10 +86,7 @@ export function aiResponseWithBufferedProgress(
     request!.spanRegions!.some((span) => {
       const spanState = semanticCommitState(span.regionIndex);
       if (!spanState || spanState.cursor !== span.start) return false;
-      const slice = allTranslations.filter((item) => {
-        const id = Number(item.id);
-        return id >= span.start && id <= span.end;
-      });
+      const slice = aiUnitPreservingSlice(allTranslations, span.start, span.end);
       if (!slice.length) return false;
       const spanGuard = semanticEffectiveGuardItems(
         span.end - span.start + 1, SEMANTIC_COMMIT_GUARD_ITEMS
@@ -129,7 +128,7 @@ export function handleAiTranslationProgress(msg: TranslationProgressMessage | nu
   }
   const request = found.request;
   if (String((msg && msg.videoId) || "") !== request.reqVid ||
-      Number(msg && msg.focusGeneration) !== request.focusGeneration ||
+      parseFiniteNumber(msg && msg.focusGeneration) !== request.focusGeneration ||
       request.reqEpoch !== captionSession.cueEpoch || request.reqVid !== captionSession.cueVideoId ||
       !isCaptionSessionCurrent(request.sessionToken)) {
     emitCaptionStateTransition("semantic-progress", "discarded", {
@@ -141,9 +140,7 @@ export function handleAiTranslationProgress(msg: TranslationProgressMessage | nu
   const incoming = Array.isArray(msg && msg.translations)
     ? (msg!.translations as TranslationItem[]).filter(Boolean) : [];
   if (!incoming.length) return false;
-  const parseProgressId = (raw: unknown): number => typeof strictFiniteNumber === "function"
-    ? strictFiniteNumber(raw)
-    : (typeof raw === "number" || (typeof raw === "string" && raw.trim() !== "") ? Number(raw) : NaN);
+  const parseProgressId = (raw: unknown): number => parseFiniteNumber(raw);
   const reqStart = Number(request.requestStart);
   const reqEnd = Number(request.requestEnd);
   const reqLimitEnd = typeof request.limitEnd === "number" ? request.limitEnd : reqEnd;
@@ -214,10 +211,7 @@ export function handleAiTranslationProgress(msg: TranslationProgressMessage | nu
     const previousCursor = segState.cursor;
     const pending = seg.primary
       ? aiAlignedRecoveryInput(request.progressTranslations, previousCursor)
-      : request.progressTranslations.filter((item) => {
-          const id = parseProgressId(item && item.id);
-          return Number.isInteger(id) && id >= seg.start && id <= seg.end;
-        });
+      : aiUnitPreservingSlice(request.progressTranslations, seg.start, seg.end);
     if (!pending.length) continue;
     let nextCursor = commitSemanticResponsePrefix(
       seg.regionIndex, previousCursor, seg.end, segState.commitFloor, seg.limitEnd,

@@ -28,17 +28,13 @@ const AUTO_DISTILL_IDLE_DELAY_MS = 6000;
 const DISTILL_MAX_SAMPLES = 140;
 const DISTILL_MAX_SAMPLE_CHARS = 14000;
 
-let glossaryLoadSerial = 0;
-let autoDistillTimer: ReturnType<typeof setTimeout> | null = null;
-let autoDistilledKey = "";
-
 export function clearActiveChannelGlossary(): void {
-  glossaryLoadSerial++;
-  if (autoDistillTimer) {
-    clearTimeout(autoDistillTimer);
-    autoDistillTimer = null;
+  captionSession.glossaryLoadSerial = (Number(captionSession.glossaryLoadSerial) || 0) + 1;
+  if (captionSession.autoDistillTimer) {
+    clearTimeout(captionSession.autoDistillTimer);
+    captionSession.autoDistillTimer = null;
   }
-  autoDistilledKey = "";
+  captionSession.autoDistilledKey = "";
   captionSession.channelGlossary = [];
   captionSession.channelGlossaryFingerprint = "";
 }
@@ -54,7 +50,8 @@ export async function refreshActiveChannelGlossary(
       ? channelIdValue
       : (captionSession.videoMetadata && captionSession.videoMetadata.channelId)
   );
-  const serial = ++glossaryLoadSerial;
+  const serial = (Number(captionSession.glossaryLoadSerial) || 0) + 1;
+  captionSession.glossaryLoadSerial = serial;
   const videoIdAtStart = String(captionSession.currentVideoId || "");
   if (!extensionContextAlive() || typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) {
     return false;
@@ -64,7 +61,7 @@ export async function refreshActiveChannelGlossary(
       [AI_CHANNEL_GLOSSARY_STORE_KEY]: {},
       [AI_TOPIC_GLOSSARY_STORE_KEY]: {}
     }) as Record<string, unknown>;
-    if (serial !== glossaryLoadSerial) return false;
+    if (serial !== captionSession.glossaryLoadSerial) return false;
     if (String(captionSession.currentVideoId || "") !== videoIdAtStart) return false;
     const activeChannelId = normalizeChannelId(
       captionSession.videoMetadata && captionSession.videoMetadata.channelId
@@ -176,10 +173,10 @@ export function triggerGlossaryDistillation(force = false): Promise<Record<strin
     return Promise.resolve({ ok: false, reason: "notenough", count: samples.length, min: minUnits });
   }
   const distillKey = `${videoId}:${settings.targetLang}`;
-  if (!force && autoDistilledKey === distillKey) {
+  if (!force && captionSession.autoDistilledKey === distillKey) {
     return Promise.resolve({ ok: true, skipped: "already-scheduled" });
   }
-  autoDistilledKey = distillKey;
+  captionSession.autoDistilledKey = distillKey;
 
   return new Promise((resolve) => {
     const sent = sendRuntimeMessage({
@@ -210,6 +207,10 @@ export function triggerGlossaryDistillation(force = false): Promise<Record<strin
 export function isFullVideoTranslated(): boolean {
   const groups = captionSession.sentGroups;
   if (!Array.isArray(groups) || !groups.length) return false;
+  if (captionSession.transCache.size < groups.length ||
+      captionSession.semanticUnitCache.size < groups.length) {
+    return false;
+  }
   for (let g = 0; g < groups.length; g++) {
     const key = groupKey(g);
     if (!captionSession.transCache.get(key) || !captionSession.semanticUnitCache.get(key)) {
@@ -226,11 +227,11 @@ export function maybeScheduleAutoGlossaryDistill(): void {
   const videoId = String(captionSession.cueVideoId || captionSession.currentVideoId || "");
   if (!videoId) return;
   const distillKey = `${videoId}:${settings.targetLang}`;
-  if (autoDistilledKey === distillKey || autoDistillTimer) return;
+  if (captionSession.autoDistilledKey === distillKey || captionSession.autoDistillTimer) return;
   if (!isFullVideoTranslated()) return;
   if (collectGlossarySamples(AUTO_DISTILL_MIN_UNITS).length < AUTO_DISTILL_MIN_UNITS) return;
-  autoDistillTimer = setTimeout(() => {
-    autoDistillTimer = null;
+  captionSession.autoDistillTimer = setTimeout(() => {
+    captionSession.autoDistillTimer = null;
     if (!settings.enabled || settings.autoGlossaryEnabled !== true) return;
     if (String(captionSession.cueVideoId || captionSession.currentVideoId || "") !== videoId) return;
     if (!isFullVideoTranslated()) return;

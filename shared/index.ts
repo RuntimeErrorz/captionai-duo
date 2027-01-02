@@ -10,6 +10,7 @@ export {
 export { sanitizeDiagnosticValue } from "./diagnostics.ts";
 export {
   TARGET_LANGS,
+  AI_PROVIDER_TYPES,
   AI_DEFAULT_BASE_URL,
   AI_DEFAULT_MODEL,
   AI_PROMPT_CACHE_VERSION,
@@ -18,7 +19,12 @@ export {
   AI_CACHE_CLEAR_REVISION_KEY,
   DEFAULTS,
   FONT_STACKS,
+  utf8ByteLength,
+  normalizeAiProviderType,
+  inferAiProviderType,
   normalizeTargetLang,
+  scriptFamilyOf,
+  isBicameralScript,
   isSameLanguage,
   normalizeAiBaseUrl,
   aiHostPermissionPattern,
@@ -62,6 +68,7 @@ export {
   aiConcurrencyStatus,
   commitStateCreate,
   commitStateAdvance,
+  commitStateShrinkForDeferral,
   commitStateReseed,
   commitStateComplete,
   commitStateSkipCommitted,

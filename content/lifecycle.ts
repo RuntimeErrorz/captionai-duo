@@ -2,6 +2,8 @@
 import {
   clearCaptionTrackState,
   clearManualTranslationCues,
+  closeBridgePort,
+  establishBridgePort,
   onInjectMessage,
   sendConfig
 } from "./bridge.ts";
@@ -210,6 +212,7 @@ const onFontsLoaded = (): void => {
 export function detachLifecycleListeners(): void {
   window.removeEventListener("yt-navigate-finish", onNav, true);
   window.removeEventListener("message", onInjectMessage, false);
+  if (typeof closeBridgePort === "function") closeBridgePort();
   document.removeEventListener("visibilitychange", onVisibilityChange, false);
   document.removeEventListener("fullscreenchange", onFullscreenChange, false);
   window.removeEventListener("resize", onWindowResize, false);
@@ -223,6 +226,7 @@ export function bootContentLifecycle(): Promise<void> {
   // single listener instances (added once; never accumulate)
   window.addEventListener("yt-navigate-finish", onNav, true);
   window.addEventListener("message", onInjectMessage, false);
+  if (typeof establishBridgePort === "function") establishBridgePort();
   document.addEventListener("visibilitychange", onVisibilityChange, false);
   if (!document.hidden) startNavigationPoll();
   document.addEventListener("fullscreenchange", onFullscreenChange, false);

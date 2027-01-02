@@ -2,6 +2,10 @@
 // MAIN world; only the small, user-facing track metadata crosses the bridge.
 
 import { isAllowedTimedtextUrl } from "../shared/youtube-url.ts";
+import {
+  collectPlayerResponses,
+  orderedPlayerElements
+} from "./player-adapter.ts";
 
 export interface CaptionTrackInfo {
   id: string;
@@ -26,21 +30,6 @@ export interface CaptionCatalog {
   fingerprint: string;
 }
 
-interface YouTubePlayerElement extends HTMLElement {
-  getPlayerResponse?: () => unknown;
-  setOption?: (module: string, option: string, value: unknown) => void;
-}
-
-interface YouTubeWindow extends Window {
-  ytInitialPlayerResponse?: unknown;
-  ytplayer?: {
-    config?: {
-      args?: { player_response?: unknown; playerResponse?: unknown };
-      player_response?: unknown;
-    };
-  };
-}
-
 const TIMEDTEXT_MARK = "/api/timedtext";
 const VOLATILE_PARAMS = [
   "fmt", "pot", "potc", "c", "cver", "cplayer", "cbr", "cbrver", "cbrand", "cmodel",
@@ -53,42 +42,8 @@ function asObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
 }
 
-function parseResponse(value: unknown): Record<string, unknown> | null {
-  if (value && typeof value === "object") return value as Record<string, unknown>;
-  if (typeof value !== "string" || !value.trim()) return null;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-  } catch (_e) {
-    return null;
-  }
-}
-
 function playerResponses(): Record<string, unknown>[] {
-  const values: unknown[] = [];
-  const win = window as YouTubeWindow;
-  try {
-    const players: YouTubePlayerElement[] = [];
-    const moviePlayer = document.getElementById("movie_player") as YouTubePlayerElement | null;
-    const shortsPlayer = document.getElementById("shorts-player") as YouTubePlayerElement | null;
-    if (shortsPlayer) players.push(shortsPlayer);
-    if (moviePlayer && moviePlayer !== shortsPlayer) players.push(moviePlayer);
-    const html5Player = document.querySelector(".html5-video-player") as YouTubePlayerElement | null;
-    if (html5Player && !players.includes(html5Player)) players.push(html5Player);
-    for (const player of players) {
-      if (player && typeof player.getPlayerResponse === "function") {
-        try { values.push(player.getPlayerResponse()); } catch (_e) { /* ignore */ }
-      }
-    }
-  } catch (_e) { /* ignore */ }
-  try { values.push(win.ytInitialPlayerResponse); } catch (_e) { /* ignore */ }
-  try {
-    const config = win.ytplayer && win.ytplayer.config;
-    const args = config && config.args;
-    values.push(args && (args.player_response || args.playerResponse));
-    values.push(config && config.player_response);
-  } catch (_e) { /* ignore */ }
-  return values.map(parseResponse).filter((v): v is Record<string, unknown> => v !== null);
+  return collectPlayerResponses();
 }
 
 function captionTrackRenderer(response: Record<string, unknown> | null): Record<string, unknown> | null {
@@ -359,19 +314,7 @@ function preferredRawTrackIndex(
   const explicitOriginal = rawTracks.findIndex((track) => track && track.isOriginal === true);
   if (explicitOriginal >= 0) return explicitOriginal;
 
-  // 2. Original audio track's assigned default caption (for multi-audio / AI-dubbed videos)
-  const origAudio = originalAudioTrack(response);
-  if (origAudio) {
-    const origIndex = parseTrackIndex(origAudio.defaultCaptionTrackIndex != null
-      ? origAudio.defaultCaptionTrackIndex
-      : (Array.isArray(origAudio.captionTrackIndices) ? origAudio.captionTrackIndices[0] : null));
-    if (Number.isInteger(origIndex) && origIndex >= 0 && origIndex < allTracks.length) {
-      const filteredIndex = rawTracks.indexOf(allTracks[origIndex]);
-      if (filteredIndex >= 0) return filteredIndex;
-    }
-  }
-
-  // 3. Video audio language (declared by creator / player response / original audio track)
+  // 2. Video audio language (declared by creator / player response / original audio track)
   const audioCandidates = audioLanguageCandidates(response);
   for (const language of audioCandidates) {
     const exactLang = language.toLowerCase();
@@ -388,6 +331,18 @@ function preferredRawTrackIndex(
     const primary = rawTracks.findIndex((track) => track &&
       sameAudioLanguage(track.languageCode, language));
     if (primary >= 0) return primary;
+  }
+
+  // 3. Original audio track's assigned default caption (for multi-audio / AI-dubbed videos)
+  const origAudio = originalAudioTrack(response);
+  if (origAudio) {
+    const origIndex = parseTrackIndex(origAudio.defaultCaptionTrackIndex != null
+      ? origAudio.defaultCaptionTrackIndex
+      : (Array.isArray(origAudio.captionTrackIndices) ? origAudio.captionTrackIndices[0] : null));
+    if (Number.isInteger(origIndex) && origIndex >= 0 && origIndex < allTracks.length) {
+      const filteredIndex = rawTracks.indexOf(allTracks[origIndex]);
+      if (filteredIndex >= 0) return filteredIndex;
+    }
   }
 
   // 4. Default audio track's caption track indices across any audio track
@@ -447,6 +402,11 @@ function createCatalog(videoId: string): CaptionCatalog | null {
   let allTracks: Record<string, unknown>[] = [];
   let playerResponse: Record<string, unknown> | null = null;
   for (const response of responses) {
+    const details = response && typeof response.videoDetails === "object"
+      ? (response.videoDetails as Record<string, unknown>) : null;
+    const responseVideoId = typeof (details && details.videoId) === "string"
+      ? String(details!.videoId) : "";
+    if (responseVideoId && responseVideoId !== videoId) continue;
     const candidateTracks = captionTracksFrom(response);
     const currentTracks = candidateTracks.filter((raw) => {
       const source = canonicalSource(raw && raw.baseUrl);
@@ -522,21 +482,7 @@ export function requestPlayerTrack(track: CaptionTrackInfo | null | undefined): 
   const options: PlayerTrackOption = latestPlayerOptions.get(track.id) || {
     languageCode: track.languageCode, kind: track.kind === "asr" ? "asr" : ""
   };
-  const players: YouTubePlayerElement[] = [];
-  try {
-    const isShorts = typeof location === "object" && !!location &&
-      String(location.pathname || "").startsWith("/shorts/");
-    const shortsPlayer = document.getElementById("shorts-player") as YouTubePlayerElement | null;
-    const moviePlayer = document.getElementById("movie_player") as YouTubePlayerElement | null;
-    const html5Player = document.querySelector(".html5-video-player") as YouTubePlayerElement | null;
-    const ordered = isShorts
-      ? [shortsPlayer, moviePlayer, html5Player]
-      : [moviePlayer, shortsPlayer, html5Player];
-    for (const candidate of ordered) {
-      if (candidate && !players.includes(candidate)) players.push(candidate);
-    }
-  } catch (_e) { return false; }
-  for (const player of players) {
+  for (const player of orderedPlayerElements()) {
     if (!player || typeof player.setOption !== "function") continue;
     try {
       player.setOption("captions", "track", { ...options });

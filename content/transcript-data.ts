@@ -9,9 +9,10 @@ import {
   normalizeChannelGlossaryStore,
   normalizeChannelId
 } from "../shared/context-metadata.ts";
-import { isSameLanguage } from "../shared/core.ts";
+import { isSameLanguage, parseFiniteNumber } from "../shared/core.ts";
+import { isVisibleElementBox } from "../shared/display.ts";
 import { joinTranslatedParts } from "../shared/translation.ts";
-import type { TranscriptEntry } from "../shared/types.ts";
+import type { CueItem, TranscriptEntry } from "../shared/types.ts";
 import {
   ensureDomFallbackVideoMetadata,
   manualTranslationSelected,
@@ -22,6 +23,55 @@ import { mergeCueTexts } from "./display.ts";
 import { groupKey } from "./semantic.ts";
 import { captionSession } from "./session.ts";
 import { extensionContextAlive, sendRuntimeMessage, settings } from "./state-ui.ts";
+
+function cueEndMsClamped(cue: Pick<CueItem, "start" | "end" | "dur">, startMs: number): number {
+  const rawEnd = parseFiniteNumber(cue.end);
+  if (Number.isFinite(rawEnd)) return Math.max(startMs, rawEnd);
+  const rawDur = parseFiniteNumber(cue.dur);
+  return startMs + (Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0);
+}
+
+// Shared two-pointer alignment for matching a source cue against a manual
+// translation cue track without skipping or letting negative durations break overlap.
+export function alignManualTranslationForCue(
+  startMs: number,
+  endMs: number,
+  manualList: CueItem[] | null | undefined,
+  cursor: number,
+  manualLang: string,
+  fallbackAt?: ((ms: number) => string) | null
+): { text: string; nextCursor: number } {
+  let nextCursor = Math.max(0, cursor);
+  if (!Array.isArray(manualList) || !manualList.length) {
+    return { text: "", nextCursor };
+  }
+  const safeStart = Math.max(0, startMs);
+  const safeEnd = Math.max(safeStart, endMs);
+  while (nextCursor < manualList.length) {
+    const item = manualList[nextCursor];
+    const itemStart = Math.max(0, parseFiniteNumber(item && item.start) || 0);
+    const itemEnd = cueEndMsClamped(item, itemStart);
+    if (itemEnd > safeStart) break;
+    nextCursor++;
+  }
+  const overlapping: string[] = [];
+  for (let j = nextCursor; j < manualList.length; j++) {
+    const item = manualList[j];
+    const itemStart = Math.max(0, parseFiniteNumber(item && item.start) || 0);
+    if (itemStart >= safeEnd) break;
+    const itemEnd = cueEndMsClamped(item, itemStart);
+    if (itemEnd > safeStart) {
+      const trimmed = String(item.text || "").trim();
+      if (trimmed) overlapping.push(trimmed);
+    }
+  }
+  let text = overlapping.length ? joinTranslatedParts(overlapping, manualLang) : "";
+  if (!text && typeof fallbackAt === "function") {
+    const mid = safeStart + Math.max(0, (safeEnd - safeStart) / 2);
+    text = fallbackAt(mid) || fallbackAt(safeStart);
+  }
+  return { text, nextCursor };
+}
 
 // Build the full-video bilingual transcript strictly from local memory / ledger.
 // Never triggers any network or translation API request.
@@ -41,35 +91,17 @@ export function buildSessionTranscriptEntries(): TranscriptEntry[] {
       const cue = cueList[i];
       const source = String((cue && cue.text) || "").trim();
       if (!source) continue;
-      const startMs = Math.max(0, Math.round(Number(cue.start) || 0));
-      const endMs = Math.max(
+      const startMs = Math.max(0, Math.round(parseFiniteNumber(cue.start) || 0));
+      const endMs = Math.round(cueEndMsClamped(cue, startMs));
+      const aligned = alignManualTranslationForCue(
         startMs,
-        Math.round(Number(cue.end != null ? cue.end : startMs + (Number(cue.dur) || 0)))
+        endMs,
+        manualList,
+        manualCursor,
+        manualLang,
+        typeof manualTranslationTextAt === "function" ? manualTranslationTextAt : null
       );
-      let translation = "";
-      if (Array.isArray(manualList) && manualList.length) {
-        while (manualCursor < manualList.length) {
-          const item = manualList[manualCursor];
-          const itemEnd = item.end != null ? item.end : item.start + (item.dur || 0);
-          if (itemEnd > startMs) break;
-          manualCursor++;
-        }
-        const overlapping: string[] = [];
-        for (let j = manualCursor; j < manualList.length; j++) {
-          const item = manualList[j];
-          if (item.start >= endMs) break;
-          const itemEnd = item.end != null ? item.end : item.start + (item.dur || 0);
-          if (itemEnd > startMs) {
-            const trimmed = String(item.text || "").trim();
-            if (trimmed) overlapping.push(trimmed);
-          }
-        }
-        translation = overlapping.length ? joinTranslatedParts(overlapping, manualLang) : "";
-        if (!translation && typeof manualTranslationTextAt === "function") {
-          const mid = startMs + Math.max(0, (endMs - startMs) / 2);
-          translation = manualTranslationTextAt(mid) || manualTranslationTextAt(startMs);
-        }
-      }
+      manualCursor = aligned.nextCursor;
       out.push({
         id: `manual-${i}`,
         startMs,
@@ -77,8 +109,8 @@ export function buildSessionTranscriptEntries(): TranscriptEntry[] {
         firstGroup: -1,
         lastGroup: -1,
         source,
-        translation,
-        translated: !!translation
+        translation: aligned.text,
+        translated: !!aligned.text
       });
     }
     return out;
@@ -200,6 +232,29 @@ export type SidebarTermLockOutcome =
   | { ok: true; source: string; target: string; channelId: string }
   | { ok: false; reason: "invalid" | "nochannel" | "storage" };
 
+function sendMutateGlossaryRuntime(payload: Record<string, unknown>): Promise<boolean> {
+  if (typeof sendRuntimeMessage !== "function" ||
+      typeof chrome === "undefined" || !chrome || !chrome.runtime ||
+      typeof chrome.runtime.getURL !== "function") {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), 4000);
+    const sent = sendRuntimeMessage(payload, (resp, runtimeError) => {
+      if (runtimeError || !resp || typeof resp !== "object") { finish(false); return; }
+      finish((resp as { ok?: unknown }).ok === true);
+    });
+    if (!sent) finish(false);
+  });
+}
+
 export async function persistSidebarGlossaryTerm(
   sourceValue: unknown,
   targetValue: unknown
@@ -216,38 +271,49 @@ export async function persistSidebarGlossaryTerm(
     return { ok: false, reason: "storage" };
   }
   try {
-    const got = (await chrome.storage.local.get({
-      [AI_CHANNEL_GLOSSARY_STORE_KEY]: {},
-      [AI_CHANNEL_GLOSSARY_REVISION_KEY]: null
-    })) as Record<string, unknown>;
-    const store = normalizeChannelGlossaryStore(got && got[AI_CHANNEL_GLOSSARY_STORE_KEY]);
-    const prev = store[channelId];
-    const now = Date.now();
-    const merged = mergeGlossaryEntries(
-      prev ? prev.entries : [],
-      [{ source, target, origin: "manual", lastSeenAt: now }],
-      { origin: "manual", now, limit: MAX_GLOSSARY_ENTRIES_PER_CHANNEL }
-    );
-    const channelName = (meta && meta.channelName) || (prev && prev.channelName) || channelId;
-    store[channelId] = {
+    const channelName = (meta && meta.channelName) || channelId;
+    const persistedViaBg = await sendMutateGlossaryRuntime({
+      type: "mutateGlossary",
+      action: "upsertChannelTerm",
       channelId,
       channelName,
-      entries: merged,
-      updatedAt: now
-    };
-    const prevRevObj = got && got[AI_CHANNEL_GLOSSARY_REVISION_KEY] as { rev?: unknown } | null | undefined;
-    const prevRev = Math.max(0, Number(prevRevObj && prevRevObj.rev) || 0);
-    await chrome.storage.local.set({
-      [AI_CHANNEL_GLOSSARY_STORE_KEY]: store,
-      [AI_CHANNEL_GLOSSARY_REVISION_KEY]: {
-        rev: prevRev + 1,
-        channelId,
-        source: "sidebar-manual",
-        at: now
-      }
+      source,
+      target,
+      origin: "manual",
+      mutationSource: "sidebar-manual"
     });
+    if (!persistedViaBg) {
+      const got = (await chrome.storage.local.get({
+        [AI_CHANNEL_GLOSSARY_STORE_KEY]: {},
+        [AI_CHANNEL_GLOSSARY_REVISION_KEY]: null
+      })) as Record<string, unknown>;
+      const store = normalizeChannelGlossaryStore(got && got[AI_CHANNEL_GLOSSARY_STORE_KEY]);
+      const prev = store[channelId];
+      const now = Date.now();
+      const merged = mergeGlossaryEntries(
+        prev ? prev.entries : [],
+        [{ source, target, origin: "manual", lastSeenAt: now }],
+        { origin: "manual", now, limit: MAX_GLOSSARY_ENTRIES_PER_CHANNEL }
+      );
+      store[channelId] = {
+        channelId,
+        channelName: (meta && meta.channelName) || (prev && prev.channelName) || channelId,
+        entries: merged,
+        updatedAt: now
+      };
+      const prevRevObj = got && got[AI_CHANNEL_GLOSSARY_REVISION_KEY] as { rev?: unknown } | null | undefined;
+      const prevRev = Math.max(0, Number(prevRevObj && prevRevObj.rev) || 0);
+      await chrome.storage.local.set({
+        [AI_CHANNEL_GLOSSARY_STORE_KEY]: store,
+        [AI_CHANNEL_GLOSSARY_REVISION_KEY]: {
+          rev: prevRev + 1,
+          channelId,
+          source: "sidebar-manual",
+          at: now
+        }
+      });
+    }
     if (typeof refreshActiveChannelGlossary === "function") {
-      // Update in-place without wiping already-translated batches (0 wasted RPD).
       await refreshActiveChannelGlossary(channelId, "sidebar-manual", { allowRestart: false });
     }
     return { ok: true, source, target, channelId };
@@ -276,6 +342,7 @@ export function requestAiTopicForLockedTerm(
     debug: !!settings.debugEnabled
   }, (resp, runtimeError) => {
     if (runtimeError || !resp || typeof resp !== "object") return;
+    if (String(captionSession.currentVideoId || "") !== videoId) return;
     const rec = resp as { ok?: unknown; scope?: unknown; topics?: unknown };
     const topics = Array.isArray(rec.topics)
       ? rec.topics.map((v) => String(v || "").trim()).filter(Boolean) : [];
@@ -384,16 +451,6 @@ const SECONDARY_CONTAINER_SELECTORS = [
   "#related"
 ];
 
-export function isVisibleContainer(el: Element | null): boolean {
-  if (!el || el.isConnected === false) return false;
-  if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
-  if (typeof el.getBoundingClientRect === "function") {
-    const rect = el.getBoundingClientRect();
-    if (rect && rect.width === 0 && rect.height === 0) return false;
-  }
-  return true;
-}
-
 export function findSecondaryContainer(): Element | null {
   if (typeof document === "undefined" || !document) return null;
   let fallback: Element | null = null;
@@ -406,7 +463,7 @@ export function findSecondaryContainer(): Element | null {
         })();
     for (const el of candidates) {
       if (!el || el.isConnected === false) continue;
-      if (isVisibleContainer(el)) return el;
+      if (isVisibleElementBox(el)) return el;
       if (!fallback && !(typeof el.closest === "function" && el.closest("[hidden]"))) {
         fallback = el;
       }

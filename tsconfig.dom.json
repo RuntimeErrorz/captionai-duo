@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["chrome"]
+  },
+  "include": [
+    "shared/**/*.ts",
+    "inject/**/*.ts",
+    "content/**/*.ts",
+    "popup/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", "tests"]
+}

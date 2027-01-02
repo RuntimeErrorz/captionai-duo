@@ -1,14 +1,11 @@
 // Semantic translation batch results: cancellation, failure retry, and the
 // commit of accepted responses into the region timeline.
 import { semanticUnitsFromAlignedChunks } from "../shared/alignment.ts";
-import { commitStateAdvance, commitStateNoProgress } from "../shared/commit-state.ts";
+import { commitStateAdvance, commitStateNoProgress, commitStateShrinkForDeferral } from "../shared/commit-state.ts";
 import { aiErrorDescriptor } from "../shared/core.ts";
 import type { CommitLaneState, TranslationItem } from "../shared/types.ts";
 import { emitDebug } from "./diagnostics.ts";
 import {
-  aiDisplayErrorFor,
-  aiTranslationErrorState,
-  aiTranslationErrorText,
   aiUpdateDisplayError,
   repaintActiveAiTranslation
 } from "./display.ts";
@@ -185,6 +182,10 @@ export function handleAiBatchRejected(
     retryable: !!(!resp || resp.netfail || resp.timeout || resp.rateLimited)
   });
   continueOrRetryAiCommit(ctx, () => {
+    if (!aiCommitPending(ctx.state) || ctx.state.cursor > requestEnd) {
+      continueAiLookahead(ctx.state.cursor);
+      return true;
+    }
     const retryStart = ctx.state.cursor > requestStart ? ctx.state.cursor : requestStart;
     scheduleAiBatchRetry(retryStart, retryStart, requestEnd, ctx.reqVid, ctx.reqEpoch, error, {
       rateLimited: !!(resp && resp.rateLimited),
@@ -289,8 +290,8 @@ export function handleAiBatchAccepted(ctx: BatchResultContext, resp: BatchRespon
   else if (state.cursor > requestStart) {
     const deferredIds: string[] = Array.isArray(resp.deferredIds) ? resp.deferredIds : [];
     if (deferredIds.length > 0) {
-      commitStateAdvance(state, state.cursor,
-        Math.min(aiConfiguredRequestItems(), AI_DEFERRAL_SHRINK_ITEMS), true);
+      commitStateShrinkForDeferral(state,
+        Math.min(aiConfiguredRequestItems(), AI_DEFERRAL_SHRINK_ITEMS));
     }
     if (typeof aiSkipCommittedBlock === "function") aiSkipCommittedBlock(regionIndex, state);
   }
@@ -392,7 +393,12 @@ export function handleAiBatchResult(
   if (ctx.reqEpoch !== captionSession.cueEpoch || ctx.reqVid !== captionSession.cueVideoId) return;
   if (!effectiveResp || !effectiveResp.ok || !Array.isArray(effectiveResp.translations)) {
     handleAiBatchRejected(ctx, effectiveResp);
-    if (typeof resumeAiSpannedRegions === "function") resumeAiSpannedRegions(request);
+    const errCode = aiErrorDescriptor(effectiveResp).code;
+    const suppressSpanResume = !!(effectiveResp && effectiveResp.rateLimited) ||
+      /^(?:AI_KEY_MISSING|AI_CONFIG_MISSING|AI_HOST_PERMISSION_MISSING|HTTP_401|HTTP_403)$/.test(errCode);
+    if (!suppressSpanResume && typeof resumeAiSpannedRegions === "function") {
+      resumeAiSpannedRegions(request);
+    }
     return;
   }
   if (typeof distributeAiSpanResponse === "function") distributeAiSpanResponse(request, effectiveResp);

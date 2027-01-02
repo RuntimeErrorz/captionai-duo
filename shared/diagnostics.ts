@@ -73,15 +73,16 @@ function sanitizeDiagnosticString(value: unknown, secrets: string[], maxStringCh
       return sanitizeDiagnosticUrl(rawUrl) + (trailing ? trailing[0] : "");
     })
     .replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=:-]+/gi, "$1 [REDACTED]")
-    .replace(/\b((?:proxy-)?authorization|x-(?:goog-)?api-key|api-key)\s*:\s*[^\r\n,;]+/gi,
+    .replace(/\b((?:set-)?cookie)\s*:\s*[^\r\n]+/gi, "$1: [REDACTED]")
+    .replace(/\b((?:proxy-)?authorization|x-(?:goog-)?api-key|ai-api-key|x-auth-token|api-key)\s*:\s*[^\r\n,;]+/gi,
       "$1: [REDACTED]")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, REDACTED)
     .replace(/\bAIza[A-Za-z0-9_-]{12,}\b/g, REDACTED)
-    .replace(/([?&#](?:x[_-]?goog[_-]?api[_-]?key|x[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|password|key|pot|sig|signature)=)(?!%5BREDACTED%5D|\[REDACTED\])[^&#\s]*/gi,
+    .replace(/([?&#](?:x[_-]?goog[_-]?api[_-]?key|x[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|password|key|pot|sig|signature)=)(?!%5BREDACTED%5D|\[REDACTED\])[^&#\s"'<>}\])]+/gi,
       "$1[REDACTED]")
-    .replace(/(\\+["'](?:x[_-]?goog[_-]?api[_-]?key|x[_-]?api[_-]?key|ai[_-]?api[_-]?key|api[_-]?key|proxy[_-]?authorization|authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|token|set[_-]?cookie|cookie|secret|password|credentials?)\\+["']\s*:\s*\\+["'])(?:(?!\\+["'])[^"'])*/gi,
+    .replace(/(\\+["'](?:x[_-]?goog[_-]?api[_-]?key|x[_-]?api[_-]?key|ai[_-]?api[_-]?key|api[_-]?key|proxy[_-]?authorization|authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|token|set[_-]?cookie|cookie|secret|password|credentials?|pot|sig|signature)\\+["']\s*:\s*\\+["'])(?:(?!\\+["'])[^"'])*/gi,
       "$1[REDACTED]")
-    .replace(/(?<!\\)(["'](?:x[_-]?goog[_-]?api[_-]?key|x[_-]?api[_-]?key|ai[_-]?api[_-]?key|api[_-]?key|proxy[_-]?authorization|authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|token|set[_-]?cookie|cookie|secret|password|credentials?)["']\s*:\s*["'])(?:\\.|[^"'\\])*/gi,
+    .replace(/(?<!\\)(["'](?:x[_-]?goog[_-]?api[_-]?key|x[_-]?api[_-]?key|ai[_-]?api[_-]?key|api[_-]?key|proxy[_-]?authorization|authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|token|set[_-]?cookie|cookie|secret|password|credentials?|pot|sig|signature)["']\s*:\s*["'])(?:\\.|[^"'\\])*/gi,
       "$1[REDACTED]");
   if (text.length > maxStringChars) {
     return `${text.slice(0, maxStringChars)}…[TRUNCATED:${text.length}]`;
@@ -93,9 +94,17 @@ export function sanitizeDiagnosticValue(value: unknown, options?: SanitizeDiagno
   const opts = options && typeof options === "object" ? options : {};
   const rawSecrets = typeof opts.secrets === "string"
     ? [opts.secrets] : (opts.secrets || []);
-  const secrets = Array.from(new Set(Array.from(rawSecrets, (secret) =>
-    String(secret || "").trim()).filter((secret) => secret.length >= 4)))
-    .sort((a, b) => b.length - a.length);
+  const secretSet = new Set<string>();
+  for (const rawSecret of rawSecrets) {
+    const trimmed = String(rawSecret || "").trim();
+    if (trimmed.length < 4) continue;
+    secretSet.add(trimmed);
+    try {
+      const encoded = encodeURIComponent(trimmed);
+      if (encoded && encoded !== trimmed && encoded.length >= 4) secretSet.add(encoded);
+    } catch (_e) {}
+  }
+  const secrets = Array.from(secretSet).sort((a, b) => b.length - a.length);
   const parseLimit = (raw: unknown, fallback: number): number => {
     if (typeof raw !== "number" && typeof raw !== "string") return fallback;
     if (typeof raw === "string" && raw.trim() === "") return fallback;

@@ -296,11 +296,6 @@ export function sourceTrackUrl(value: unknown): string {
   } catch (_e) { return ""; }
 }
 
-export function potOfUrl(value: unknown): string {
-  try { return new URL(String(value || ""), location.href).searchParams.get("pot") || ""; }
-  catch (_e) { return ""; }
-}
-
 export function normalizeCaptionTrackSelection(value: unknown): string {
   const text = String(value || "").trim().slice(0, 160);
   if (!text || text === "auto") return "auto";

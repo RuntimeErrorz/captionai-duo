@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023"],
+    "types": []
+  },
+  "include": [
+    "types/shared-globals.d.ts",
+    "shared/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", "tests"]
+}

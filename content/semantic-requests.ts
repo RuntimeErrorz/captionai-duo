@@ -1,6 +1,6 @@
 // Semantic request ownership, cancellation and retry state machine.
 import { commitStateResetLookahead } from "../shared/commit-state.ts";
-import { aiErrorDescriptor, aiErrorMessage } from "../shared/core.ts";
+import { aiErrorDescriptor, aiErrorMessage, parseFiniteNumber } from "../shared/core.ts";
 import {
   scheduleFirstOverdue,
   scheduleLatencyCreate,
@@ -246,10 +246,10 @@ export function aiLeadingUnitReachesRequestEnd(
   if (!Number.isInteger(requestStart) || !Number.isInteger(requestEnd) || requestEnd < requestStart) {
     return false;
   }
-  const first = translations.find((item) => Number(item && item.id) === requestStart);
+  const first = translations.find((item) => parseFiniteNumber(item && item.id) === requestStart);
   const unitId = String((first && first.unitId) || "");
   return !!unitId && translations.some((item) =>
-    Number(item && item.id) === requestEnd && String((item && item.unitId) || "") === unitId
+    parseFiniteNumber(item && item.id) === requestEnd && String((item && item.unitId) || "") === unitId
   );
 }
 
@@ -261,13 +261,44 @@ export function aiAlignedRecoveryInput(
   const requestStart = Number(requestStartValue);
   if (!Number.isInteger(requestStart) || requestStart < 0) return translations;
   const visibleUnitIds = new Set(translations
-    .filter((item) => Number(item && item.id) >= requestStart)
+    .filter((item) => {
+      const id = parseFiniteNumber(item && item.id);
+      return Number.isInteger(id) && id >= requestStart;
+    })
     .map((item) => String((item && item.unitId) || ""))
     .filter(Boolean));
   return translations.filter((item) => {
-    const id = Number(item && item.id);
-    if (id >= requestStart) return true;
+    const id = parseFiniteNumber(item && item.id);
+    if (Number.isInteger(id) && id >= requestStart) return true;
     return visibleUnitIds.has(String((item && item.unitId) || ""));
+  });
+}
+
+// Keep every item inside [start, end] plus all sibling members sharing the same
+// unitId so monotonicSemanticCommitPlan can detect units straddling the boundary.
+export function aiUnitPreservingSlice(
+  translationsValue: TranslationItem[] | unknown,
+  startValue: number,
+  endValue: number
+): TranslationItem[] {
+  const translations = Array.isArray(translationsValue) ? (translationsValue as TranslationItem[]) : [];
+  const start = Number(startValue);
+  const end = Number(endValue);
+  if (!Number.isInteger(start) || !Number.isInteger(end) || end < start) return [];
+  const touchedUnitIds = new Set<string>();
+  for (const item of translations) {
+    const id = parseFiniteNumber(item && item.id);
+    if (Number.isInteger(id) && id >= start && id <= end) {
+      const unitId = String((item && item.unitId) || "");
+      if (unitId) touchedUnitIds.add(unitId);
+    }
+  }
+  return translations.filter((item) => {
+    const id = parseFiniteNumber(item && item.id);
+    if (!Number.isInteger(id)) return false;
+    if (id >= start && id <= end) return true;
+    const unitId = String((item && item.unitId) || "");
+    return !!unitId && touchedUnitIds.has(unitId);
   });
 }
 
@@ -467,8 +498,10 @@ export function aiCommitRequestsWantedAfterSeek(group: number): Map<string, Kept
         return !spanState || spanState.cursor === span.start;
       });
     const covers = coversPrimary || coversSpan;
+    const cursor = state ? Number(state.cursor) : NaN;
     const lookaheadLane = request.regionIndex !== undefined && request.regionIndex >= targetRegion &&
-      !!state && state.cursor === start && start >= target && start <= reach;
+      Number.isInteger(cursor) && cursor >= start && cursor <= Number(request.requestEnd) &&
+      cursor >= target && cursor <= reach;
     if (covers || lookaheadLane) {
       kept.set(key, { request, coversTarget: covers });
     }
@@ -603,6 +636,7 @@ export function scheduleAiBatchRetry(
     ? Math.max(500, Math.min(61000, Number.isFinite(requestedDelay) && requestedDelay > 0 ? Math.ceil(requestedDelay) : 1500))
     : AI_COLD_RETRY_DELAYS_MS[attempt];
   const regionIndex = captionSession.semanticGroupToCommitRegion[gIdx];
+  if (!Number.isInteger(regionIndex)) return;
   const inflightKey = `dsb:${regionIndex}`;
   const scheduledFocusGeneration = captionSession.semanticFocusGeneration;
   const scheduledSessionToken = captureCaptionSession();

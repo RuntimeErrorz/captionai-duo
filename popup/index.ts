@@ -3,14 +3,23 @@
 
 import {
   DEFAULTS,
+  inferAiProviderType,
   normalizeAiBaseUrl,
   normalizeAiContextCount,
   normalizeAiMaxConcurrency,
   normalizeAiPrefetchBatches,
+  normalizeAiProviderType,
   normalizeAiRateLimitRpm,
   normalizeAiRequestItems,
   normalizeTargetLang
 } from "../shared/core.ts";
+import {
+  AI_CHANNEL_GLOSSARY_REVISION_KEY,
+  AI_CHANNEL_GLOSSARY_STORE_KEY,
+  AI_GLOSSARY_DISTILLED_VIDEOS_KEY,
+  AI_TOPIC_GLOSSARY_STORE_KEY,
+  AI_VIDEO_TOPICS_CACHE_KEY
+} from "../shared/context-metadata.ts";
 import {
   $,
   AI_CONFIG_PROFILE_STORE_KEY,
@@ -21,7 +30,8 @@ import {
   popupState,
   sendToTab,
   setKey,
-  t
+  t,
+  writeSyncSerialized
 } from "./state.ts";
 import {
   allocateNextAiRevision,
@@ -30,6 +40,7 @@ import {
   initializeAiConfigProfiles,
   loadCurrentAiApiKey,
   loadCurrentAiExtraBody,
+  rehydratePopupUi,
   serializeAiProfileMutation
 } from "./ai-profiles.ts";
 import {
@@ -41,6 +52,7 @@ import { normalizeBackupSettings } from "./config-transfer.ts";
 import {
   clearAiSessionStatus,
   refreshEngineStatus,
+  updateProviderPlaceholders,
   wireAiConnectionControls
 } from "./ai-controls.ts";
 import {
@@ -91,6 +103,11 @@ function applyI18n(): void {
     const el = node as HTMLElement;
     const m = t(el.getAttribute("data-i18n-aria") || "", "");
     if (m) el.setAttribute("aria-label", m);
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => {
+    const el = node as HTMLInputElement;
+    const m = t(el.getAttribute("data-i18n-placeholder") || "", "");
+    if (m) el.placeholder = m;
   });
 }
 
@@ -420,6 +437,8 @@ export function bindUI(): void {
   const debugEl = $<HTMLInputElement>("debugEnabled");
   if (debugEl) debugEl.checked = !!state.debugEnabled;
   setVal("targetLang", state.targetLang);
+  setVal("aiProviderType", state.aiProviderType);
+  updateProviderPlaceholders(state.aiProviderType);
   setVal("aiBaseUrl", state.aiBaseUrl);
   $("aiBaseUrl")?.setAttribute("aria-invalid", "false");
   setVal("aiModel", state.aiModel);
@@ -587,10 +606,12 @@ function wire(): void {
     }
     if (resetBtn) resetBtn.disabled = true;
     void serializeAiProfileMutation(async () => {
+      popupState.aiDomHydrating = true;
       try {
         cancelPendingSyncPatch();
         cancelPendingAiExtraBodySave();
         await Promise.all([
+          flushSyncPatch().catch(() => {}),
           popupState.aiExtraBodySavePending.catch(() => {}),
           popupState.aiConfigProfilePersist.catch(() => {})
         ]);
@@ -600,22 +621,23 @@ function wire(): void {
         popupState.settings = { ...DEFAULTS, aiExtraBodyRevision: revision };
         await chrome.storage.local.remove([
           "aiApiKeys", "aiExtraBodyProfiles", AI_CONFIG_PROFILE_STORE_KEY,
-          "aiChannelGlossariesV1", "aiTopicGlossariesV1", "aiGlossaryDistilledVideosV1",
-          "aiVideoTopicsCacheV1"
+          AI_CHANNEL_GLOSSARY_STORE_KEY, AI_TOPIC_GLOSSARY_STORE_KEY,
+          AI_GLOSSARY_DISTILLED_VIDEOS_KEY, AI_VIDEO_TOPICS_CACHE_KEY
         ]);
-        await chrome.storage.sync.set(popupState.settings);
+        try {
+          const revGot = (await chrome.storage.local.get({ [AI_CHANNEL_GLOSSARY_REVISION_KEY]: null })) as Record<string, unknown>;
+          const prev = revGot && revGot[AI_CHANNEL_GLOSSARY_REVISION_KEY] as { rev?: unknown } | null | undefined;
+          const prevRev = Math.max(0, Number(prev && prev.rev) || 0);
+          await chrome.storage.local.set({
+            [AI_CHANNEL_GLOSSARY_REVISION_KEY]: { rev: prevRev + 1, channelId: "", source: "reset", at: Date.now() }
+          });
+        } catch (_e) { /* ignore */ }
+        await writeSyncSerialized(popupState.settings);
         await clearAiSessionStatus();
         popupState.aiConfigProfileReady = false;
-        await initializeAiConfigProfiles();
-        await loadChannelGlossaries({});
-        bindUI();
-        await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
-        const apiKeyInput = $<HTMLInputElement>("aiApiKey");
-        if (apiKeyInput) apiKeyInput.type = "password";
-        const toggleApiKey = $("toggleApiKey");
-        if (toggleApiKey) toggleApiKey.textContent = t("showApiKey", "显示");
-        void refreshEngineStatus();
+        await rehydratePopupUi(undefined, () => loadChannelGlossaries({}));
       } finally {
+        popupState.aiDomHydrating = false;
         if (resetBtn) resetBtn.disabled = false;
       }
     });
@@ -624,6 +646,7 @@ function wire(): void {
 
 // ---- boot ----------------------------------------------------------------
 export function bootPopup(): void {
+  popupState.aiDomHydrating = true;
   applyI18n(); // localize static markup before first paint
   window.addEventListener("pagehide", () => {
     stopCaptionTrackRefresh();
@@ -635,6 +658,10 @@ export function bootPopup(): void {
     const state = { ...DEFAULTS, ...raw };
     state.targetLang = normalizeTargetLang(state.targetLang);
     state.aiBaseUrl = normalizeAiBaseUrl(state.aiBaseUrl) || DEFAULTS.aiBaseUrl;
+    state.aiProviderType = normalizeAiProviderType(
+      raw.aiProviderType,
+      inferAiProviderType(state.aiBaseUrl)
+    );
     state.aiModel = String(state.aiModel || "").trim() || DEFAULTS.aiModel;
     state.aiContextPast = normalizeAiContextCount(state.aiContextPast, DEFAULTS.aiContextPast);
     state.aiContextFuture = normalizeAiContextCount(state.aiContextFuture, DEFAULTS.aiContextFuture);
@@ -649,14 +676,18 @@ export function bootPopup(): void {
     chrome.storage.local.get({
       aiApiKeys: {}, aiExtraBodyProfiles: {},
       [AI_CONFIG_PROFILE_STORE_KEY]: null,
-      aiChannelGlossariesV1: {},
-      aiTopicGlossariesV1: {}
+      [AI_CHANNEL_GLOSSARY_STORE_KEY]: {},
+      [AI_TOPIC_GLOSSARY_STORE_KEY]: {}
     }, async (localGot) => {
-      const local = (chrome.runtime && chrome.runtime.lastError) || !localGot ? {} : localGot;
-      await initializeAiConfigProfiles(local);
-      await loadChannelGlossaries(local);
-      bindUI();
-      await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
+      try {
+        const local = (chrome.runtime && chrome.runtime.lastError) || !localGot ? {} : localGot;
+        await initializeAiConfigProfiles(local);
+        await loadChannelGlossaries(local);
+        bindUI();
+        await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
+      } finally {
+        popupState.aiDomHydrating = false;
+      }
       wire();
       startCaptionTrackRefresh();
       void refreshEngineStatus();

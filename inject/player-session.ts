@@ -3,14 +3,12 @@
 // and visibility-aware video polling.
 
 import type { CaptionCatalog, CaptionTrackInfo } from "./caption-tracks.ts";
+import {
+  currentPlayerResponseRef,
+  subscribeYouTubeNavigationEvents
+} from "./player-adapter.ts";
 
-interface YouTubePlayerRef extends HTMLElement {
-  getPlayerResponse?: () => unknown;
-}
-
-interface YouTubeGlobalWindow extends Window {
-  ytInitialPlayerResponse?: unknown;
-}
+export { currentPlayerResponseRef };
 
 export function isLiveStreamTimedtextUrl(url: unknown): boolean {
   try {
@@ -18,20 +16,6 @@ export function isLiveStreamTimedtextUrl(url: unknown): boolean {
   } catch (_e) {
     return false;
   }
-}
-
-export function currentPlayerResponseRef(): unknown {
-  try {
-    const isShorts = String(location.pathname || "").startsWith("/shorts/");
-    const player = (isShorts
-      ? (document.getElementById("shorts-player") || document.getElementById("movie_player"))
-      : (document.getElementById("movie_player") || document.getElementById("shorts-player"))
-    ) as YouTubePlayerRef | null;
-    if (player && typeof player.getPlayerResponse === "function") {
-      return player.getPlayerResponse();
-    }
-  } catch (_e) { /* ignore */ }
-  return (window as YouTubeGlobalWindow).ytInitialPlayerResponse || null;
 }
 
 function mergeTrackSource(
@@ -122,18 +106,31 @@ export function reconcileCaptionCatalog(
     return replacement.length === 1 ? replacement[0].id : id;
   };
 
+  const nextTrackIds = new Set(nextTracks.map((track) => track.id));
   const mergedSources = new Map<string, string>();
+  const catalogKeyById = new Map<string, string>();
+  for (const [key, id] of catalogSourceKeys) {
+    if (nextTrackIds.has(id) && !catalogKeyById.has(id)) catalogKeyById.set(id, key);
+  }
   for (const [id, source] of catalogSources) {
-    const existing = current.captionTrackSources.get(id);
+    if (!nextTrackIds.has(id)) continue;
+    let existing = current.captionTrackSources.get(id);
+    if (!existing) {
+      const catKey = catalogKeyById.get(id);
+      const oldId = catKey ? current.captionTrackSourceKeys.get(catKey) : "";
+      if (oldId) existing = current.captionTrackSources.get(oldId);
+    }
     if (existing) mergedSources.set(id, existing);
     mergeTrackSource(mergedSources, id, source, helpers.hasSessionParams, helpers.vidOfUrl);
   }
-  const nextTrackIds = new Set(nextTracks.map((track) => track.id));
   const mergedSourceKeys = new Map<string, string>();
   for (const [key, id] of current.captionTrackSourceKeys) {
+    const migrated = migrateTrackId(id);
+    if (nextTrackIds.has(migrated)) mergedSourceKeys.set(key, migrated);
+  }
+  for (const [key, id] of catalogSourceKeys) {
     if (nextTrackIds.has(id)) mergedSourceKeys.set(key, id);
   }
-  for (const [key, id] of catalogSourceKeys) mergedSourceKeys.set(key, id);
 
   return {
     changed: true,
@@ -187,7 +184,7 @@ export function selectIncomingTrackCandidate(
     };
   }
   const candidate = matchedId === state.selectedCaptionTrackId ? originalUrl : "";
-  return { originalUrl, matchedId, candidate, watches: !!candidate, trackId: matchedId };
+  return { originalUrl, matchedId, candidate, watches: !!candidate && !helpers.hasTlang(url), trackId: matchedId };
 }
 
 export function createVideoPollController(options: {
@@ -238,9 +235,16 @@ export function createVideoPollController(options: {
     videoPollTimer = setInterval(pollVideoAndTracks, 500);
   }
 
+  let unsubNav: (() => void) | null = null;
+
   function start(): void {
     if (pageDocument && typeof pageDocument.addEventListener === "function") {
       pageDocument.addEventListener("visibilitychange", syncVideoPoll, false);
+    }
+    if (!unsubNav) {
+      unsubNav = subscribeYouTubeNavigationEvents(() => {
+        if (!pageHidden()) pollVideoAndTracks();
+      });
     }
     if (!pageHidden()) videoPollTimer = setInterval(pollVideoAndTracks, 500);
   }

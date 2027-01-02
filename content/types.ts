@@ -96,21 +96,6 @@ export interface ExhaustedRegionEntry {
   retryMaxAttempts?: number;
 }
 
-export interface DisplayLineSpec {
-  id: string;
-  members: number[];
-  source: string;
-  translation: string;
-  widthPx?: number;
-  lines?: number;
-  sourceLines?: number;
-  translationLines?: number;
-  sentenceBoundaryAfter?: boolean;
-  startMs?: number;
-  endMs?: number;
-  durationMs?: number;
-}
-
 export interface DisplayCacheEntry {
   widthPx?: number;
   source: string;
@@ -130,7 +115,9 @@ export interface TranslationLedgerState {
   token: number | CaptionSessionToken | null;
   groups: number;
   units: Map<number, LedgerUnitRecord>;
+  dirtyUnitStarts?: Set<number>;
   cacheRevision: number;
+  cacheRevisionLoaded?: boolean;
   discarded: boolean;
   loading: boolean;
   startupGrace: boolean;
@@ -139,6 +126,21 @@ export interface TranslationLedgerState {
   loadTimer: ReturnType<typeof setTimeout> | null;
   startupTimer: ReturnType<typeof setTimeout> | null;
 }
+
+export type CaptionSessionEventKind =
+  | "units-committed"
+  | "track-changed"
+  | "metadata-changed"
+  | "settings-changed"
+  | "session-reset";
+
+export interface CaptionSessionEvent {
+  kind: CaptionSessionEventKind;
+  immediate?: boolean;
+  detail?: Record<string, unknown>;
+}
+
+export type CaptionSessionEventListener = (event: CaptionSessionEvent) => void;
 
 export interface CommittedSemanticUnit {
   unitId: string;
@@ -238,6 +240,9 @@ export interface CaptionSessionState {
   videoMetadata: VideoMetadata | null;
   channelGlossary: ChannelGlossaryEntry[];
   channelGlossaryFingerprint: string;
+  glossaryLoadSerial: number;
+  autoDistillTimer: ReturnType<typeof setTimeout> | null;
+  autoDistilledKey: string;
 }
 
 export interface ContentDiagnosticContext {

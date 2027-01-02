@@ -4,10 +4,12 @@ import { sanitizeDiagnosticValue } from "./diagnostics.ts";
 import type {
   AiErrorDescriptor,
   AiExtraBodyResult,
+  AiProviderType,
   AiTokenUsage,
   ExtensionSettings,
   PromptContextEntry,
-  PromptCueItem
+  PromptCueItem,
+  ScriptFamily
 } from "./types.ts";
 
 export const TARGET_LANGS = Object.freeze([
@@ -15,6 +17,11 @@ export const TARGET_LANGS = Object.freeze([
   "ru", "pt", "it", "ar", "hi", "id", "th", "vi"
 ] as const);
 const TARGET_LANG_SET = new Set<string>(TARGET_LANGS);
+
+export const AI_PROVIDER_TYPES = Object.freeze([
+  "openai", "anthropic", "gemini", "openai-responses"
+] as const);
+const AI_PROVIDER_TYPE_SET = new Set<string>(AI_PROVIDER_TYPES);
 
 export const AI_DEFAULT_BASE_URL = "https://api.deepseek.com";
 export const AI_DEFAULT_MODEL = "deepseek-v4-flash";
@@ -38,7 +45,7 @@ const AI_EXTRA_BODY_FORBIDDEN_KEYS = new Set([
 const AI_EXTRA_BODY_RESERVED_KEYS = new Set([
   "messages", "model", "stream", "max_tokens", "max_completion_tokens",
   "response_format", "tools", "tool_choice", "parallel_tool_calls", "n",
-  "modalities", "audio"
+  "modalities", "audio", "system", "contents", "input", "instructions"
 ]);
 
 const AI_MAX_RATE_LIMIT_RPM = 600;
@@ -51,6 +58,7 @@ const AI_MAX_CONCURRENCY = 16;
 export const DEFAULTS: Readonly<ExtensionSettings> = Object.freeze({
   enabled: true,
   targetLang: "zh-CN",
+  aiProviderType: "openai",
   aiBaseUrl: AI_DEFAULT_BASE_URL,
   aiModel: AI_DEFAULT_MODEL,
   aiExtraBodyRevision: 0,
@@ -108,6 +116,39 @@ export function parseFiniteNumber(value: unknown): number {
   return Number.isFinite(num) ? num : NaN;
 }
 
+export function utf8ByteLength(value: unknown): number {
+  const text = String(value || "");
+  if (typeof TextEncoder === "function") return new TextEncoder().encode(text).length;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) { bytes += 4; i++; }
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+export function normalizeAiProviderType(value: unknown, fallback: AiProviderType = "openai"): AiProviderType {
+  const raw = String(value == null ? "" : value).trim().toLowerCase();
+  return AI_PROVIDER_TYPE_SET.has(raw) ? (raw as AiProviderType) : fallback;
+}
+
+export function inferAiProviderType(baseUrlValue: unknown): AiProviderType {
+  const raw = String(baseUrlValue == null ? "" : baseUrlValue).trim();
+  if (!raw) return "openai";
+  try {
+    const url = new URL(raw);
+    const host = url.hostname.toLowerCase();
+    const path = url.pathname.replace(/\/+$/, "").toLowerCase();
+    if (host === "api.anthropic.com" || path.endsWith("/messages")) return "anthropic";
+    if (host === "generativelanguage.googleapis.com" && !path.includes("/openai")) return "gemini";
+    if (path.endsWith("/responses")) return "openai-responses";
+  } catch (_e) { /* fall back to openai */ }
+  return "openai";
+}
+
 export function normalizeTargetLang(value: unknown): string {
   return typeof value === "string" && TARGET_LANG_SET.has(value) ? value : DEFAULTS.targetLang;
 }
@@ -129,6 +170,34 @@ function normalizeLanguageTag(value: unknown): ParsedLanguageTag | null {
     script: parts.slice(1).find((part) => /^[a-z]{4}$/.test(part)) || "",
     region: parts.slice(1).find((part) => /^(?:[a-z]{2}|\d{3})$/.test(part)) || ""
   };
+}
+
+export function scriptFamilyOf(value: unknown): ScriptFamily {
+  const parsed = normalizeLanguageTag(value);
+  if (!parsed) return "other";
+  if (parsed.script === "latn") return "latin";
+  if (parsed.script === "hans" || parsed.script === "hant" || parsed.script === "hani") return "han";
+  if (parsed.script === "cyrl") return "cyrillic";
+  if (parsed.script === "arab") return "arabic";
+  if (parsed.script === "deva") return "devanagari";
+  if (parsed.script === "grek") return "greek";
+  const p = parsed.primary;
+  if (p === "zh") return "han";
+  if (p === "ja") return "kana";
+  if (p === "ko") return "hangul";
+  if (p === "ar" || p === "fa" || p === "ur") return "arabic";
+  if (p === "hi" || p === "mr" || p === "ne" || p === "sa") return "devanagari";
+  if (p === "th") return "thai";
+  if (p === "el") return "greek";
+  if (/^(?:ru|uk|be|bg|sr|mk|kk|ky|mn|tg|uz)$/.test(p)) return "cyrillic";
+  if (/^(?:en|es|fr|de|pt|it|id|vi|nl|sv|pl|tr|da|no|nb|nn|fi|ro|cs|hu|ca|ms|tl|fil|sk|sl|hr|et|lv|lt|is|ga|cy|eu|gl|af|sw)$/.test(p)) {
+    return "latin";
+  }
+  return "other";
+}
+
+export function isBicameralScript(family: ScriptFamily): boolean {
+  return family === "latin" || family === "cyrillic" || family === "greek";
 }
 
 function chineseScriptVariant(language: ParsedLanguageTag | null): string {
@@ -216,10 +285,20 @@ export function aiCredentialScope(baseUrlValue: unknown): string {
   return `custom:${baseUrl}`;
 }
 
-export function aiRequestProfileScope(baseUrlValue: unknown, modelValue: unknown): string {
+export function aiRequestProfileScope(
+  baseUrlValue: unknown,
+  modelValue: unknown,
+  providerTypeValue?: unknown
+): string {
   const baseUrl = normalizeAiBaseUrl(baseUrlValue);
   const model = String(modelValue || "").trim().slice(0, 160);
-  return baseUrl && model ? JSON.stringify([baseUrl, model]) : "";
+  if (!baseUrl || !model) return "";
+  const providerType = providerTypeValue == null || providerTypeValue === ""
+    ? "openai"
+    : normalizeAiProviderType(providerTypeValue, "openai");
+  return providerType === "openai"
+    ? JSON.stringify([baseUrl, model])
+    : JSON.stringify([providerType, baseUrl, model]);
 }
 
 function aiExtraBodyError(code: string, key?: string): AiExtraBodyResult {
@@ -310,8 +389,11 @@ function normalizedAiErrorCode(value: unknown): string {
 export function aiErrorDescriptor(value: unknown): AiErrorDescriptor {
   const root: Record<string, unknown> = value && typeof value === "object"
     ? (value as Record<string, unknown>) : { message: value };
-  const explicit = normalizedAiErrorCode(root.errorCode || root.error_code || root.code);
-  const providerCode = normalizedAiErrorCode(root.providerCode || root.provider_code);
+  const explicit = normalizedAiErrorCode(root.errorCode) ||
+    normalizedAiErrorCode(root.error_code) ||
+    normalizedAiErrorCode(root.code);
+  const providerCode = normalizedAiErrorCode(root.providerCode) ||
+    normalizedAiErrorCode(root.provider_code);
   let code = explicit;
   const httpStatus = parseFiniteNumber(root.httpStatus);
   const status = Number.isFinite(httpStatus) ? httpStatus : parseFiniteNumber(root.status);
@@ -407,14 +489,21 @@ export function normalizeAiTokenUsage(value: unknown): AiTokenUsage | null {
   const totalTokens = firstTokenCount(
     usage.total_tokens, usage.totalTokenCount, promptTokens + completionTokens
   );
-  const promptDetails = usage.prompt_tokens_details &&
+  const promptDetails = (usage.prompt_tokens_details &&
     typeof usage.prompt_tokens_details === "object"
-    ? (usage.prompt_tokens_details as Record<string, unknown>) : {};
-  const completionDetails = usage.completion_tokens_details &&
+    ? usage.prompt_tokens_details
+    : usage.input_tokens_details && typeof usage.input_tokens_details === "object"
+      ? usage.input_tokens_details
+      : {}) as Record<string, unknown>;
+  const completionDetails = (usage.completion_tokens_details &&
     typeof usage.completion_tokens_details === "object"
-    ? (usage.completion_tokens_details as Record<string, unknown>) : {};
+    ? usage.completion_tokens_details
+    : usage.output_tokens_details && typeof usage.output_tokens_details === "object"
+      ? usage.output_tokens_details
+      : {}) as Record<string, unknown>;
   const cacheHitTokens = firstTokenCount(
     usage.prompt_cache_hit_tokens, promptDetails.cached_tokens,
+    usage.cache_read_input_tokens,
     usage.cachedContentTokenCount, usage.total_cached_tokens
   );
   const explicitMiss = parseFiniteNumber(usage.prompt_cache_miss_tokens);

@@ -111,12 +111,18 @@ export function createController(deps: TranslationTrackControllerDeps) {
   function fetchCues(sourceOverride?: string): void {
     const trackId = selectedTrackId;
     const revision = sourceOverride ? fetchRevision : ++fetchRevision;
-    if (!sourceOverride) pendingTrackId = "";
+    if (!sourceOverride) {
+      pendingTrackId = "";
+      awaitingUrl = "";
+      awaitingTrackId = "";
+      awaitingRevision = 0;
+    }
     if (trackId === "ai") {
       loadedTrackId = "";
       fetchInFlight = false;
       awaitingUrl = "";
       awaitingTrackId = "";
+      awaitingRevision = 0;
       deps.post("translation-cleared", { captionTrackId: "ai" });
       return;
     }
@@ -201,7 +207,6 @@ export function createController(deps: TranslationTrackControllerDeps) {
     awaitingTrackId = "";
     awaitingRevision = 0;
     if (trackId !== selectedTrackId || revision !== fetchRevision) {
-      fetchInFlight = false;
       return true;
     }
     const body = typeof text === "string" ? text : "";
@@ -235,11 +240,14 @@ export function createController(deps: TranslationTrackControllerDeps) {
     if (!awaitingUrl || deps.normKey(url) !== deps.normKey(awaitingUrl)) return false;
     const fallbackUrl = awaitingUrl;
     const trackId = awaitingTrackId;
+    const revision = awaitingRevision;
     awaitingUrl = "";
     awaitingTrackId = "";
     awaitingRevision = 0;
-    fetchInFlight = false;
-    if (trackId && trackId === selectedTrackId) fetchCues(fallbackUrl);
+    if (trackId === selectedTrackId && revision === fetchRevision) {
+      fetchInFlight = false;
+      fetchCues(fallbackUrl);
+    }
     return true;
   }
 

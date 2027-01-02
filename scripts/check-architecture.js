@@ -100,6 +100,14 @@ const enLocale = JSON.parse(fs.readFileSync(path.join(root, "_locales/en/message
 const zhLocale = JSON.parse(fs.readFileSync(path.join(root, "_locales/zh_CN/messages.json"), "utf8"));
 assert.deepEqual(Object.keys(zhLocale).sort(), Object.keys(enLocale).sort(),
   "_locales/en and _locales/zh_CN must define identical keys");
+const extractPlaceholders = (msg) =>
+  Array.from(new Set(String(msg || "").match(/\$\d+/g) || [])).sort();
+for (const key of Object.keys(enLocale)) {
+  const enPh = extractPlaceholders(enLocale[key] && enLocale[key].message);
+  const zhPh = extractPlaceholders(zhLocale[key] && zhLocale[key].message);
+  assert.deepEqual(zhPh, enPh,
+    `locale placeholder mismatch for "${key}": en=${JSON.stringify(enPh)} zh_CN=${JSON.stringify(zhPh)}`);
+}
 
 for (const dir of ["scripts", "scripts/lib", "tests/sim"]) {
   const fullDir = path.join(root, dir);
@@ -122,6 +130,15 @@ const popupScripts = Array.from(popup.matchAll(/<script src="([^"]+)"><\/script>
   (match) => match[1]);
 assert.deepEqual(popupScripts, ["popup.js"]);
 
+// Verify every data-i18n* key referenced in popup.html exists in both locale catalogs.
+for (const match of popup.matchAll(/data-i18n(?:-(?:title|aria|placeholder))?="([^"]+)"/g)) {
+  const key = match[1];
+  assert.equal(Object.prototype.hasOwnProperty.call(enLocale, key), true,
+    `popup.html references missing en locale key: ${key}`);
+  assert.equal(Object.prototype.hasOwnProperty.call(zhLocale, key), true,
+    `popup.html references missing zh_CN locale key: ${key}`);
+}
+
 // Verify built dist/ bundles exist, parse cleanly, and never leak MAIN bootstrap globals.
 const distDir = path.join(root, "dist");
 for (const bundle of ["inject.js", "content.js", "background.js", "popup.js"]) {
@@ -130,7 +147,15 @@ for (const bundle of ["inject.js", "content.js", "background.js", "popup.js"]) {
     `missing built bundle dist/${bundle} (run npm run build)`);
   execFileSync(process.execPath, ["--check", bundlePath], { stdio: "pipe" });
 }
-for (const asset of ["manifest.json", "popup.html", "popup.css", "content.css"]) {
+for (const asset of [
+  "manifest.json",
+  "popup.html",
+  "popup.css",
+  "content.css",
+  "_locales/en/messages.json",
+  "_locales/zh_CN/messages.json",
+  "icons"
+]) {
   assert.equal(fs.existsSync(path.join(distDir, asset)), true,
     `missing built asset dist/${asset}`);
 }
@@ -146,14 +171,32 @@ for (const retiredGlobal of [
     `dist/inject.js must not reference retired MAIN-world global ${retiredGlobal}`);
 }
 
-// MAIN-world inject/* modules must only import from MAIN_SHARED_FILES (plus shared/types.ts)
-// so the page-realm bundle stays minimal.
+// Full cross-world import matrix:
+// - shared/* may import only shared/*
+// - inject/* may import only inject/* plus MAIN_SHARED_FILES and shared/types.ts
+// - content/*, background/*, popup/* may import only their own world plus shared/*
 const allowedMainShared = new Set([...MAIN_SHARED_FILES, "shared/types.ts"]);
-for (const file of MAIN_FILES) {
+const worldAllowedTargets = {
+  shared: new Set(["shared"]),
+  inject: new Set(["inject", "shared"]),
+  content: new Set(["content", "shared"]),
+  background: new Set(["background", "shared"]),
+  popup: new Set(["popup", "shared"])
+};
+for (const file of RUNTIME_FILES) {
+  const world = file.split("/")[0];
+  const allowedWorlds = worldAllowedTargets[world];
+  assert.ok(allowedWorlds, `unknown runtime world for ${file}`);
   const source = fs.readFileSync(path.join(root, file), "utf8");
-  for (const match of source.matchAll(/from\s+["']\.\.\/(shared\/[^"']+)["']/g)) {
-    assert.equal(allowedMainShared.has(match[1]), true,
-      `MAIN-world module ${file} imports ${match[1]}, which is not in MAIN_SHARED_FILES`);
+  for (const match of source.matchAll(/(?:from|import)\s+["'](\.[^"']+)["']/g)) {
+    const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(file), match[1]));
+    const targetWorld = resolved.split("/")[0];
+    assert.equal(allowedWorlds.has(targetWorld), true,
+      `cross-world import forbidden: ${file} imports ${resolved}`);
+    if (world === "inject" && targetWorld === "shared") {
+      assert.equal(allowedMainShared.has(resolved), true,
+        `MAIN-world module ${file} imports ${resolved}, which is not in MAIN_SHARED_FILES`);
+    }
   }
 }
 

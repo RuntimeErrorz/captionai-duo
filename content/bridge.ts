@@ -46,11 +46,67 @@ export const INJECT_DIAGNOSTIC_EVENTS = new Set([
   "live-stream-detected"
 ]);
 
-export function onInjectMessage(evt: MessageEvent): void {
-  if (evt.source !== window) return;
-  if (evt.origin !== location.origin) return;
-  const d = evt.data as Record<string, unknown> | null | undefined;
-  if (!d || d.source !== "ytds-inject") return;
+let injectBridgePort: MessagePort | null = null;
+let injectBridgePortReady = false;
+
+export function establishBridgePort(): boolean {
+  if (injectBridgePort) return true;
+  if (typeof MessageChannel !== "function" || typeof window !== "object" || !window ||
+      typeof window.postMessage !== "function") {
+    return false;
+  }
+  try {
+    const channel = new MessageChannel();
+    const localPort = channel.port1;
+    const remotePort = channel.port2;
+    localPort.onmessage = (evt: MessageEvent) => {
+      handleInjectPayload(evt && evt.data);
+    };
+    if (typeof localPort.start === "function") localPort.start();
+    injectBridgePort = localPort;
+    injectBridgePortReady = false;
+    window.postMessage(
+      { source: "ytds-content", type: "bridge-port" },
+      location.origin,
+      [remotePort]
+    );
+    return true;
+  } catch (_e) {
+    closeBridgePort();
+    return false;
+  }
+}
+
+export function closeBridgePort(): void {
+  injectBridgePortReady = false;
+  if (injectBridgePort) {
+    try { injectBridgePort.close(); } catch (_e) { /* ignore */ }
+    injectBridgePort = null;
+  }
+}
+
+function postToInject(payload: Record<string, unknown>): void {
+  if (injectBridgePort && injectBridgePortReady) {
+    try {
+      injectBridgePort.postMessage(payload);
+      return;
+    } catch (_e) {
+      closeBridgePort();
+    }
+  }
+  try {
+    window.postMessage(payload, location.origin);
+  } catch (_e) { /* ignore */ }
+}
+
+export function handleInjectPayload(rawData: unknown): void {
+  if (!rawData || typeof rawData !== "object" || Array.isArray(rawData)) return;
+  const d = rawData as Record<string, unknown>;
+  if (d.source !== "ytds-inject") return;
+  if (d.type === "bridge-port-ack") {
+    injectBridgePortReady = true;
+    return;
+  }
   if (d.type === "video-metadata") {
     if (!captionSession.currentVideoId || d.videoId !== captionSession.currentVideoId) return;
     const meta = normalizeVideoMetadata(d.metadata);
@@ -72,7 +128,9 @@ export function onInjectMessage(evt: MessageEvent): void {
     if (typeof maybeScheduleAutoGlossaryDistill === "function") {
       maybeScheduleAutoGlossaryDistill();
     }
-    if (typeof notifyTranscriptDataChanged === "function") notifyTranscriptDataChanged();
+    if ((!uiDom || uiDom.settingsLoaded !== false) && typeof notifyTranscriptDataChanged === "function") {
+      notifyTranscriptDataChanged();
+    }
     return;
   }
   if (d.type === "caption-tracks") {
@@ -84,7 +142,7 @@ export function onInjectMessage(evt: MessageEvent): void {
     captionSession.preferredCaptionTrackId = tracks.some((track) => track.id === preferred)
       ? preferred : tracks.length === 1 ? tracks[0].id : "";
     const nonceMatches = !captionSession.configNonce ||
-      (typeof d.nonce === "number" && Number.isInteger(d.nonce) && d.nonce === captionSession.configNonce);
+      (typeof d.nonce === "number" && Number.isInteger(d.nonce) && d.nonce > 0 && d.nonce === captionSession.configNonce);
     if (nonceMatches) {
       const reported = normalizeCaptionTrackSelection(d.selectedTrackId);
       if (reported === "auto" || tracks.some((track) => track.id === reported)) {
@@ -127,7 +185,7 @@ export function onInjectMessage(evt: MessageEvent): void {
     ));
     return;
   }
-  if (typeof d.nonce !== "number" || !Number.isInteger(d.nonce) ||
+  if (typeof d.nonce !== "number" || !Number.isInteger(d.nonce) || d.nonce <= 0 ||
       d.nonce !== captionSession.configNonce) return;
   if (d.videoId !== captionSession.currentVideoId) return;
   if (!settings.enabled) return;
@@ -143,6 +201,12 @@ export function onInjectMessage(evt: MessageEvent): void {
   }
 }
 
+export function onInjectMessage(evt: MessageEvent): void {
+  if (evt.source !== window) return;
+  if (evt.origin !== location.origin) return;
+  handleInjectPayload(evt.data);
+}
+
 export function sendConfig(reason?: string, reuseNonce?: boolean): void {
   try {
     const nonce = reuseNonce && Number.isInteger(captionSession.configNonce) && captionSession.configNonce > 0
@@ -155,13 +219,14 @@ export function sendConfig(reason?: string, reuseNonce?: boolean): void {
       translationTrackId: normalizeTranslationTrackSelection(captionSession.selectedTranslationTrackId) || "ai",
       captionButton: captionButtonDebugState()
     });
-    window.postMessage({
+    postToInject({
       source: "ytds-content",
       type: "config",
+      videoId: captionSession.currentVideoId || "",
       nonce,
       captionTrackId: normalizeCaptionTrackSelection(captionSession.selectedCaptionTrackId) || "auto",
       translationTrackId: normalizeTranslationTrackSelection(captionSession.selectedTranslationTrackId) || "ai"
-    }, location.origin);
+    });
   } catch (_e) { /* ignore */ }
 }
 
@@ -195,11 +260,12 @@ export function clearCaptionTrackState(): void {
 
 export function onNoCues(data: IncomingCuesMessage | null | undefined): void {
   if (!data || !captionSession.currentVideoId || data.videoId !== captionSession.currentVideoId) return;
-  if (typeof data.nonce !== "number" || !Number.isInteger(data.nonce) ||
+  if (typeof data.nonce !== "number" || !Number.isInteger(data.nonce) || data.nonce <= 0 ||
       data.nonce !== captionSession.configNonce) return;
   stopCueLoop();
   resetCaptionSessionState("caption-cues-unavailable");
   clearCaptionTrackState();
+  if (typeof notifyTranscriptDataChanged === "function") notifyTranscriptDataChanged(true);
   emitDebug("cues-unavailable", {
     reason: String(data.reason || "unknown"),
     detail: String(data.detail || "").slice(0, 240),
@@ -277,15 +343,13 @@ export function rememberCaptionTrackFromCue(data: {
 }
 
 export function requestCaptionTrackCatalog(force?: boolean): void {
-  try {
-    window.postMessage({
-      source: "ytds-content",
-      type: "caption-tracks-request",
-      videoId: String(captionSession.currentVideoId || ""),
-      nonce: Number(captionSession.configNonce) || 0,
-      force: force === true
-    }, location.origin);
-  } catch (_e) { /* ignore */ }
+  postToInject({
+    source: "ytds-content",
+    type: "caption-tracks-request",
+    videoId: String(captionSession.currentVideoId || ""),
+    nonce: Number(captionSession.configNonce) || 0,
+    force: force === true
+  });
 }
 
 function readChannelFromDom(): { channelId: string; channelName: string; title: string } {
@@ -321,11 +385,23 @@ function readChannelFromDom(): { channelId: string; channelName: string; title: 
       }
       if (channelId && channelName) break;
     }
-    const titleEl = document.querySelector(
-      "h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string"
-    );
-    if (titleEl && titleEl.textContent) {
-      title = titleEl.textContent.replace(/\s+/g, " ").trim().slice(0, 160);
+    const titleSelector = "h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string";
+    const firstTitleEl = document.querySelector(titleSelector);
+    const firstHidden = !!(firstTitleEl && typeof (firstTitleEl as Element).closest === "function" &&
+      (firstTitleEl as Element).closest("[hidden]"));
+    if (firstTitleEl && !firstHidden && firstTitleEl.textContent) {
+      title = firstTitleEl.textContent.replace(/\s+/g, " ").trim().slice(0, 160);
+    } else if (firstHidden && typeof document.querySelectorAll === "function") {
+      for (const titleEl of Array.from(document.querySelectorAll(titleSelector))) {
+        if (typeof (titleEl as Element).closest === "function" && (titleEl as Element).closest("[hidden]")) {
+          continue;
+        }
+        const rawTitle = (titleEl.textContent || "").replace(/\s+/g, " ").trim();
+        if (rawTitle) {
+          title = rawTitle.slice(0, 160);
+          break;
+        }
+      }
     }
   } catch (_e) { /* ignore DOM fallback errors */ }
   return { channelId, channelName, title };
@@ -373,6 +449,7 @@ export function captionTrackResponse() {
 
 export function clearManualTranslationCues(repaint = true): void {
   captionSession.translationCueList = null;
+  if (repaint && typeof notifyTranscriptDataChanged === "function") notifyTranscriptDataChanged(true);
   if (repaint && captionSession.cueList) cueTick();
 }
 
@@ -389,7 +466,7 @@ export function manualTranslationTextAt(timeMs: number): string {
 
 export function onManualTranslationCues(data: IncomingCuesMessage | null | undefined): void {
   if (!data || data.videoId !== captionSession.currentVideoId ||
-      typeof data.nonce !== "number" || !Number.isInteger(data.nonce) ||
+      typeof data.nonce !== "number" || !Number.isInteger(data.nonce) || data.nonce <= 0 ||
       data.nonce !== captionSession.configNonce ||
       !manualTranslationSelected() || data.captionTrackId !== captionSession.selectedTranslationTrackId) return;
   const list = sanitizeCueList(data.cues);
@@ -406,7 +483,8 @@ export function clearCaptionTrackPresentation(clearTranslation = true): void {
   stopCueRecovery();
   resetCaptionSessionState("caption-track-selection");
   clearCaptionTrackState();
-  if (clearTranslation) clearManualTranslationCues();
+  if (clearTranslation) clearManualTranslationCues(false);
+  if (typeof notifyTranscriptDataChanged === "function") notifyTranscriptDataChanged(true);
   if (uiDom.overlay) removeOverlay();
   if (settings.enabled) ensureOverlay();
 }

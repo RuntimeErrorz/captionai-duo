@@ -99,7 +99,7 @@ export function alignedChunkDisplayPlan(
       Math.ceil(sourceWidth / sourceLimit),
       Math.ceil(translationWidth / translationLimit));
     const maximumPages = chunk.ids.length;
-    const memberTexts = chunk.cues.length
+    const memberTexts = chunk.cues.length === chunk.ids.length
       ? chunk.cues.map((cue) => String(cue && cue.text || ""))
       : Array.from({ length: chunk.ids.length }, () => "x");
     let previousWorst = Infinity;
@@ -739,4 +739,20 @@ export function semanticDisplayClusters(
     durationMs: durationFor(cluster.members),
     smoothed: cluster.unitIds.length > 1
   }));
+}
+
+export interface VisibleElementLike {
+  isConnected?: boolean;
+  closest?: (selector: string) => unknown;
+  getBoundingClientRect?: () => { width: number; height: number } | null;
+}
+
+export function isVisibleElementBox(el: VisibleElementLike | null | undefined): boolean {
+  if (!el || el.isConnected === false) return false;
+  if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+  if (typeof el.getBoundingClientRect === "function") {
+    const rect = el.getBoundingClientRect();
+    if (rect && rect.width === 0 && rect.height === 0) return false;
+  }
+  return true;
 }

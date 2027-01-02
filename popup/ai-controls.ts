@@ -1,16 +1,20 @@
 // AI connection controls, host-permission requests, and engine status.
 
 import {
+  AI_DEFAULT_BASE_URL,
   aiErrorDescriptor,
   aiHostPermissionPattern,
+  aiRequestProfileScope,
   normalizeAiBaseUrl,
   normalizeAiContextCount,
   normalizeAiMaxConcurrency,
   normalizeAiPrefetchBatches,
+  normalizeAiProviderType,
   normalizeAiRateLimitRpm,
   normalizeAiRequestItems,
   normalizeTargetLang
 } from "../shared/core.ts";
+import type { AiProviderType } from "../shared/types.ts";
 import { $, popupState, setKey, t } from "./state.ts";
 import {
   activeAiConfigProfile,
@@ -25,6 +29,34 @@ import {
 
 const AI_STATUS_FRESH_MS = 10 * 60 * 1000;
 let engineStatusGeneration = 0;
+
+export const PROVIDER_DEFAULT_URLS: Readonly<Record<AiProviderType, string>> = Object.freeze({
+  openai: AI_DEFAULT_BASE_URL,
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com",
+  "openai-responses": "https://api.openai.com/v1"
+});
+
+export const PROVIDER_MODEL_HINTS: Readonly<Record<AiProviderType, string>> = Object.freeze({
+  openai: "deepseek-chat",
+  anthropic: "claude-haiku-4-5",
+  gemini: "gemini-2.5-flash",
+  "openai-responses": "gpt-4.1-mini"
+});
+
+const KNOWN_PROVIDER_DEFAULT_URLS = new Set<string>([
+  ...Object.values(PROVIDER_DEFAULT_URLS),
+  "https://generativelanguage.googleapis.com/v1beta/openai",
+  "https://api.openai.com"
+]);
+
+export function updateProviderPlaceholders(providerValue: unknown): void {
+  const provider = normalizeAiProviderType(providerValue, "openai");
+  const baseInput = $<HTMLInputElement>("aiBaseUrl");
+  if (baseInput) baseInput.placeholder = PROVIDER_DEFAULT_URLS[provider];
+  const modelInput = $<HTMLInputElement>("aiModel");
+  if (modelInput) modelInput.placeholder = PROVIDER_MODEL_HINTS[provider];
+}
 
 export type AiTuningFieldSpec = readonly [string, (value: unknown) => number, string];
 
@@ -193,6 +225,51 @@ export function wireAiConnectionControls(): void {
     });
   });
 
+  $<HTMLSelectElement>("aiProviderType")?.addEventListener("change", (e: Event) => {
+    const select = e.target as HTMLSelectElement;
+    const nextProvider = normalizeAiProviderType(select.value, popupState.settings.aiProviderType);
+    updateProviderPlaceholders(nextProvider);
+    if (nextProvider === popupState.settings.aiProviderType) return;
+    const active = activeAiConfigProfile();
+    const profileId = active ? active.id : "";
+    const prevScope = aiRequestProfileScope(
+      popupState.settings.aiBaseUrl,
+      popupState.settings.aiModel,
+      popupState.settings.aiProviderType
+    );
+    const baseInput = $<HTMLInputElement>("aiBaseUrl");
+    const currentUrl = normalizeAiBaseUrl(baseInput ? baseInput.value : popupState.settings.aiBaseUrl);
+    const shouldAutofillBaseUrl = !currentUrl || KNOWN_PROVIDER_DEFAULT_URLS.has(currentUrl);
+    const nextBaseUrl = shouldAutofillBaseUrl ? PROVIDER_DEFAULT_URLS[nextProvider] : currentUrl;
+    void serializeAiProfileMutation(async () => {
+      const currentProfile = activeAiConfigProfile();
+      if (profileId && currentProfile && currentProfile.id !== profileId) return;
+      await flushAiExtraBodySave({ suppressRevision: true, scope: prevScope, profileId });
+      popupState.settings.aiProviderType = nextProvider;
+      const baseChanged = !!(nextBaseUrl && nextBaseUrl !== popupState.settings.aiBaseUrl);
+      if (baseChanged) {
+        popupState.settings.aiBaseUrl = nextBaseUrl;
+        if (baseInput) {
+          baseInput.value = nextBaseUrl;
+          if (typeof baseInput.setAttribute === "function") baseInput.setAttribute("aria-invalid", "false");
+        }
+      }
+      const [apiKey, extraBody] = await Promise.all([
+        loadCurrentAiApiKey(), loadCurrentAiExtraBody()
+      ]);
+      if (!(await updateActiveAiConfigProfile({
+        providerType: nextProvider,
+        ...(baseChanged ? { baseUrl: nextBaseUrl } : {}),
+        apiKey,
+        extraBody
+      }, profileId))) return;
+      setKey("aiProviderType", nextProvider);
+      if (baseChanged) setKey("aiBaseUrl", nextBaseUrl);
+      await clearAiSessionStatus();
+      void refreshEngineStatus();
+    });
+  });
+
   $<HTMLInputElement>("aiBaseUrl")?.addEventListener("change", (e: Event) => {
     const input = e.target as HTMLInputElement;
     const value = input.value.trim();
@@ -211,11 +288,15 @@ export function wireAiConnectionControls(): void {
       ? requestAiHostPermission(normalized) : hasAiHostPermission(normalized);
     const active = activeAiConfigProfile();
     const profileId = active ? active.id : "";
-    const extraFlush = flushAiExtraBodySave({ suppressRevision: true });
+    const prevScope = aiRequestProfileScope(
+      popupState.settings.aiBaseUrl,
+      popupState.settings.aiModel,
+      popupState.settings.aiProviderType
+    );
     void serializeAiProfileMutation(async () => {
-      await extraFlush;
       const currentProfile = activeAiConfigProfile();
       if (profileId && currentProfile && currentProfile.id !== profileId) return;
+      await flushAiExtraBodySave({ suppressRevision: true, scope: prevScope, profileId });
       // Persist the new endpoint into local profile before updating sync so
       // closing the popup during a permission prompt never reverts the URL.
       popupState.settings.aiBaseUrl = normalized;
@@ -255,11 +336,15 @@ export function wireAiConnectionControls(): void {
     }
     const active = activeAiConfigProfile();
     const profileId = active ? active.id : "";
-    const extraFlush = flushAiExtraBodySave({ suppressRevision: true });
+    const prevScope = aiRequestProfileScope(
+      popupState.settings.aiBaseUrl,
+      popupState.settings.aiModel,
+      popupState.settings.aiProviderType
+    );
     void serializeAiProfileMutation(async () => {
-      await extraFlush;
       const currentProfile = activeAiConfigProfile();
       if (profileId && currentProfile && currentProfile.id !== profileId) return;
+      await flushAiExtraBodySave({ suppressRevision: true, scope: prevScope, profileId });
       popupState.settings.aiModel = model;
       input.value = popupState.settings.aiModel;
       const extraBody = await loadCurrentAiExtraBody();

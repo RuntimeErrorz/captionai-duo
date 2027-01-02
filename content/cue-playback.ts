@@ -116,6 +116,9 @@ export function startCueLoop(): void {
   const preservedRequests = typeof captureLiveSameTrackRequests === "function"
     ? captureLiveSameTrackRequests() : null;
   invalidateCaptionSession("cue-loop-start");
+  if (typeof revokeAiRequestKeys === "function") {
+    revokeAiRequestKeys((key) => typeof key === "string" && key.startsWith("dsb:"));
+  }
   if (preservedRequests && preservedRequests.size && typeof adoptAiRequestsForSession === "function") {
     adoptAiRequestsForSession(preservedRequests);
   }
@@ -373,11 +376,11 @@ export function cueTick(event?: Event | { type?: string }): void {
       displaySource
     });
   }
-  const awaitingLedger = typeof aiLedgerAwaitingFirstPaint === "function" &&
+  const awaitingLedger = captionSession.activeGroupIdx >= 0 &&
+    typeof aiLedgerAwaitingFirstPaint === "function" &&
     aiLedgerAwaitingFirstPaint() &&
     !isSameLanguage(captionSession.cueSourceLang, settings.targetLang) &&
-    !(captionSession.activeGroupIdx >= 0 &&
-      captionSession.transCache.has(groupKey(captionSession.activeGroupIdx)));
+    !captionSession.transCache.has(groupKey(captionSession.activeGroupIdx));
   if (awaitingLedger) {
     prefetchFrom(idx);
     return;

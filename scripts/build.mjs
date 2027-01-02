@@ -80,17 +80,44 @@ const buildOptions = {
   logLevel: "info"
 };
 
+function watchStaticAssets() {
+  const timers = new Map();
+  const scheduleCopy = (rel) => {
+    const prev = timers.get(rel);
+    if (prev) clearTimeout(prev);
+    timers.set(rel, setTimeout(() => {
+      timers.delete(rel);
+      try {
+        copyRecursive(path.join(ROOT, rel), path.join(DIST, rel));
+        console.log(`[build] Synced static asset: ${rel}`);
+      } catch (err) {
+        console.warn(`[build] Failed to sync ${rel}:`, err && err.message ? err.message : err);
+      }
+    }, 80));
+  };
+  for (const rel of STATIC_COPY_LIST) {
+    const full = path.join(ROOT, rel);
+    if (!fs.existsSync(full)) continue;
+    const isDir = fs.statSync(full).isDirectory();
+    try {
+      fs.watch(full, { recursive: isDir }, () => scheduleCopy(rel));
+    } catch (_err) {
+      // Fallback for platforms without recursive fs.watch on directories.
+      fs.watch(full, () => scheduleCopy(rel));
+    }
+  }
+}
+
 async function main() {
   const t0 = performance.now();
-  if (!isWatch) {
-    fs.rmSync(DIST, { recursive: true, force: true });
-  }
+  fs.rmSync(DIST, { recursive: true, force: true });
   fs.mkdirSync(DIST, { recursive: true });
   copyStaticAssets();
 
   if (isWatch) {
     const ctx = await esbuild.context(buildOptions);
     await ctx.watch();
+    watchStaticAssets();
     console.log(`[build] Watching CaptionAI Duo -> dist/ (${isDev ? "dev" : "prod"})`);
     return;
   }

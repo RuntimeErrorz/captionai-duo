@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title data-i18n="extName">CaptionAI Duo</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -119,6 +120,17 @@
           </div>
 
           <div class="field">
+            <label for="aiProviderType" data-i18n="aiProviderLabel">API 协议</label>
+            <select id="aiProviderType" aria-label="API protocol"
+                    data-i18n-aria="aiProviderLabel">
+              <option value="openai" data-i18n="aiProviderOpenAI">OpenAI 兼容 (Chat Completions)</option>
+              <option value="anthropic" data-i18n="aiProviderAnthropic">Anthropic Claude (Messages)</option>
+              <option value="gemini" data-i18n="aiProviderGemini">Google Gemini (原生)</option>
+              <option value="openai-responses" data-i18n="aiProviderOpenAIResponses">OpenAI Responses API</option>
+            </select>
+          </div>
+
+          <div class="field">
             <label for="aiBaseUrl" data-i18n="aiBaseUrl">API Base URL</label>
             <input id="aiBaseUrl" type="text" inputmode="url" autocomplete="off"
                    spellcheck="false" placeholder="https://api.deepseek.com" />
@@ -190,15 +202,17 @@
       <div class="tabs" id="glossaryScopeTabs" role="tablist"
            aria-label="术语库视图" data-i18n-aria="glossaryScopeTabsAria">
         <button class="tab on" id="glossaryTabChannels" data-glossary-scope="channels"
-                type="button" role="tab" aria-selected="true"
-                data-i18n="glossaryTabChannels">按频道</button>
+                type="button" role="tab" aria-controls="glossaryTree" aria-selected="true"
+                tabindex="0" data-i18n="glossaryTabChannels">按频道</button>
         <button class="tab" id="glossaryTabTopics" data-glossary-scope="topics"
-                type="button" role="tab" aria-selected="false"
-                data-i18n="glossaryTabTopics">按主题</button>
+                type="button" role="tab" aria-controls="glossaryTree" aria-selected="false"
+                tabindex="-1" data-i18n="glossaryTabTopics">按主题</button>
       </div>
       <input id="glossarySearchInput" type="text" autocomplete="off" spellcheck="false"
-             placeholder="筛选频道、主题或术语…" data-i18n-aria="glossarySearchAria"
-             aria-label="筛选频道、主题或术语" />
+             placeholder="Filter channels, topics, or terms…"
+             data-i18n-placeholder="glossarySearchPlaceholder"
+             data-i18n-aria="glossarySearchAria"
+             aria-label="Filter channels, topics, or terms" />
       <div id="glossaryTree" class="glossary-tree" role="region"
            aria-label="术语列表" data-i18n-aria="glossaryTreeAria"></div>
       <p id="glossaryEmpty" class="engine-hint glossary-empty" hidden></p>
@@ -217,6 +231,7 @@
         <div class="token-total">
           <strong id="tokenTotal">0</strong>
           <span data-i18n="tokenTotal">总 Token</span>
+          <span id="tokenEstimatedCost" class="token-cost-badge" hidden></span>
         </div>
         <div class="token-grid">
           <div><span data-i18n="tokenInput">输入</span><b id="tokenInput">0</b></div>
@@ -227,6 +242,7 @@
           <div><span data-i18n="tokenRequests">API 响应</span><b id="tokenRequests">0</b></div>
         </div>
       </div>
+      <div id="tokenBreakdown" class="token-breakdown" hidden></div>
     </section>
 
     <!-- ============================ 翻译缓存 ============================ -->
@@ -373,6 +389,10 @@
 
   <!-- ============================ FOOTER ============================ -->
   <footer class="ft" id="toolsFooter" hidden>
+    <label class="chk config-secrets-chk">
+      <input type="checkbox" id="exportIncludeSecrets" checked />
+      <span data-i18n="configIncludeSecrets">导出时包含 API 密钥</span>
+    </label>
     <button id="importConfig" type="button" data-i18n="configImport">导入配置</button>
     <button id="exportConfig" type="button" data-i18n="configExport">导出配置</button>
     <button id="reset" type="button" class="danger" data-i18n="resetAll">重置</button>

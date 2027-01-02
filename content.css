@@ -690,3 +690,80 @@ html[dark] .ytds-ts-item.ytds-ts-active .ytds-ts-time {
 .ytds-ts-term-save {
   flex: none;
 }
+
+.ytds-ts-status-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ytds-ts-status-bar .ytds-ts-status {
+  width: auto;
+  flex: 1;
+  min-width: 0;
+}
+
+.ytds-ts-status-action {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+  background: var(--ytds-ts-text);
+  color: var(--ytds-ts-text-inv);
+}
+
+.ytds-ts-status-action:hover {
+  opacity: 0.9;
+}
+
+.ytds-ts-retranslate {
+  flex: none;
+  align-self: flex-start;
+  width: 24px;
+  height: 24px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ytds-ts-muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 24px;
+  text-align: center;
+  opacity: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.ytds-ts-item:hover .ytds-ts-retranslate,
+.ytds-ts-item:focus-within .ytds-ts-retranslate,
+.ytds-ts-item.ytds-ts-retranslating .ytds-ts-retranslate {
+  opacity: 1;
+}
+
+.ytds-ts-retranslate:hover:not(:disabled) {
+  background: var(--ytds-ts-hover);
+  color: var(--ytds-ts-text);
+}
+
+.ytds-ts-retranslate:disabled {
+  cursor: wait;
+  opacity: 0.7;
+  animation: ytds-spin 0.9s linear infinite;
+}
+
+.ytds-ts-item.ytds-ts-retranslating {
+  opacity: 0.72;
+}
+
+.ytds-ts-spacer {
+  width: 100%;
+  pointer-events: none;
+}
+
+@keyframes ytds-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}

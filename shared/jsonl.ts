@@ -310,7 +310,7 @@ function aiJsonlDecodedRecords(value: unknown, depthValue?: number): JsonlRecord
   // scalar coordinates.
   const nested = valueArray.some((child) => Array.isArray(child) && child.length > 0) &&
     valueArray.every((child) => Array.isArray(child) &&
-      (!child.length || Array.isArray(child[0])));
+      (!child.length || (Array.isArray(child[0]) && !aiJsonlTupleParts(child))));
   if (nested) {
     const records: JsonlRecord[] = [];
     for (const child of valueArray) {

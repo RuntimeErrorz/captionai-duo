@@ -53,6 +53,7 @@ export function activeTranscriptIndex(
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
       const entry = entries[mid];
+      if (!entry || !Number.isInteger(entry.firstGroup) || !Number.isInteger(entry.lastGroup)) break;
       if (activeGroup < entry.firstGroup) hi = mid - 1;
       else if (activeGroup > entry.lastGroup) lo = mid + 1;
       else return mid;
@@ -67,7 +68,12 @@ export function activeTranscriptIndex(
   let candidate = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (entries[mid].startMs <= timeMs) {
+    const entry = entries[mid];
+    if (!entry || !Number.isFinite(entry.startMs)) {
+      hi = mid - 1;
+      continue;
+    }
+    if (entry.startMs <= timeMs) {
       candidate = mid;
       lo = mid + 1;
     } else {
@@ -76,7 +82,8 @@ export function activeTranscriptIndex(
   }
   if (candidate < 0) return -1;
   for (let i = candidate; i >= 0 && candidate - i <= 6; i--) {
-    if (timeMs < entries[i].endMs) return i;
+    const entry = entries[i];
+    if (entry && Number.isFinite(entry.endMs) && timeMs < entry.endMs) return i;
   }
   // During a brief gap between sentences, keep highlighting the most recently
   // started sentence rather than jumping back to nothing.
@@ -93,7 +100,7 @@ export interface TranscriptMarkdownOptions {
 }
 
 function escapeMarkdownInline(text: string): string {
-  return String(text || "").replace(/\r\n?/g, " ").replace(/\n+/g, " ").replace(/\s+/g, " ").trim();
+  return String(text || "").replace(/\s+/g, " ").trim();
 }
 
 export function buildTranscriptMarkdown(
@@ -102,8 +109,8 @@ export function buildTranscriptMarkdown(
 ): string {
   const entries = Array.isArray(entriesValue) ? (entriesValue as TranscriptEntry[]) : [];
   const opts = options || {};
-  const title = escapeMarkdownInline(opts.title || "") || (opts.videoId ? `YouTube (${opts.videoId})` : "YouTube Transcript");
   const videoId = /^[A-Za-z0-9_-]{6,32}$/.test(String(opts.videoId || "")) ? String(opts.videoId) : "";
+  const title = escapeMarkdownInline(opts.title || "") || (videoId ? `YouTube (${videoId})` : "YouTube Transcript");
   const channelName = escapeMarkdownInline(opts.channelName || "");
   const query = escapeMarkdownInline(opts.query || "");
   const transTop = opts.order !== "orig-top";
@@ -138,7 +145,8 @@ export function buildTranscriptMarkdown(
     }
 
     const clock = formatTimestampClock(entry.startMs);
-    const sec = Math.max(0, Math.floor((Number(entry.startMs) || 0) / 1000));
+    const safeStartMs = typeof entry.startMs === "number" && Number.isFinite(entry.startMs) ? entry.startMs : 0;
+    const sec = Math.max(0, Math.floor(safeStartMs / 1000));
     const stamp = videoId
       ? `[${clock}](https://www.youtube.com/watch?v=${videoId}&t=${sec}s)`
       : `[${clock}]`;

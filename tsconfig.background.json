@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "WebWorker"],
+    "types": ["chrome"]
+  },
+  "include": [
+    "shared/**/*.ts",
+    "background/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", "tests"]
+}

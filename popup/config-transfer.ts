@@ -7,10 +7,12 @@ import {
   FONT_STACKS,
   aiCredentialScope,
   aiRequestProfileScope,
+  inferAiProviderType,
   normalizeAiBaseUrl,
   normalizeAiContextCount,
   normalizeAiMaxConcurrency,
   normalizeAiPrefetchBatches,
+  normalizeAiProviderType,
   normalizeAiRateLimitRpm,
   normalizeAiRequestItems,
   normalizeTargetLang,
@@ -27,7 +29,9 @@ import type { ChannelGlossaryStore, ExtensionSettings, TopicGlossaryStore } from
 import {
   AI_CONFIG_PROFILE_STORE_KEY,
   cancelPendingSyncPatch,
-  popupState
+  flushSyncPatch,
+  popupState,
+  writeSyncSerialized
 } from "./state.ts";
 import type { AiConfigProfile, AiConfigProfileStore } from "./state.ts";
 import {
@@ -62,6 +66,10 @@ export interface ConfigBackup {
   };
 }
 
+export interface CreateConfigBackupOptions {
+  includeSecrets?: boolean;
+}
+
 function configPlainObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>) : {};
@@ -90,6 +98,10 @@ export function normalizeBackupSettings(value: unknown): ExtensionSettings {
 
   settings.targetLang = normalizeTargetLang(settings.targetLang);
   settings.aiBaseUrl = normalizeAiBaseUrl(settings.aiBaseUrl) || AI_DEFAULT_BASE_URL;
+  settings.aiProviderType = normalizeAiProviderType(
+    raw.aiProviderType,
+    inferAiProviderType(settings.aiBaseUrl)
+  );
   settings.aiModel = configBoundedString(String(settings.aiModel || "").trim(), 160) || AI_DEFAULT_MODEL;
   settings.aiExtraBodyRevision = Math.max(0, Math.round(Number(settings.aiExtraBodyRevision) || 0));
   settings.aiContextPast = normalizeAiContextCount(settings.aiContextPast, DEFAULTS.aiContextPast);
@@ -159,14 +171,19 @@ export function normalizeBackupProfileStore(
   const usedIds = new Set<string>();
   const rawList = Array.isArray(raw.profiles) ? raw.profiles : [];
   for (const [index, entry] of rawList.slice(0, 100).entries()) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const source = configPlainObject(entry);
+    const rawBaseUrl = configBoundedString(source.baseUrl, 2048);
+    const rawModel = configBoundedString(source.model, 160);
+    if (!rawBaseUrl && !rawModel) continue;
     const parsedPrefetch = configFiniteNumber(source.prefetchBatches, NaN, -Infinity, Infinity);
     const profile = normalizeAiConfigProfile({
       id: configBoundedString(source.id, 160),
       name: configBoundedString(source.name, 60),
       targetLang: configBoundedString(source.targetLang || fallbackSettings.targetLang, 32),
-      baseUrl: configBoundedString(source.baseUrl, 2048),
-      model: configBoundedString(source.model, 160),
+      ...(source.providerType != null ? { providerType: configBoundedString(source.providerType, 32) } : {}),
+      baseUrl: rawBaseUrl,
+      model: rawModel,
       apiKey: configBoundedString(source.apiKey, 8192),
       extraBody: configBoundedString(source.extraBody, 4096),
       contextPast: normalizeAiContextCount(source.contextPast, fallbackSettings.aiContextPast),
@@ -207,6 +224,7 @@ export function normalizeConfigBackup(value: unknown): ConfigBackup {
     (profile) => profile.id === profileStore.activeId
   )!;
   settings.targetLang = activeProfile.targetLang;
+  settings.aiProviderType = activeProfile.providerType;
   settings.aiBaseUrl = activeProfile.baseUrl;
   settings.aiModel = activeProfile.model;
   settings.aiContextPast = activeProfile.contextPast;
@@ -216,7 +234,11 @@ export function normalizeConfigBackup(value: unknown): ConfigBackup {
   settings.aiRateLimitRpm = activeProfile.rateLimitRpm;
   settings.aiMaxConcurrency = activeProfile.maxConcurrency;
   const credentialScope = aiCredentialScope(activeProfile.baseUrl);
-  const requestScope = aiRequestProfileScope(activeProfile.baseUrl, activeProfile.model);
+  const requestScope = aiRequestProfileScope(
+    activeProfile.baseUrl,
+    activeProfile.model,
+    activeProfile.providerType
+  );
   if (activeProfile.apiKey) apiKeys[credentialScope] = activeProfile.apiKey;
   else delete apiKeys[credentialScope];
   if (activeProfile.extraBody !== "{}") extraBodies[requestScope] = activeProfile.extraBody;
@@ -236,20 +258,32 @@ export function normalizeConfigBackup(value: unknown): ConfigBackup {
   };
 }
 
-export function createConfigBackup(syncValue: unknown, localValue: unknown, nowValue?: number | string | Date): ConfigBackup {
+export function createConfigBackup(
+  syncValue: unknown,
+  localValue: unknown,
+  nowValue?: number | string | Date,
+  options?: CreateConfigBackupOptions
+): ConfigBackup {
+  const includeSecrets = !(options && options.includeSecrets === false);
   const sync = configPlainObject(syncValue);
   const local = configPlainObject(localValue);
   const settings = normalizeBackupSettings(sync);
-  const profileStore = normalizeBackupProfileStore(local[AI_CONFIG_PROFILE_STORE_KEY], settings) ||
+  const rawProfileStore = normalizeBackupProfileStore(local[AI_CONFIG_PROFILE_STORE_KEY], settings) ||
     normalizeBackupProfileStore(popupState.aiConfigProfileStore, settings);
-  if (!profileStore) throw new Error("missing-profiles");
+  if (!rawProfileStore) throw new Error("missing-profiles");
+  const profileStore: AiConfigProfileStore = includeSecrets
+    ? rawProfileStore
+    : {
+        activeId: rawProfileStore.activeId,
+        profiles: rawProfileStore.profiles.map((profile) => ({ ...profile, apiKey: "" }))
+      };
   const backup = {
     format: CONFIG_BACKUP_FORMAT,
     version: CONFIG_BACKUP_VERSION,
     exportedAt: new Date(nowValue == null ? Date.now() : nowValue).toISOString(),
     settings,
     local: {
-      aiApiKeys: normalizeBackupStringMap(local.aiApiKeys, 8192, false),
+      aiApiKeys: includeSecrets ? normalizeBackupStringMap(local.aiApiKeys, 8192, false) : {},
       aiExtraBodyProfiles: normalizeBackupStringMap(local.aiExtraBodyProfiles, 4096, true),
       [AI_CONFIG_PROFILE_STORE_KEY]: profileStore,
       [AI_CHANNEL_GLOSSARY_STORE_KEY]: normalizeChannelGlossaryStore(local[AI_CHANNEL_GLOSSARY_STORE_KEY]),
@@ -267,13 +301,13 @@ export function parseConfigBackupText(text: unknown): ConfigBackup {
   return normalizeConfigBackup(JSON.parse(source));
 }
 
-export async function readCurrentConfigBackup(): Promise<ConfigBackup> {
+export async function readCurrentConfigBackup(options?: CreateConfigBackupOptions): Promise<ConfigBackup> {
   await popupState.aiConfigProfilePersist.catch(() => {});
   const [sync, local] = await Promise.all([
     chrome.storage.sync.get(null),
     chrome.storage.local.get(CONFIG_LOCAL_KEYS as unknown as string[])
   ]);
-  return createConfigBackup(sync, local);
+  return createConfigBackup(sync, local, undefined, options);
 }
 
 export async function applyConfigBackup(backupValue: unknown): Promise<ConfigBackup> {
@@ -281,6 +315,7 @@ export async function applyConfigBackup(backupValue: unknown): Promise<ConfigBac
   cancelPendingSyncPatch();
   cancelPendingAiExtraBodySave();
   await Promise.all([
+    flushSyncPatch().catch(() => {}),
     popupState.aiExtraBodySavePending.catch(() => {}),
     popupState.aiConfigProfilePersist.catch(() => {})
   ]);
@@ -303,10 +338,10 @@ export async function applyConfigBackup(backupValue: unknown): Promise<ConfigBac
     const prev = revGot && revGot[AI_CHANNEL_GLOSSARY_REVISION_KEY] as { rev?: unknown } | null | undefined;
     const prevRev = Math.max(0, Number(prev && prev.rev) || 0);
     await chrome.storage.local.set({
-      [AI_CHANNEL_GLOSSARY_REVISION_KEY]: { rev: prevRev + 1, channelId: "", at: Date.now() }
+      [AI_CHANNEL_GLOSSARY_REVISION_KEY]: { rev: prevRev + 1, channelId: "", source: "config-import", at: Date.now() }
     });
   } catch (_e) { /* ignore */ }
-  await chrome.storage.sync.set(backup.settings);
+  await writeSyncSerialized(backup.settings);
   return backup;
 }
 

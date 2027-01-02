@@ -8,7 +8,10 @@ import {
   AI_CACHE_CLEAR_REVISION_KEY,
   AI_LEDGER_INDEX_KEY,
   AI_LEDGER_KEY_PREFIX,
-  AI_PROMPT_CACHE_VERSION
+  AI_PROMPT_CACHE_VERSION,
+  normalizeAiProviderType,
+  parseFiniteNumber,
+  utf8ByteLength
 } from "../shared/core.ts";
 import type { AlignedChunk, CommitLaneState, CueItem } from "../shared/types.ts";
 import { prefetchAiBatches } from "./cue-playback.ts";
@@ -114,11 +117,13 @@ export function aiLedgerStorageKey(): string {
   const videoId = String(captionSession.cueVideoId || "");
   const track = String(captionSession.cueTrackSignature || "");
   if (!videoId || !track) return "";
+  const providerType = normalizeAiProviderType(settings.aiProviderType, "openai");
   const parts: unknown[] = [
     track, settings.targetLang, settings.aiBaseUrl, settings.aiModel,
     settings.aiExtraBodyRevision, settings.aiContextPast, settings.aiContextFuture,
     AI_PROMPT_CACHE_VERSION
   ];
+  if (providerType !== "openai") parts.push("provider:" + providerType);
   const glossaryFp = String(captionSession.channelGlossaryFingerprint || "");
   if (glossaryFp) parts.push("glossary:" + glossaryFp);
   return AI_LEDGER_KEY_PREFIX + videoId + ":" + aiLedgerHash(parts);
@@ -178,14 +183,36 @@ export function aiLedgerRecordForUnit(unit: CommittedSemanticUnit): LedgerUnitRe
   return [first, last, aiLedgerHash([unit.source]), unit.translation, chunks];
 }
 
+function ledgerClearStateBlocksWrite(clearStateRaw: unknown, videoId: string, cacheRevision: number): boolean {
+  if (!clearStateRaw || typeof clearStateRaw !== "object") return false;
+  const clearState = clearStateRaw as {
+    rev?: unknown;
+    allRev?: unknown;
+    videoId?: unknown;
+    byVideo?: Record<string, unknown>;
+  };
+  if (clearState.allRev !== undefined || (clearState.byVideo && typeof clearState.byVideo === "object")) {
+    const allRev = Math.max(0, Math.floor(parseFiniteNumber(clearState.allRev) || 0));
+    if (allRev > cacheRevision) return true;
+    const vidRev = clearState.byVideo && typeof clearState.byVideo === "object"
+      ? Math.max(0, Math.floor(parseFiniteNumber(clearState.byVideo[videoId]) || 0)) : 0;
+    return vidRev > cacheRevision;
+  }
+  const clearRev = Math.max(0, Math.floor(parseFiniteNumber(clearState.rev) || 0));
+  const clearVideo = String(clearState.videoId || "");
+  return clearRev > cacheRevision && (!clearVideo || clearVideo === videoId);
+}
+
 export function recordAiLedgerUnits(units: CommittedSemanticUnit[]): void {
   const ledger = aiLedgerCurrent();
   if (!ledger || ledger.loading || !isAiLedgerScopeCurrent(ledger.token)) return;
+  if (!ledger.dirtyUnitStarts) ledger.dirtyUnitStarts = new Set<number>();
   let changed = false;
   for (const unit of Array.isArray(units) ? units : []) {
     const record = unit && unit.translation ? aiLedgerRecordForUnit(unit) : null;
     if (!record) continue;
     ledger.units.set(record[0], record);
+    ledger.dirtyUnitStarts.add(record[0]);
     changed = true;
   }
   if (changed) scheduleAiLedgerWrite();
@@ -214,7 +241,7 @@ function aiLedgerSendRuntime(message: Record<string, unknown>): Promise<Record<s
       clearTimeout(timer);
       resolve(val);
     };
-    const timer = setTimeout(() => done(null), 1500);
+    const timer = setTimeout(() => done(null), 5000);
     const sent = sendRuntimeMessage(message, (resp, runtimeError) => {
       if (runtimeError) { done(null); return; }
       done(resp && typeof resp === "object" ? (resp as Record<string, unknown>) : null);
@@ -235,23 +262,51 @@ export function flushAiLedger(ledgerValue?: TranslationLedgerState | null): Prom
   if (!store) return chain;
   const key = ledger.key;
   const needsMerge = !!ledger.timedOut;
-  const localSnapshot = new Map(ledger.units);
+  const dirtyStarts = ledger.dirtyUnitStarts && ledger.dirtyUnitStarts.size
+    ? new Set(ledger.dirtyUnitStarts) : null;
+  const sendFull = needsMerge || !dirtyStarts;
+  const deltaSnapshot = new Map<number, LedgerUnitRecord>();
+  if (sendFull) {
+    for (const [start, rec] of ledger.units) deltaSnapshot.set(start, rec);
+  } else {
+    for (const start of dirtyStarts!) {
+      const rec = ledger.units.get(start);
+      if (rec) deltaSnapshot.set(start, rec);
+    }
+  }
+  if (!deltaSnapshot.size) return chain;
+  const fullSnapshot = new Map(ledger.units);
   captionSession.ledgerWriteChain = chain.then(async () => {
     if (ledger.discarded) return;
-    const localUnits = Array.from(localSnapshot.values());
+    if (!ledger.cacheRevisionLoaded) {
+      try {
+        const revGot = await store.get({ [AI_CACHE_CLEAR_REVISION_KEY]: null }) as Record<string, unknown>;
+        const state = revGot && (revGot[AI_CACHE_CLEAR_REVISION_KEY] as { rev?: unknown } | null);
+        const rev = Math.max(0, Math.floor(parseFiniteNumber(state && state.rev) || 0));
+        if (rev > ledger.cacheRevision) ledger.cacheRevision = rev;
+        ledger.cacheRevisionLoaded = true;
+      } catch (_e) { /* keep current revision */ }
+    }
+    const deltaUnits = Array.from(deltaSnapshot.values());
     const bgResp = await aiLedgerSendRuntime({
       type: "ledgerWrite",
       key,
       videoId: ledger.videoId,
       groups: ledger.groups,
-      units: localUnits,
+      units: deltaUnits,
       cacheRevision: ledger.cacheRevision
     });
     if (bgResp && bgResp.ok) {
       ledger.timedOut = false;
+      if (ledger.dirtyUnitStarts) {
+        for (const [start, rec] of deltaSnapshot) {
+          if (ledger.units.get(start) === rec) ledger.dirtyUnitStarts.delete(start);
+        }
+      }
       return;
     }
     const mergedMap = new Map<number, LedgerUnitRecord>();
+    const fallbackUnits = Array.from(fullSnapshot.values());
     if (needsMerge) {
       try {
         const existingGot = await store.get(key) as Record<string, unknown>;
@@ -264,7 +319,7 @@ export function flushAiLedger(ledgerValue?: TranslationLedgerState | null): Prom
             Array.isArray(existingRec.units)) {
           for (const rec of existingRec.units as LedgerUnitRecord[]) {
             if (!Array.isArray(rec) || !Number.isInteger(rec[0]) || !Number.isInteger(rec[1])) continue;
-            const overlapsLocal = localUnits.some((local) =>
+            const overlapsLocal = fallbackUnits.some((local) =>
               Array.isArray(local) && Number.isInteger(local[0]) && Number.isInteger(local[1]) &&
               rec[0] <= local[1] && rec[1] >= local[0]
             );
@@ -274,29 +329,25 @@ export function flushAiLedger(ledgerValue?: TranslationLedgerState | null): Prom
         ledger.timedOut = false;
       } catch (_e) { /* keep local units; retry merge on next flush */ }
     }
-    for (const [start, rec] of localSnapshot) mergedMap.set(start, rec);
+    for (const [start, rec] of fullSnapshot) mergedMap.set(start, rec);
     const units = Array.from(mergedMap.values()).sort((a, b) => a[0] - b[0]);
     const record = { v: 1, groups: ledger.groups, units };
-    const chars = JSON.stringify(record).length;
+    const serialized = JSON.stringify(record);
+    const bytes = utf8ByteLength(serialized);
     const got = await store.get({
       [AI_LEDGER_INDEX_KEY]: {},
       [AI_CACHE_CLEAR_REVISION_KEY]: null
     }) as Record<string, unknown>;
     if (ledger.discarded) return;
-    const clearState = got && got[AI_CACHE_CLEAR_REVISION_KEY] as {
-      rev?: unknown;
-      videoId?: unknown;
-    } | null | undefined;
-    const clearRev = Math.max(0, Number(clearState && clearState.rev) || 0);
-    const clearVideo = String((clearState && clearState.videoId) || "");
-    if (clearRev > ledger.cacheRevision && (!clearVideo || clearVideo === ledger.videoId)) return;
+    if (ledgerClearStateBlocksWrite(got && got[AI_CACHE_CLEAR_REVISION_KEY], ledger.videoId, ledger.cacheRevision)) {
+      return;
+    }
     const rawIndex = got && got[AI_LEDGER_INDEX_KEY];
     const index: Record<string, { chars?: number; bytes?: number; at?: number }> =
       rawIndex && typeof rawIndex === "object"
         ? (rawIndex as Record<string, { chars?: number; bytes?: number; at?: number }>)
         : {};
-    index[key] = { chars, bytes: chars, at: Date.now() };
-    // Evict least recently written ledgers beyond the count or size budget.
+    index[key] = { chars: serialized.length, bytes, at: Date.now() };
     const entries = Object.entries(index).sort(
       (a, b) => (Number(b[1] && b[1].at) || 0) - (Number(a[1] && a[1].at) || 0)
     );
@@ -304,19 +355,24 @@ export function flushAiLedger(ledgerValue?: TranslationLedgerState | null): Prom
     let total = 0;
     let keptCount = 0;
     for (const [entryKey, entry] of entries) {
-      const entryChars = Math.max(0, Number(entry && entry.chars) || 0);
+      const entryBytes = Math.max(0, Number(entry && (entry.bytes || entry.chars)) || 0);
       if (entryKey !== key &&
-          (keptCount >= AI_LEDGER_MAX_VIDEOS || total + entryChars > AI_LEDGER_MAX_TOTAL_CHARS)) {
+          (keptCount >= AI_LEDGER_MAX_VIDEOS || total + entryBytes > AI_LEDGER_MAX_TOTAL_CHARS)) {
         evicted.push(entryKey);
         delete index[entryKey];
       } else {
         keptCount++;
-        total += entryChars;
+        total += entryBytes;
       }
     }
     if (evicted.length) await store.remove(evicted);
     if (ledger.discarded) return;
     await store.set({ [key]: record, [AI_LEDGER_INDEX_KEY]: index });
+    if (ledger.dirtyUnitStarts) {
+      for (const [start, rec] of deltaSnapshot) {
+        if (ledger.units.get(start) === rec) ledger.dirtyUnitStarts.delete(start);
+      }
+    }
   }).catch(() => { /* quota or a closed context; the session cache still works */ });
   return captionSession.ledgerWriteChain;
 }
@@ -470,7 +526,8 @@ export function loadAiTranslationLedger(options?: { startupGrace?: boolean }): P
   const startupGrace = !!(loading && options && options.startupGrace);
   const ledger: TranslationLedgerState = {
     key, videoId, token, groups, units: new Map(),
-    cacheRevision: 0, discarded: false,
+    dirtyUnitStarts: new Set(),
+    cacheRevision: 0, cacheRevisionLoaded: false, discarded: false,
     loading, startupGrace, timedOut: false, timer: null, loadTimer: null, startupTimer: null
   };
   captionSession.ledger = ledger;
@@ -488,7 +545,8 @@ export function loadAiTranslationLedger(options?: { startupGrace?: boolean }): P
     .then((raw) => {
       const got = raw as Record<string, unknown> | null | undefined;
       const state = got && got[AI_CACHE_CLEAR_REVISION_KEY] as { rev?: unknown } | null | undefined;
-      ledger.cacheRevision = Math.max(0, Number(state && state.rev) || 0);
+      ledger.cacheRevision = Math.max(0, Math.floor(parseFiniteNumber(state && state.rev) || 0));
+      ledger.cacheRevisionLoaded = true;
     }).catch(() => {});
   const LEDGER_TIMEOUT = Symbol("ledger-timeout");
   const finish = (units: unknown): number => {

@@ -1,24 +1,26 @@
 // YouTube player-control toggle for the CaptionAI overlay.
-import { syncCaptions } from "./cue-recovery.ts";
+import { scheduleCueRecovery, syncCaptions } from "./cue-recovery.ts";
 import { contentHooks } from "./dom-hooks.ts";
 import { applyStateToDom } from "./lifecycle.ts";
 import {
   extensionContextAlive,
   getPlayer,
+  INITIAL_CUE_RECOVERY_MS,
   settings,
   stopForInvalidatedExtensionContext,
   t,
   videoIdFromLocation
 } from "./state-ui.ts";
+import {
+  notifyWatchHostChanged,
+  registerWatchHostMount,
+  unregisterWatchHostMount
+} from "./watch-host.ts";
 
 export const PLAYER_TOGGLE_ID = "ytds-player-toggle";
 export const PLAYER_CONTROLS_SELECTOR = ".ytp-right-controls";
 
 export let playerToggleButton: HTMLButtonElement | null = null;
-let playerControlsObserver: MutationObserver | null = null;
-let playerControlsObserverRoot: Node | null = null;
-let playerToggleCheckPending = false;
-let playerToggleFrameId: number | null = null;
 
 export function playerToggleLabel(enabled: boolean): string {
   return enabled
@@ -132,12 +134,18 @@ export function onPlayerToggleClick(): void {
   paintPlayerToggle();
   if (typeof applyStateToDom === "function") applyStateToDom(true);
   if (typeof syncCaptions === "function") syncCaptions("player-toggle");
+  if (next && typeof scheduleCueRecovery === "function") {
+    scheduleCueRecovery(typeof INITIAL_CUE_RECOVERY_MS === "number" ? INITIAL_CUE_RECOVERY_MS : 1800);
+  }
 
   const revert = (): void => {
     settings.enabled = previous;
     paintPlayerToggle();
-    applyStateToDom(false);
+    applyStateToDom(previous);
     syncCaptions("player-toggle-save-failed");
+    if (previous && typeof scheduleCueRecovery === "function") {
+      scheduleCueRecovery(typeof INITIAL_CUE_RECOVERY_MS === "number" ? INITIAL_CUE_RECOVERY_MS : 1800);
+    }
   };
 
   try {
@@ -152,44 +160,16 @@ export function onPlayerToggleClick(): void {
   }
 }
 
-function scheduleEnsurePlayerToggle(): void {
-  if (typeof requestAnimationFrame !== "function") {
-    if (typeof extensionContextAlive === "function" && !extensionContextAlive()) {
-      stopPlayerToggle();
-      return;
-    }
-    ensurePlayerToggle();
-    return;
-  }
-  if (playerToggleCheckPending) return;
-  playerToggleCheckPending = true;
-  playerToggleFrameId = requestAnimationFrame(() => {
-    playerToggleCheckPending = false;
-    playerToggleFrameId = null;
-    if (typeof extensionContextAlive === "function" && !extensionContextAlive()) {
-      stopPlayerToggle();
-      return;
-    }
-    ensurePlayerToggle();
-  });
-}
-
 export function observePlayerControls(): void {
-  if (typeof MutationObserver !== "function") return;
-  const root = document.body || document.documentElement;
-  if (!root) return;
-  if (playerControlsObserverRoot === root) return;
-  if (playerControlsObserver) playerControlsObserver.disconnect();
-  playerControlsObserverRoot = root;
-  playerControlsObserver = new MutationObserver(() => {
-    // O(1) fast path: skip DOM/URL work if button is connected or check is already queued.
-    if (playerToggleCheckPending) return;
-    if (playerToggleButton && playerToggleButton.isConnected && playerToggleButton.parentNode) {
-      return;
-    }
-    scheduleEnsurePlayerToggle();
+  registerWatchHostMount({
+    id: "player-toggle",
+    needsMount: () => {
+      const controls = playerToggleControls();
+      return !controls || !playerToggleButton || !playerToggleButton.isConnected ||
+        playerToggleButton.parentNode !== controls;
+    },
+    mount: () => { ensurePlayerToggle(); }
   });
-  playerControlsObserver.observe(root, { childList: true, subtree: true });
 }
 
 export function syncPlayerToggle(): void {
@@ -199,6 +179,7 @@ export function syncPlayerToggle(): void {
   }
   const button = ensurePlayerToggle();
   if (button) paintPlayerToggle();
+  notifyWatchHostChanged();
 }
 
 export function initializePlayerToggle(): void {
@@ -207,14 +188,7 @@ export function initializePlayerToggle(): void {
 }
 
 export function stopPlayerToggle(): void {
-  playerToggleCheckPending = false;
-  if (playerToggleFrameId != null && typeof cancelAnimationFrame === "function") {
-    cancelAnimationFrame(playerToggleFrameId);
-  }
-  playerToggleFrameId = null;
-  if (playerControlsObserver) playerControlsObserver.disconnect();
-  playerControlsObserver = null;
-  playerControlsObserverRoot = null;
+  unregisterWatchHostMount("player-toggle");
   if (playerToggleButton) playerToggleButton.remove();
   playerToggleButton = null;
 }

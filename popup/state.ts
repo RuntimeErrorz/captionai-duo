@@ -1,7 +1,7 @@
 // Shared popup state, DOM helpers, i18n, tab messaging, and debounced sync persistence.
 
 import { DEFAULTS } from "../shared/core.ts";
-import type { ExtensionSettings } from "../shared/types.ts";
+import type { AiProviderType, ExtensionSettings } from "../shared/types.ts";
 
 export const AI_CONFIG_PROFILE_STORE_KEY = "aiConfigProfileStoreV1";
 
@@ -17,6 +17,7 @@ export interface AiConfigProfile {
   id: string;
   name: string;
   targetLang: string;
+  providerType: AiProviderType;
   baseUrl: string;
   model: string;
   apiKey: string;
@@ -52,6 +53,7 @@ export const popupState = {
   exportVariant: "bi" as "bi" | "orig" | "trans" | "timed",
   aiConfigProfileStore: { activeId: "", profiles: [] } as AiConfigProfileStore,
   aiConfigProfileReady: false,
+  aiDomHydrating: false,
   aiConfigProfilePersist: Promise.resolve() as Promise<unknown>,
   aiExtraBodySavePending: Promise.resolve(false) as Promise<boolean>,
   aiExtraBodySaveTimer: null as ReturnType<typeof setTimeout> | null,
@@ -110,6 +112,7 @@ export function sendToTab<T = Record<string, unknown>>(tabId: number, msg: unkno
 
 let pendingSyncPatch: Record<string, unknown> = {};
 let syncSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let syncWriteChain: Promise<void> = Promise.resolve();
 let pendingLivePatch: Record<string, unknown> = {};
 let livePatchTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -120,13 +123,22 @@ export function cancelPendingSyncPatch(): void {
   pendingLivePatch = {};
 }
 
+export function writeSyncSerialized(patch: Record<string, unknown>): Promise<void> {
+  const keys = Object.keys(patch);
+  if (!keys.length) return syncWriteChain;
+  const copy = { ...patch };
+  const next = syncWriteChain.catch(() => {}).then(() => chrome.storage.sync.set(copy));
+  syncWriteChain = next.catch(() => {});
+  return next;
+}
+
 export function flushSyncPatch(): Promise<void> {
   if (syncSaveTimer) { clearTimeout(syncSaveTimer); syncSaveTimer = null; }
   const patch = pendingSyncPatch;
   pendingSyncPatch = {};
   return Object.keys(patch).length
-    ? chrome.storage.sync.set(patch)
-    : Promise.resolve();
+    ? writeSyncSerialized(patch)
+    : syncWriteChain;
 }
 
 function pushLivePatch(key: string, val: unknown): void {

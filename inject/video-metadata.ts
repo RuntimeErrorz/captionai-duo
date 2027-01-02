@@ -2,21 +2,8 @@
 // Imports only type definitions from shared/types.ts to satisfy MAIN_SHARED_FILES.
 
 import type { VideoChapter, VideoMetadata } from "../shared/types.ts";
-
-interface YouTubePlayerElement extends HTMLElement {
-  getPlayerResponse?: () => unknown;
-}
-
-interface YouTubeGlobalWindow extends Window {
-  ytInitialPlayerResponse?: unknown;
-  ytInitialData?: unknown;
-  ytplayer?: {
-    config?: {
-      args?: { player_response?: unknown; playerResponse?: unknown };
-      player_response?: unknown;
-    };
-  };
-}
+import { collectPlayerResponses } from "./player-adapter.ts";
+import type { YouTubeGlobalWindow } from "./player-adapter.ts";
 
 const MAX_TITLE_CHARS = 160;
 const MAX_CHANNEL_NAME_CHARS = 100;
@@ -28,19 +15,6 @@ const CHANNEL_ID_RE = /^[A-Za-z0-9._@-]{2,64}$/;
 function asObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>) : null;
-}
-
-function parseJsonObj(value: unknown): Record<string, unknown> | null {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
-  }
-  if (typeof value !== "string" || !value.trim()) return null;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return asObject(parsed);
-  } catch (_e) {
-    return null;
-  }
 }
 
 function textOf(value: unknown, maxChars: number): string {
@@ -78,30 +52,7 @@ function multilineOf(value: unknown, maxChars: number): string {
 }
 
 function playerResponseCandidates(): Record<string, unknown>[] {
-  const values: unknown[] = [];
-  const win = window as YouTubeGlobalWindow;
-  try {
-    const players: YouTubePlayerElement[] = [];
-    const shortsPlayer = document.getElementById("shorts-player") as YouTubePlayerElement | null;
-    const moviePlayer = document.getElementById("movie_player") as YouTubePlayerElement | null;
-    const html5Player = document.querySelector(".html5-video-player") as YouTubePlayerElement | null;
-    for (const candidate of [shortsPlayer, moviePlayer, html5Player]) {
-      if (candidate && !players.includes(candidate)) players.push(candidate);
-    }
-    for (const player of players) {
-      if (typeof player.getPlayerResponse === "function") {
-        try { values.push(player.getPlayerResponse()); } catch (_e) { /* ignore */ }
-      }
-    }
-  } catch (_e) { /* ignore */ }
-  try { values.push(win.ytInitialPlayerResponse); } catch (_e) { /* ignore */ }
-  try {
-    const config = win.ytplayer && win.ytplayer.config;
-    const args = config && config.args;
-    values.push(args && (args.player_response || args.playerResponse));
-    values.push(config && config.player_response);
-  } catch (_e) { /* ignore */ }
-  return values.map(parseJsonObj).filter((v): v is Record<string, unknown> => v !== null);
+  return collectPlayerResponses();
 }
 
 function parseChaptersFromText(description: string): VideoChapter[] {
@@ -154,7 +105,7 @@ function extractChaptersFromInitialData(videoId: string): VideoChapter[] {
     const watchEndpoint = asObject(currentEndpoint && currentEndpoint.watchEndpoint);
     const dataVideoId = typeof (watchEndpoint && watchEndpoint.videoId) === "string"
       ? String(watchEndpoint!.videoId) : "";
-    if (dataVideoId && videoId && dataVideoId !== videoId) return [];
+    if (!dataVideoId || !videoId || dataVideoId !== videoId) return [];
 
     const chapters: VideoChapter[] = [];
     const overlays = asObject(data.playerOverlays);
@@ -196,9 +147,11 @@ function extractChaptersFromInitialData(videoId: string): VideoChapter[] {
           const title = textOf(item.title, MAX_CHAPTER_TITLE_CHARS);
           const onTap = asObject(item.onTap);
           const tapWatch = asObject(onTap && onTap.watchEndpoint);
-          const startSec = parseStrictNonNegMs(tapWatch && tapWatch.startTimeSeconds);
-          if (title && Number.isFinite(startSec)) {
-            chapters.push({ startMs: startSec * 1000, title });
+          const rawSec = tapWatch && tapWatch.startTimeSeconds;
+          const secNum = typeof rawSec === "number" || (typeof rawSec === "string" && rawSec.trim() !== "")
+            ? Number(rawSec) : NaN;
+          if (title && Number.isFinite(secNum) && secNum >= 0 && secNum <= 7 * 24 * 60 * 60) {
+            chapters.push({ startMs: Math.round(secNum * 1000), title });
           }
           if (chapters.length >= MAX_CHAPTERS) break;
         }
@@ -289,6 +242,8 @@ export function videoMetadataFingerprint(meta: VideoMetadata | null): string {
     meta.channelName,
     meta.title,
     meta.description.length,
+    meta.category || "",
+    Array.isArray(meta.keywords) ? meta.keywords.join(",") : "",
     meta.chapters.map((ch) => `${ch.startMs}:${ch.title}`).join("|")
   ].join("\n");
 }

@@ -35,11 +35,49 @@ const expandedGroups = new Set<string>();
 const initializedScopes = new Set<GlossaryScope>();
 let editingGroupKey = "";
 let pendingRevealGroupKey = "";
+let deferredStorageRender = false;
 let msgTimer: ReturnType<typeof setTimeout> | null = null;
 let storageListenerWired = false;
+let localPersistChain: Promise<unknown> = Promise.resolve();
 
 function groupStateKey(scope: GlossaryScope, id: string): string {
   return `${scope}:${id}`;
+}
+
+function isEditingInsideTree(): boolean {
+  if (editingGroupKey) return true;
+  if (typeof document !== "object" || !document) return false;
+  const active = document.activeElement as HTMLElement | null;
+  if (!active) return false;
+  const tag = String(active.tagName || "").toUpperCase();
+  if (tag !== "INPUT" && tag !== "TEXTAREA") return false;
+  const tree = $("glossaryTree");
+  return !!(tree && typeof tree.contains === "function" && tree.contains(active));
+}
+
+function flushDeferredGlossaryRender(): void {
+  if (!deferredStorageRender || isEditingInsideTree()) return;
+  deferredStorageRender = false;
+  renderGlossaryTree();
+}
+
+function sendGlossaryMutation(payload: Record<string, unknown>): Promise<{
+  ok?: boolean;
+  channelStore?: ChannelGlossaryStore;
+  topicStore?: TopicGlossaryStore;
+} | null> {
+  return new Promise((resolve) => {
+    try {
+      if (typeof chrome === "undefined" || !chrome.runtime || typeof chrome.runtime.sendMessage !== "function") {
+        resolve(null);
+        return;
+      }
+      chrome.runtime.sendMessage({ type: "mutateGlossary", mutationSource: "popup", ...payload }, (resp) => {
+        if (chrome.runtime && chrome.runtime.lastError) { resolve(null); return; }
+        resolve(resp && typeof resp === "object" ? resp : null);
+      });
+    } catch (_e) { resolve(null); }
+  });
 }
 
 function showGlossaryMsg(text: string, kind: "ok" | "err" | null): void {
@@ -68,6 +106,7 @@ function paintScopeTabs(): void {
     const on = scope === activeScope;
     btn.classList.toggle("on", on);
     btn.setAttribute("aria-selected", String(on));
+    btn.tabIndex = on ? 0 : -1;
     const baseLabel = scope === "topics"
       ? t("glossaryTabTopics", "按主题")
       : t("glossaryTabChannels", "按频道");
@@ -90,15 +129,34 @@ async function bumpGlossaryRevision(channelId: string): Promise<void> {
   });
 }
 
-async function persistStores(changedChannelId: string, feedback?: string): Promise<void> {
+async function persistStores(
+  changedChannelId: string,
+  feedback?: string,
+  mutation?: Record<string, unknown>
+): Promise<void> {
   try {
     glossaryStore = normalizeChannelGlossaryStore(glossaryStore);
     topicStore = normalizeTopicGlossaryStore(topicStore);
-    await chrome.storage.local.set({
-      [AI_CHANNEL_GLOSSARY_STORE_KEY]: glossaryStore,
-      [AI_TOPIC_GLOSSARY_STORE_KEY]: topicStore
+    const resp = await sendGlossaryMutation(mutation || {
+      action: "replaceStores",
+      channelStore: glossaryStore,
+      topicStore
     });
-    await bumpGlossaryRevision(changedChannelId);
+    if (resp && resp.ok) {
+      if (resp.channelStore) glossaryStore = normalizeChannelGlossaryStore(resp.channelStore);
+      if (resp.topicStore) topicStore = normalizeTopicGlossaryStore(resp.topicStore);
+    } else {
+      const nextWrite = localPersistChain.catch(() => {}).then(async () => {
+        await chrome.storage.local.set({
+          [AI_CHANNEL_GLOSSARY_STORE_KEY]: glossaryStore,
+          [AI_TOPIC_GLOSSARY_STORE_KEY]: topicStore
+        });
+        await bumpGlossaryRevision(changedChannelId);
+      });
+      localPersistChain = nextWrite;
+      await nextWrite;
+    }
+    deferredStorageRender = false;
     renderGlossaryTree();
     if (feedback) showGlossaryMsg(feedback, "ok");
   } catch (_e) {
@@ -121,30 +179,48 @@ export async function updateGlossaryTermTarget(
     const rec = glossaryStore[groupId];
     if (!rec) return false;
     let changed = false;
+    let matchedSource = sourceTerm;
     const nextEntries = rec.entries.map((entry) => {
       if (entry.source.toLowerCase() !== key) return entry;
       if (entry.target === nextTarget && entry.origin === "manual") return entry;
       changed = true;
+      matchedSource = entry.source;
       return { ...entry, target: nextTarget, origin: "manual" as const, lastSeenAt: now };
     });
     if (!changed) return false;
     glossaryStore[groupId] = { ...rec, entries: nextEntries, updatedAt: now };
-    await persistStores(groupId, t("glossaryAutoSaved", "已自动保存"));
+    await persistStores(groupId, t("glossaryAutoSaved", "已自动保存"), {
+      action: "upsertChannelTerm",
+      channelId: groupId,
+      channelName: rec.channelName,
+      source: matchedSource,
+      target: nextTarget,
+      origin: "manual"
+    });
     return true;
   }
 
   const rec = topicStore[groupId];
   if (!rec) return false;
   let changed = false;
+  let matchedSource = sourceTerm;
   const nextEntries = rec.entries.map((entry) => {
     if (entry.source.toLowerCase() !== key) return entry;
     if (entry.target === nextTarget && entry.origin === "manual") return entry;
     changed = true;
+    matchedSource = entry.source;
     return { ...entry, target: nextTarget, origin: "manual" as const, lastSeenAt: now };
   });
   if (!changed) return false;
   topicStore[groupId] = { ...rec, entries: nextEntries, updatedAt: now };
-  await persistStores("", t("glossaryAutoSaved", "已自动保存"));
+  await persistStores("", t("glossaryAutoSaved", "已自动保存"), {
+    action: "upsertTopicTerm",
+    topicSlug: groupId,
+    label: rec.label,
+    source: matchedSource,
+    target: nextTarget,
+    origin: "manual"
+  });
   return true;
 }
 
@@ -162,7 +238,12 @@ export async function deleteGlossaryTerm(
     if (nextEntries.length === rec.entries.length) return false;
     if (nextEntries.length) glossaryStore[groupId] = { ...rec, entries: nextEntries, updatedAt: now };
     else delete glossaryStore[groupId];
-    await persistStores(groupId, t("glossaryAutoSaved", "已自动保存"));
+    await persistStores(groupId, t("glossaryAutoSaved", "已自动保存"), {
+      action: "deleteTerm",
+      scope: "channel",
+      key: groupId,
+      source: sourceTerm
+    });
     return true;
   }
 
@@ -172,7 +253,12 @@ export async function deleteGlossaryTerm(
   if (nextEntries.length === rec.entries.length) return false;
   if (nextEntries.length) topicStore[groupId] = { ...rec, entries: nextEntries, updatedAt: now };
   else delete topicStore[groupId];
-  await persistStores("", t("glossaryAutoSaved", "已自动保存"));
+  await persistStores("", t("glossaryAutoSaved", "已自动保存"), {
+    action: "deleteTerm",
+    scope: "topic",
+    key: groupId,
+    source: sourceTerm
+  });
   return true;
 }
 
@@ -202,7 +288,16 @@ export async function addGlossaryTermLine(
       (prev && prev.channelName) || cid;
     glossaryStore[cid] = { channelId: cid, channelName, entries: merged, updatedAt: now };
     expandedGroups.add(groupStateKey("channels", cid));
-    await persistStores(cid, t("glossaryAutoSaved", "已自动保存"));
+    const single = parsed.length === 1 ? parsed[0] : null;
+    await persistStores(cid, t("glossaryAutoSaved", "已自动保存"), single ? {
+      action: "upsertChannelTerm",
+      channelId: cid,
+      channelName,
+      source: single.source,
+      target: single.target,
+      ...(single.note ? { note: single.note } : {}),
+      origin: "manual"
+    } : undefined);
     return true;
   }
 
@@ -215,7 +310,16 @@ export async function addGlossaryTermLine(
   });
   topicStore[groupId] = { ...prev, entries: merged, updatedAt: now };
   expandedGroups.add(groupStateKey("topics", groupId));
-  await persistStores("", t("glossaryAutoSaved", "已自动保存"));
+  const single = parsed.length === 1 ? parsed[0] : null;
+  await persistStores("", t("glossaryAutoSaved", "已自动保存"), single ? {
+    action: "upsertTopicTerm",
+    topicSlug: groupId,
+    label: prev.label,
+    source: single.source,
+    target: single.target,
+    ...(single.note ? { note: single.note } : {}),
+    origin: "manual"
+  } : undefined);
   return true;
 }
 
@@ -224,12 +328,20 @@ export async function clearGlossaryGroup(scope: GlossaryScope, groupId: string):
   if (scope === "channels") {
     if (!glossaryStore[groupId]) return false;
     delete glossaryStore[groupId];
-    await persistStores(groupId, t("channelGlossaryDeleted", "已清空该组术语。"));
+    await persistStores(groupId, t("channelGlossaryDeleted", "已清空该组术语。"), {
+      action: "deleteGroup",
+      scope: "channel",
+      key: groupId
+    });
     return true;
   }
   if (!topicStore[groupId]) return false;
   delete topicStore[groupId];
-  await persistStores("", t("channelGlossaryDeleted", "已清空该组术语。"));
+  await persistStores("", t("channelGlossaryDeleted", "已清空该组术语。"), {
+    action: "deleteGroup",
+    scope: "topic",
+    key: groupId
+  });
   return true;
 }
 
@@ -421,6 +533,7 @@ function createTermRow(scope: GlossaryScope, groupId: string, entry: ChannelGlos
   };
   tgt.addEventListener("blur", commitEdit);
   tgt.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter") {
       e.preventDefault();
       tgt.blur();
@@ -660,12 +773,14 @@ export function renderGlossaryTree(): void {
         addInput.placeholder = t("glossaryQuickAddPlaceholder", "+ 添加术语（原文 => 译文，回车保存）");
         addInput.setAttribute("aria-label", addInput.placeholder);
         addInput.addEventListener("keydown", (e: KeyboardEvent) => {
+          if (e.isComposing || e.keyCode === 229) return;
           if (e.key !== "Enter") return;
           e.preventDefault();
           const raw = addInput.value.trim();
           if (!raw) return;
-          addInput.value = "";
-          void addGlossaryTermLine(activeScope, group.id, raw);
+          void addGlossaryTermLine(activeScope, group.id, raw).then((saved) => {
+            if (saved && addInput.value.trim() === raw) addInput.value = "";
+          });
         });
         body.appendChild(addInput);
       }
@@ -733,6 +848,7 @@ export function wireChannelGlossaryControls(): void {
   $<HTMLInputElement>("autoGlossaryEnabled")?.addEventListener("change", (e: Event) => {
     setKey("autoGlossaryEnabled", (e.target as HTMLInputElement).checked);
   });
+  const scopeTabs = $("glossaryScopeTabs");
   document.querySelectorAll("#glossaryScopeTabs .tab").forEach((node) => {
     const btn = node as HTMLElement;
     btn.addEventListener("click", () => {
@@ -740,11 +856,24 @@ export function wireChannelGlossaryControls(): void {
       renderGlossaryTree();
     });
   });
+  scopeTabs?.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const buttons = Array.from(scopeTabs.querySelectorAll(".tab")) as HTMLElement[];
+    const idx = buttons.indexOf(document.activeElement as HTMLElement);
+    if (idx < 0 || buttons.length < 2) return;
+    e.preventDefault();
+    const target = buttons[(idx + (e.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length];
+    activeScope = target.dataset.glossaryScope === "topics" ? "topics" : "channels";
+    renderGlossaryTree();
+    target.focus();
+  });
+  $("glossaryTree")?.addEventListener("focusout", () => {
+    setTimeout(flushDeferredGlossaryRender, 0);
+  });
   $<HTMLInputElement>("glossarySearchInput")?.addEventListener("input", (e: Event) => {
     searchQuery = (e.target as HTMLInputElement).value;
     renderGlossaryTree();
   });
-
   if (!storageListenerWired && typeof chrome !== "undefined" &&
       chrome.storage && chrome.storage.onChanged) {
     storageListenerWired = true;
@@ -757,7 +886,8 @@ export function wireChannelGlossaryControls(): void {
       if (changes[AI_TOPIC_GLOSSARY_STORE_KEY]) {
         topicStore = normalizeTopicGlossaryStore(changes[AI_TOPIC_GLOSSARY_STORE_KEY].newValue);
       }
-      renderGlossaryTree();
+      if (isEditingInsideTree()) { deferredStorageRender = true; paintScopeTabs(); }
+      else renderGlossaryTree();
     });
   }
 }

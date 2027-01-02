@@ -1,105 +1,32 @@
-// Caption-session state, identity and centralized semantic invalidation.
+// Caption-session orchestration, diagnostics provider, and centralized semantic invalidation.
 import { clearAiSeekSettle } from "./cue-playback.ts";
 import { emitDebug, setContentDebugContextProvider } from "./diagnostics.ts";
 import { resetSemanticCommitTimeline } from "./semantic.ts";
 import { revokeAiRequestKeys } from "./semantic-requests.ts";
-import { extensionContextAlive, sendRuntimeMessage, videoIdFromLocation } from "./state-ui.ts";
+import {
+  captionSession,
+  captureCaptionSession,
+  captureLedgerGeneration,
+  createCaptionSessionState,
+  emitCaptionSessionEvent,
+  isCaptionSessionCurrent,
+  isLedgerGenerationCurrent,
+  onCaptionSessionEvent
+} from "./session-state.ts";
+import { extensionContextAlive, sendRuntimeMessage } from "./state-ui.ts";
 import { resetAiTranslationLedger } from "./translation-ledger.ts";
-import type {
-  CaptionSessionState,
-  CaptionSessionToken,
-  ContentDiagnosticContext
-} from "./types.ts";
+import type { CaptionSessionToken, ContentDiagnosticContext } from "./types.ts";
 
-export function createCaptionSessionState(initialVideoId?: string): CaptionSessionState {
-  const state: CaptionSessionState = {
-    revision: 0,
-    ledgerGeneration: 0,
-    ledger: null,
-    ledgerWriteChain: Promise.resolve(),
-    token: Object.freeze({
-      revision: 0,
-      reason: "boot",
-      videoId: String(initialVideoId || ""),
-      focusGeneration: 0
-    }),
-    cueList: null,
-    cueVideoId: "",
-    cueTimer: null,
-    cueFrameId: null,
-    cueLoopVideo: null,
-    activeCueIdx: -1,
-    cueEpoch: 0,
-    transCache: new Map(),
-    semanticUnitCache: new Map(),
-    semanticSourceCache: new Map(),
-    semanticAlignedChunksCache: new Map(),
-    semanticDisplayCache: new Map(),
-    semanticRequestMeta: new Map(),
-    semanticRequestSerial: 0,
-    semanticCommitRegions: [],
-    semanticGroupToCommitRegion: [],
-    semanticCommitStateByRegion: new Map(),
-    semanticLayoutWidth: 0,
-    semanticResizeObserver: null,
-    semanticReflowFrame: null,
-    semanticReflowRepaint: false,
-    displayMeasureCanvas: null,
-    displayMeasureContext: null,
-    displayMeasureFont: "",
-    displayMeasureWidths: new Map(),
-    transInflight: new Set(),
-    semanticRequestHolds: new Map(),
-    semanticRetryCounts: new Map(),
-    semanticExhaustedRegions: new Map(),
-    semanticVisibleErrors: new Map(),
-    semanticFocusGeneration: 0,
-    semanticFocusedBatchIndex: -1,
-    semanticSeekSettleTimer: null,
-    semanticSeekSettling: false,
-    // Measured provider latency (aiLatencyStats); outlives video resets.
-    semanticLatency: null,
-    semanticPendingSeekTimeMs: 0,
-    sentGroups: null,
-    cueToGroup: null,
-    cueToGroups: null,
-    semanticBatchWindows: [],
-    semanticGroupToBatch: [],
-    activeGroupIdx: -1,
-    cueTrackKind: "",
-    cueSourceLang: "",
-    cueTrackSignature: "",
-    availableCaptionTracks: [],
-    preferredCaptionTrackId: "",
-    selectedCaptionTrackId: "auto",
-    selectedTranslationTrackId: "ai",
-    translationCueList: null,
-    duplicateCueEvents: 0,
-    currentVideoId: String(initialVideoId || ""),
-    configNonce: 0,
-    nonceFallback: 0,
-    cueRecoveryTimer: null,
-    cueRecoveryDeferred: false,
-    liveStreamUnsupported: false,
-    captionEnableTimer: null,
-    forceReloadTimers: [],
-    forceReloadInProgress: false,
-    cueRecoveryAttempt: 0,
-    lastHotPrefetchAt: 0,
-    semanticRegionAheadCache: new Set(),
-    navigationPollTimer: null,
-    lastDebugCueIdx: -1,
-    weEnabledCC: false,
-    videoMetadata: null,
-    channelGlossary: [],
-    channelGlossaryFingerprint: ""
-  };
-  return state;
-}
-
-export const captionSession: CaptionSessionState = createCaptionSessionState(
-  typeof videoIdFromLocation === "function" ? videoIdFromLocation() : ""
-);
+export {
+  captionSession,
+  captureCaptionSession,
+  captureLedgerGeneration,
+  createCaptionSessionState,
+  emitCaptionSessionEvent,
+  isCaptionSessionCurrent,
+  isLedgerGenerationCurrent,
+  onCaptionSessionEvent
+};
 
 export function captionSessionDiagnosticContext(): ContentDiagnosticContext {
   return {
@@ -130,27 +57,6 @@ export function emitCaptionStateTransition(
   }, data || {}));
 }
 
-export function captureCaptionSession(): CaptionSessionToken {
-  return captionSession.token;
-}
-
-export function isCaptionSessionCurrent(token: unknown): boolean {
-  return !!token && token === captionSession.token;
-}
-
-// Track-scoped ledger generation: survives cue-loop startup and in-video seeks,
-// and rotates only when resetCaptionSessionState clears the translation cache.
-export function captureLedgerGeneration(): number {
-  return captionSession.ledgerGeneration;
-}
-
-export function isLedgerGenerationCurrent(generation: unknown): boolean {
-  return typeof generation === "number" && Number.isInteger(generation) &&
-    generation === captionSession.ledgerGeneration;
-}
-
-// Rotate one opaque identity for every event that revokes asynchronous repaint
-// authority. Serialized fields remain transport identity and diagnostics only.
 export function invalidateCaptionSession(reason?: string): CaptionSessionToken {
   const previousToken = captionSession.token;
   const previousInflightRequests = captionSession.semanticRequestMeta.size;
@@ -177,8 +83,6 @@ export interface ResetCaptionSessionOptions {
   cancelRemote?: boolean;
 }
 
-// All full semantic resets go through this owner. Track arrays themselves are
-// intentionally left to the lifecycle that replaces or removes the track.
 export function resetCaptionSessionState(
   reason?: string,
   options?: ResetCaptionSessionOptions
@@ -219,6 +123,11 @@ export function resetCaptionSessionState(
     clearTimeout(captionSession.captionEnableTimer);
     captionSession.captionEnableTimer = null;
   }
+  if (captionSession.autoDistillTimer) {
+    clearTimeout(captionSession.autoDistillTimer);
+    captionSession.autoDistillTimer = null;
+  }
+  captionSession.autoDistilledKey = "";
   if (typeof clearAiSeekSettle === "function") clearAiSeekSettle();
   if (captionSession.semanticReflowFrame != null) {
     if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(captionSession.semanticReflowFrame);
@@ -229,5 +138,6 @@ export function resetCaptionSessionState(
   captionSession.semanticLayoutWidth = 0;
   captionSession.activeGroupIdx = -1;
   if (captionSession.cueTimer) captionSession.activeCueIdx = -1;
+  emitCaptionSessionEvent("session-reset", true, { reason: String(reason || "reset") });
   return token;
 }

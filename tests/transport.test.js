@@ -1533,7 +1533,7 @@ test("connect timeout retry escalates its deadline and adapts first-byte history
 
 test("lookahead crosses a hard pause by starting the next region at its true start", () => {
   const harness = loadSemanticCommitHarness(giantSemanticResponse(false), 0, {
-    groupCount: 64, limitEnd: 63, prefetchBatches: 4
+    groupCount: 64, limitEnd: 63, prefetchBatches: 4, deferResponses: true
   });
   harness.context.AI_MAX_PREFETCH_BATCHES = 12;
   harness.context.captionSession.semanticCommitRegions = [

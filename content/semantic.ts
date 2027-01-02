@@ -87,7 +87,6 @@ import {
   aiLedgerBlocksRequests,
   aiSkipCommittedBlock,
   cueTrackFingerprint,
-  hashFnv1aParts,
   recordAiLedgerUnits
 } from "./translation-ledger.ts";
 import { notifyTranscriptDataChanged } from "./transcript-sidebar.ts";
@@ -96,8 +95,7 @@ import type { CommittedSemanticUnit, ContentGroup, SemanticSpanRegion } from "./
 export {
   aiResponseWithBufferedProgress,
   cueTrackFingerprint,
-  handleAiTranslationProgress,
-  hashFnv1aParts
+  handleAiTranslationProgress
 };
 
 export function groupKey(gIdx: number): string {

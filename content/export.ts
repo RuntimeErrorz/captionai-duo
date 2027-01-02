@@ -1,5 +1,5 @@
 // SRT export and runtime message handling.
-import { joinTranslatedParts } from "../shared/translation.ts";
+import { parseFiniteNumber } from "../shared/core.ts";
 import type { CueItem } from "../shared/types.ts";
 import {
   captionTrackResponse,
@@ -14,6 +14,7 @@ import { groupKey } from "./semantic.ts";
 import { handleAiTranslationProgress } from "./semantic-progress.ts";
 import type { TranslationProgressMessage } from "./semantic-progress.ts";
 import { captionSession } from "./session.ts";
+import { alignManualTranslationForCue } from "./transcript-data.ts";
 import { notifyTranscriptDataChanged } from "./transcript-sidebar.ts";
 import {
   AI_REFLOW_KEYS,
@@ -127,10 +128,10 @@ export interface ExportCue {
 // Build SRT text from start-sorted cues (ends computed). Returns {text,count}.
 // "orig" | "trans" | "bi"; bilingual line order follows the user's order pref.
 export function buildSrt(cues: ExportCue[], variant: string): { text: string; count: number } {
-  const out: string[] = [];
-  let n = 0;
+  const nonEmpty: Array<{ cue: ExportCue; start: number; body: string }> = [];
   for (let i = 0; i < cues.length; i++) {
     const c = cues[i];
+    if (!c) continue;
     let body: string;
     if (variant === "orig") {
       body = (c.text || "").trim();
@@ -145,20 +146,24 @@ export function buildSrt(cues: ExportCue[], variant: string): { text: string; co
     }
     if (!body) continue;
     body = body.replace(/\r\n?/g, "\n").replace(/\n(?:[ \t]*\n)+/g, "\n");
+    const parsedStart = parseFiniteNumber(c.start);
+    const start = Math.max(0, Number.isFinite(parsedStart) ? parsedStart : 0);
+    nonEmpty.push({ cue: c, start, body });
+  }
+  const out: string[] = [];
+  let n = 0;
+  for (let i = 0; i < nonEmpty.length; i++) {
+    const { cue: c, start, body } = nonEmpty[i];
     n++;
-    const start = Math.max(0, Number.isFinite(Number(c.start)) ? Number(c.start) : 0);
-    const rawEnd = c.end != null ? Number(c.end) : NaN;
-    const rawDur = Number(c.dur);
+    const rawEnd = parseFiniteNumber(c.end);
+    const rawDur = parseFiniteNumber(c.dur);
     let end = Number.isFinite(rawEnd) && rawEnd > start
       ? rawEnd
       : start + (Number.isFinite(rawDur) && rawDur > 0 ? rawDur : ZERO_DUR_FLOOR_MS);
-    // Trim overlap: auto-generated (ASR) tracks use rolling cues whose windows
-    // overlap the next one, so a strict player would show two lines at once.
-    // Clamp each end to the first subsequent cue with a strictly later start.
-    for (let j = i + 1; j < cues.length; j++) {
-      const next = cues[j];
-      if (next && Number.isFinite(Number(next.start)) && next.start > start) {
-        if (end > next.start) end = next.start;
+    for (let j = i + 1; j < nonEmpty.length; j++) {
+      const nextStart = nonEmpty[j].start;
+      if (nextStart > start) {
+        if (end > nextStart) end = nextStart;
         break;
       }
     }
@@ -351,29 +356,22 @@ export async function handleExport(variant: string): Promise<Record<string, unkn
     const manualCues: ExportCue[] = v === "trans"
       ? manualList.map((cue) => ({ ...cue, trans: cue.text }))
       : captionSession.cueList.map((cue) => {
-          const cueEnd = cue.end != null ? cue.end : cue.start + (cue.dur || 0);
-          while (manualCursor < manualList.length) {
-            const item = manualList[manualCursor];
-            const itemEnd = item.end != null ? item.end : item.start + (item.dur || 0);
-            if (itemEnd > cue.start) break;
-            manualCursor++;
-          }
-          const overlapping: string[] = [];
-          for (let j = manualCursor; j < manualList.length; j++) {
-            const item = manualList[j];
-            if (item.start >= cueEnd) break;
-            const itemEnd = item.end != null ? item.end : item.start + (item.dur || 0);
-            if (itemEnd > cue.start) {
-              const trimmed = String(item.text || "").trim();
-              if (trimmed) overlapping.push(trimmed);
-            }
-          }
-          let trans = overlapping.length ? joinTranslatedParts(overlapping, manualLang) : "";
-          if (!trans && typeof manualTranslationTextAt === "function") {
-            const mid = cue.start + Math.max(0, (cueEnd - cue.start) / 2);
-            trans = manualTranslationTextAt(mid) || manualTranslationTextAt(cue.start);
-          }
-          return { ...cue, trans };
+          const cueStart = Math.max(0, parseFiniteNumber(cue.start) || 0);
+          const rawEnd = parseFiniteNumber(cue.end);
+          const rawDur = parseFiniteNumber(cue.dur);
+          const cueEnd = Number.isFinite(rawEnd)
+            ? Math.max(cueStart, rawEnd)
+            : cueStart + (Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0);
+          const aligned = alignManualTranslationForCue(
+            cueStart,
+            cueEnd,
+            manualList,
+            manualCursor,
+            manualLang,
+            typeof manualTranslationTextAt === "function" ? manualTranslationTextAt : null
+          );
+          manualCursor = aligned.nextCursor;
+          return { ...cue, trans: aligned.text };
         });
     const built = buildSrt(manualCues, v);
     if (!built.count) return { ok: false, reason: "notrans" };

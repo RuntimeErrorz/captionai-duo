@@ -6,10 +6,12 @@ import {
   DEFAULTS,
   aiCredentialScope,
   aiRequestProfileScope,
+  inferAiProviderType,
   normalizeAiBaseUrl,
   normalizeAiContextCount,
   normalizeAiMaxConcurrency,
   normalizeAiPrefetchBatches,
+  normalizeAiProviderType,
   normalizeAiRateLimitRpm,
   normalizeAiRequestItems,
   normalizeTargetLang,
@@ -21,7 +23,8 @@ import {
   AI_CONFIG_PROFILE_STORE_KEY,
   popupState,
   setKey,
-  t
+  t,
+  writeSyncSerialized
 } from "./state.ts";
 import type { AiConfigProfile, AiConfigProfileStore } from "./state.ts";
 import { paintAiConfigProfileManager } from "./profile-menu.ts";
@@ -41,6 +44,8 @@ export function aiConfigProfileFallbackName(profile: Partial<AiConfigProfile> | 
     const host = new URL(baseUrl).hostname.toLowerCase();
     if (host === "api.deepseek.com") return "DeepSeek";
     if (host === "generativelanguage.googleapis.com") return "Gemini";
+    if (host === "api.anthropic.com") return "Claude";
+    if (host === "api.openai.com") return "OpenAI";
   } catch (_e) { /* incomplete profile */ }
   return String((profile && profile.model) || "").trim() ||
     `${t("aiProfileDefaultName", "配置")} ${index + 1}`;
@@ -50,16 +55,22 @@ export function normalizeAiConfigProfile(value: unknown, index: number): AiConfi
   const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
   const state = popupState.settings;
   const parsedExtra = parseAiExtraBody(raw.extraBody || "");
-  const profileBaseUrl = normalizeAiBaseUrl(raw.baseUrl) || AI_DEFAULT_BASE_URL;
+  const rawBaseUrl = String(raw.baseUrl == null ? "" : raw.baseUrl).trim();
+  const normalizedBaseUrl = normalizeAiBaseUrl(rawBaseUrl);
+  const rejectedBaseUrl = !!rawBaseUrl && !normalizedBaseUrl;
+  const profileBaseUrl = normalizedBaseUrl || AI_DEFAULT_BASE_URL;
   const profileModel = (String(raw.model == null ? "" : raw.model).trim() || AI_DEFAULT_MODEL).slice(0, 160);
+  const inferredProvider = inferAiProviderType(profileBaseUrl);
+  const profileProvider = normalizeAiProviderType(raw.providerType, inferredProvider);
   const profile: AiConfigProfile = {
     id: String(raw.id || "").trim() || newAiConfigProfileId(),
     name: String(raw.name || "").trim().slice(0, 60),
     targetLang: normalizeTargetLang(raw.targetLang || state.targetLang),
+    providerType: profileProvider,
     baseUrl: profileBaseUrl,
     model: profileModel,
-    apiKey: String(raw.apiKey || "").trim(),
-    extraBody: parsedExtra.ok ? parsedExtra.canonical : "{}",
+    apiKey: rejectedBaseUrl ? "" : String(raw.apiKey || "").trim(),
+    extraBody: rejectedBaseUrl ? "{}" : (parsedExtra.ok ? parsedExtra.canonical : "{}"),
     contextPast: normalizeAiContextCount(raw.contextPast, state.aiContextPast),
     contextFuture: normalizeAiContextCount(raw.contextFuture, state.aiContextFuture),
     prefetchBatches: normalizeAiPrefetchBatches(
@@ -145,6 +156,8 @@ export async function loadCurrentAiApiKey(): Promise<string> {
 }
 
 export function saveCurrentAiApiKey(value: unknown): Promise<boolean> {
+  const baseInput = $<HTMLInputElement>("aiBaseUrl");
+  if (baseInput && !normalizeAiBaseUrl(baseInput.value)) return Promise.resolve(false);
   const profile = activeAiConfigProfile();
   const expectedProfileId = profile ? profile.id : "";
   const key = String(value || "").trim();
@@ -203,10 +216,13 @@ function prettyAiExtraBody(canonical: string): string {
 
 export async function loadCurrentAiExtraBody(): Promise<string> {
   const state = popupState.settings;
-  const scope = aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
+  const scope = aiRequestProfileScope(state.aiBaseUrl, state.aiModel, state.aiProviderType);
+  const legacyScope = aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
   const profiles = await readAiExtraBodyProfiles();
-  if (scope !== aiRequestProfileScope(state.aiBaseUrl, state.aiModel)) return "{}";
-  const raw = scope ? String(profiles[scope] || "") : "";
+  if (scope !== aiRequestProfileScope(state.aiBaseUrl, state.aiModel, state.aiProviderType)) return "{}";
+  const raw = scope
+    ? String(profiles[scope] || (legacyScope && legacyScope !== scope ? profiles[legacyScope] : "") || "")
+    : "";
   const parsed = parseAiExtraBody(raw);
   const input = $<HTMLTextAreaElement>("aiExtraBody");
   if (input) {
@@ -231,7 +247,8 @@ export async function persistCurrentAiExtraBody(value: string, options?: Persist
   const suppressRevision = !!(options && options.suppressRevision);
   const input = $<HTMLTextAreaElement>("aiExtraBody");
   const state = popupState.settings;
-  const scope = (options && options.scope) || aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
+  const scope = (options && options.scope) ||
+    aiRequestProfileScope(state.aiBaseUrl, state.aiModel, state.aiProviderType);
   const activeProfile = activeAiConfigProfile();
   const expectedProfileId = (options && options.profileId) || (activeProfile && activeProfile.id) || "";
   const parsed = parseAiExtraBody(value);
@@ -281,7 +298,8 @@ export function saveCurrentAiExtraBody(value: string, options?: PersistExtraBody
   // aiBaseUrl/profile switch cannot redirect this save onto the new scope.
   const capturedOptions: PersistExtraBodyOptions = {
     ...(options && typeof options === "object" ? options : {}),
-    scope: (options && options.scope) || aiRequestProfileScope(state.aiBaseUrl, state.aiModel),
+    scope: (options && options.scope) ||
+      aiRequestProfileScope(state.aiBaseUrl, state.aiModel, state.aiProviderType),
     profileId: (options && options.profileId) || (activeProfile && activeProfile.id) || ""
   };
   popupState.aiExtraBodySavePending = popupState.aiExtraBodySavePending
@@ -313,7 +331,7 @@ export function flushAiExtraBodySave(options?: PersistExtraBodyOptions): Promise
 }
 
 export function flushPendingPopupEditsSync(): void {
-  if (!popupState.aiConfigProfileReady) return;
+  if (!popupState.aiConfigProfileReady || popupState.aiDomHydrating) return;
   const profile = activeAiConfigProfile();
   if (!profile) return;
   const state = popupState.settings;
@@ -330,7 +348,7 @@ export function flushPendingPopupEditsSync(): void {
   if (popupState.aiExtraBodyQueuedValue != null) {
     const rawExtra = popupState.aiExtraBodyQueuedValue;
     popupState.aiExtraBodyQueuedValue = null;
-    const scope = aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
+    const scope = aiRequestProfileScope(state.aiBaseUrl, state.aiModel, state.aiProviderType);
     const parsed = parseAiExtraBody(rawExtra);
     if (scope && parsed.ok) {
       const prev = parseAiExtraBody(popupState.cachedAiExtraBodyProfiles[scope] || "");
@@ -346,9 +364,12 @@ export function flushPendingPopupEditsSync(): void {
   }
 
   // Flush dirty API key input synchronously if user closed popup before blur/change.
+  // Never overwrite saved credentials when #aiBaseUrl currently holds an invalid URL.
   const keyInput = $<HTMLInputElement>("aiApiKey");
+  const baseUrlGuardInput = $<HTMLInputElement>("aiBaseUrl");
+  const baseUrlInputValid = !baseUrlGuardInput || !!normalizeAiBaseUrl(baseUrlGuardInput.value);
   const keyScope = aiCredentialScope(state.aiBaseUrl);
-  if (keyInput && keyScope) {
+  if (keyInput && keyScope && baseUrlInputValid) {
     const trimmedKey = String(keyInput.value || "").trim();
     const savedKey = String(popupState.cachedAiApiKeys[keyScope] || "").trim();
     if (trimmedKey !== savedKey) {
@@ -373,9 +394,22 @@ export function flushPendingPopupEditsSync(): void {
     }
   }
 
+  // Flush dirty provider protocol synchronously.
+  let endpointChanged = false;
+  const providerInput = $<HTMLSelectElement>("aiProviderType");
+  if (providerInput) {
+    const nextProvider = normalizeAiProviderType(providerInput.value, state.aiProviderType);
+    if (nextProvider !== state.aiProviderType) {
+      state.aiProviderType = nextProvider;
+      profile.providerType = nextProvider;
+      syncPatch.aiProviderType = nextProvider;
+      profileDirty = true;
+      endpointChanged = true;
+    }
+  }
+
   // Flush dirty API Base URL synchronously (e.g. if popup closes during
   // optional host-permission prompt or before blur).
-  let endpointChanged = false;
   const baseUrlInput = $<HTMLInputElement>("aiBaseUrl");
   if (baseUrlInput) {
     const normalizedUrl = normalizeAiBaseUrl(baseUrlInput.value);
@@ -403,7 +437,7 @@ export function flushPendingPopupEditsSync(): void {
     }
   }
   if (endpointChanged) {
-    const nextScope = aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
+    const nextScope = aiRequestProfileScope(state.aiBaseUrl, state.aiModel, state.aiProviderType);
     const parsedScopeExtra = parseAiExtraBody(
       nextScope ? String(popupState.cachedAiExtraBodyProfiles[nextScope] || "") : ""
     );
@@ -476,11 +510,12 @@ export function reorderAiConfigProfiles(profileId: string, targetId: string): bo
 export async function materializeAiConfigProfile(profile: AiConfigProfile | null, forceRevision?: boolean): Promise<void> {
   if (!profile) return;
   const state = popupState.settings;
+  const providerType = normalizeAiProviderType(profile.providerType, inferAiProviderType(profile.baseUrl));
   const [keys, extras] = await Promise.all([
     readAiCredentialState(), readAiExtraBodyProfiles()
   ]);
   const credentialScope = aiCredentialScope(profile.baseUrl);
-  const requestScope = aiRequestProfileScope(profile.baseUrl, profile.model);
+  const requestScope = aiRequestProfileScope(profile.baseUrl, profile.model, providerType);
   const previousKey = credentialScope ? String(keys[credentialScope] || "").trim() : "";
   const previousExtra = parseAiExtraBody(requestScope ? extras[requestScope] || "" : "");
   const hadKey = credentialScope ? Object.prototype.hasOwnProperty.call(keys, credentialScope) : false;
@@ -506,6 +541,7 @@ export async function materializeAiConfigProfile(profile: AiConfigProfile | null
   }
 
   const changed = state.targetLang !== profile.targetLang ||
+    state.aiProviderType !== providerType ||
     state.aiBaseUrl !== profile.baseUrl ||
     state.aiModel !== profile.model ||
     state.aiContextPast !== profile.contextPast ||
@@ -517,6 +553,7 @@ export async function materializeAiConfigProfile(profile: AiConfigProfile | null
   const materialChanged = previousKey !== profile.apiKey || !previousExtra.ok ||
     previousExtra.canonical !== profile.extraBody;
   state.targetLang = profile.targetLang;
+  state.aiProviderType = providerType;
   state.aiBaseUrl = profile.baseUrl;
   state.aiModel = profile.model;
   state.aiContextPast = profile.contextPast;
@@ -527,8 +564,9 @@ export async function materializeAiConfigProfile(profile: AiConfigProfile | null
   state.aiMaxConcurrency = profile.maxConcurrency;
   if (changed || materialChanged || forceRevision) {
     await allocateNextAiRevision();
-    await chrome.storage.sync.set({
+    await writeSyncSerialized({
       targetLang: state.targetLang,
+      aiProviderType: state.aiProviderType,
       aiBaseUrl: state.aiBaseUrl,
       aiModel: state.aiModel,
       aiContextPast: state.aiContextPast,
@@ -561,14 +599,16 @@ export async function initializeAiConfigProfiles(localValue?: Record<string, unk
     const extras = local.aiExtraBodyProfiles && typeof local.aiExtraBodyProfiles === "object"
       ? (local.aiExtraBodyProfiles as Record<string, string>) : {};
     const credentialScope = aiCredentialScope(state.aiBaseUrl);
-    const requestScope = aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
+    const requestScope = aiRequestProfileScope(state.aiBaseUrl, state.aiModel, state.aiProviderType);
+    const legacyScope = aiRequestProfileScope(state.aiBaseUrl, state.aiModel);
     profiles.push(normalizeAiConfigProfile({
       name: "",
       targetLang: state.targetLang,
+      providerType: state.aiProviderType,
       baseUrl: state.aiBaseUrl,
       model: state.aiModel,
       apiKey: keys[credentialScope] || "",
-      extraBody: extras[requestScope] || "{}",
+      extraBody: extras[requestScope] || extras[legacyScope] || "{}",
       contextPast: state.aiContextPast,
       contextFuture: state.aiContextFuture,
       prefetchBatches: state.aiPrefetchBatches,
@@ -611,31 +651,41 @@ export function switchAiConfigProfile(id: string): Promise<void> {
   return serializeAiProfileMutation(async () => {
     const profile = popupState.aiConfigProfileStore.profiles.find((entry) => entry.id === id);
     if (!profile || profile.id === popupState.aiConfigProfileStore.activeId) return;
-    await flushAiExtraBodySave({ suppressRevision: true });
-    popupState.aiConfigProfileStore.activeId = profile.id;
-    await persistAiConfigProfileStore();
-    await materializeAiConfigProfile(profile, true);
-    if (typeof clearAiSessionStatus === "function") await clearAiSessionStatus();
-    await refreshAfterAiProfileSwitch();
+    popupState.aiDomHydrating = true;
+    try {
+      await flushAiExtraBodySave({ suppressRevision: true });
+      popupState.aiConfigProfileStore.activeId = profile.id;
+      await persistAiConfigProfileStore();
+      await materializeAiConfigProfile(profile, true);
+      if (typeof clearAiSessionStatus === "function") await clearAiSessionStatus();
+      await refreshAfterAiProfileSwitch();
+    } finally {
+      popupState.aiDomHydrating = false;
+    }
   });
 }
 
 export function createAiConfigProfile(): Promise<void> {
   return serializeAiProfileMutation(async () => {
-    await flushAiExtraBodySave({ suppressRevision: true });
-    const source = activeAiConfigProfile();
-    const baseName = t("aiProfileNewName", "新配置");
-    let suffix = popupState.aiConfigProfileStore.profiles.length + 1;
-    let name = `${baseName} ${suffix}`;
-    const names = new Set(popupState.aiConfigProfileStore.profiles.map((profile) => profile.name));
-    while (names.has(name)) name = `${baseName} ${++suffix}`;
-    const profile = normalizeAiConfigProfile({ ...source, id: newAiConfigProfileId(), name }, 0);
-    popupState.aiConfigProfileStore.profiles.push(profile);
-    popupState.aiConfigProfileStore.activeId = profile.id;
-    await persistAiConfigProfileStore();
-    await materializeAiConfigProfile(profile, false);
-    await refreshAfterAiProfileSwitch();
-    startAiConfigProfileRename();
+    popupState.aiDomHydrating = true;
+    try {
+      await flushAiExtraBodySave({ suppressRevision: true });
+      const source = activeAiConfigProfile();
+      const baseName = t("aiProfileNewName", "新配置");
+      let suffix = popupState.aiConfigProfileStore.profiles.length + 1;
+      let name = `${baseName} ${suffix}`;
+      const names = new Set(popupState.aiConfigProfileStore.profiles.map((profile) => profile.name));
+      while (names.has(name)) name = `${baseName} ${++suffix}`;
+      const profile = normalizeAiConfigProfile({ ...source, id: newAiConfigProfileId(), name }, 0);
+      popupState.aiConfigProfileStore.profiles.push(profile);
+      popupState.aiConfigProfileStore.activeId = profile.id;
+      await persistAiConfigProfileStore();
+      await materializeAiConfigProfile(profile, false);
+      await refreshAfterAiProfileSwitch();
+      startAiConfigProfileRename();
+    } finally {
+      popupState.aiDomHydrating = false;
+    }
   });
 }
 
@@ -671,11 +721,11 @@ async function pruneOrphanedAiProfileScopes(): Promise<void> {
       .map((profile) => aiCredentialScope(profile.baseUrl))
       .filter(Boolean)
   );
-  const activeRequestScopes = new Set(
-    popupState.aiConfigProfileStore.profiles
-      .map((profile) => aiRequestProfileScope(profile.baseUrl, profile.model))
-      .filter(Boolean)
-  );
+  const activeRequestScopes = new Set<string>();
+  for (const profile of popupState.aiConfigProfileStore.profiles) {
+    const scoped = aiRequestProfileScope(profile.baseUrl, profile.model, profile.providerType);
+    if (scoped) activeRequestScopes.add(scoped);
+  }
   const [keys, extras] = await Promise.all([readAiCredentialState(), readAiExtraBodyProfiles()]);
   let changed = false;
   for (const scope of Object.keys(keys)) {
@@ -698,6 +748,7 @@ export function deleteActiveAiConfigProfile(): Promise<void> {
     if (popupState.aiConfigProfileStore.profiles.length <= 1) return;
     if (!confirm(t("aiProfileDeleteConfirm", "确定删除当前配置吗？"))) return;
     if (btn) btn.disabled = true;
+    popupState.aiDomHydrating = true;
     try {
       cancelPendingAiExtraBodySave();
       await popupState.aiExtraBodySavePending.catch(() => {});
@@ -716,7 +767,25 @@ export function deleteActiveAiConfigProfile(): Promise<void> {
       if (typeof clearAiSessionStatus === "function") await clearAiSessionStatus();
       await refreshAfterAiProfileSwitch();
     } finally {
+      popupState.aiDomHydrating = false;
       if (btn) btn.disabled = popupState.aiConfigProfileStore.profiles.length <= 1;
     }
   });
+}
+
+export async function rehydratePopupUi(
+  profileLocal?: Record<string, unknown>,
+  onLoadGlossaries?: () => Promise<void> | void
+): Promise<void> {
+  await initializeAiConfigProfiles(profileLocal);
+  if (typeof onLoadGlossaries === "function") {
+    await onLoadGlossaries();
+  }
+  if (typeof bindUI === "function") bindUI();
+  await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
+  const apiKeyInput = $<HTMLInputElement>("aiApiKey");
+  if (apiKeyInput) apiKeyInput.type = "password";
+  const toggleApiKey = $("toggleApiKey");
+  if (toggleApiKey) toggleApiKey.textContent = t("showApiKey", "显示");
+  if (typeof refreshEngineStatus === "function") void refreshEngineStatus();
 }

@@ -1,6 +1,6 @@
 // Streaming JSONL translation state machine and protocol helpers.
 
-import { parseFiniteNumber } from "./core.ts";
+import { isBicameralScript, parseFiniteNumber, scriptFamilyOf } from "./core.ts";
 import { compactJsonlCoordinate } from "./jsonl.ts";
 import {
   aiJsonlRangeIds,
@@ -131,7 +131,13 @@ function isSourceSentenceClose(text: string): boolean {
     !/^\p{Lu}\p{Ll}{0,2}\.$/u.test(text) && !/(?:\p{L}\.){2,}/u.test(text);
 }
 
-function aiJsonlIsSentenceBoundaryOverrun(itemsValue: unknown, endValue: unknown): boolean {
+function aiJsonlIsSentenceBoundaryOverrun(
+  itemsValue: unknown,
+  endValue: unknown,
+  sourceLang?: unknown
+): boolean {
+  const srcLang = String(sourceLang || "").trim();
+  if (srcLang && !isBicameralScript(scriptFamilyOf(srcLang))) return false;
   const items = Array.isArray(itemsValue) ? (itemsValue as PromptCueItem[]) : [];
   const end = compactJsonlCoordinate(endValue);
   if (end == null || end <= 0 || end >= items.length) return false;
@@ -202,7 +208,7 @@ function aiJsonlAdjustUnitChunks(
     const start = compactJsonlCoordinate(chunk[0]);
     const end = compactJsonlCoordinate(chunk[1]);
     if (start == null || end == null || end <= start ||
-        !aiJsonlIsSentenceBoundaryOverrun(state.items, end)) continue;
+        !aiJsonlIsSentenceBoundaryOverrun(state.items, end, state.sourceLang)) continue;
     chunk[1] = end - 1;
     if (i + 1 < chunks.length) {
       if (Array.isArray(chunks[i + 1]) && compactJsonlCoordinate((chunks[i + 1] as unknown[])[0]) === end + 1) {
@@ -604,7 +610,7 @@ export function aiJsonlLeadingRecordPrefix(
     // not match its range either, so the safe prefix ends before it.
     const start = aiJsonlChunkStartOffset(chunk);
     if ((start >= 0 && start < offset) || (offset > 0 && aiJsonlChunkContinuesPrevious(chunk, state.items, offset))) {
-      while (chunks.length && !chunks[chunks.length - 1][2]) chunks.pop();
+      while (chunks.length && !aiJsonlChunkTranslation(chunks[chunks.length - 1])) chunks.pop();
       chunks.pop();
       stopped = true;
       break;
