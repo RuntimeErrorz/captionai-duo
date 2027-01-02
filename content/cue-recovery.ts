@@ -70,7 +70,8 @@ export function ensureCaptionsOn(retries: number, reason?: string): void {
       if (typeof extensionContextAlive === "function" && !extensionContextAlive()) return;
       if (sessionToken && typeof isCaptionSessionCurrent === "function" &&
           !isCaptionSessionCurrent(sessionToken)) return;
-      if (!settings.enabled || captionSession.currentVideoId !== videoId || captionSession.cueList) return;
+      if (!settings.enabled || captionSession.currentVideoId !== videoId ||
+          captionSession.cueList || captionSession.liveStreamUnsupported) return;
       ensureCaptionsOn(retries - 1, reason);
     }, 600);
   };
@@ -105,8 +106,11 @@ export function restoreCaptionsIfWeEnabled(): void {
 export function syncCaptions(reason?: string): void {
   // 20 × 600ms ≈ 12s window: covers slow cold loads where the CC button
   // stays aria-disabled for several seconds while the track list loads.
-  if (settings.enabled && captionSession.currentVideoId) ensureCaptionsOn(20, reason || "sync");
-  else restoreCaptionsIfWeEnabled();
+  if (settings.enabled && captionSession.currentVideoId && !captionSession.liveStreamUnsupported) {
+    ensureCaptionsOn(20, reason || "sync");
+  } else {
+    restoreCaptionsIfWeEnabled();
+  }
 }
 
 export function clearForceReloadTimers(): void {
@@ -130,7 +134,7 @@ export function stopCueRecovery(): void {
 }
 
 export function forceCaptionReload(reason?: string): void {
-  if (captionSession.forceReloadInProgress) return;
+  if (captionSession.forceReloadInProgress || captionSession.liveStreamUnsupported) return;
   clearForceReloadTimers();
   const trackTimer = (fn: () => void, ms: number): void => {
     const id = setTimeout(() => {
@@ -226,7 +230,8 @@ export function scheduleCueRecovery(delayOverride?: unknown): void {
   captionSession.cueRecoveryTimer = setTimeout(() => {
     captionSession.cueRecoveryTimer = null;
     if (typeof extensionContextAlive === "function" && !extensionContextAlive()) return;
-    if (!settings.enabled || captionSession.cueList || !captionSession.currentVideoId) {
+    if (!settings.enabled || captionSession.cueList || !captionSession.currentVideoId ||
+        captionSession.liveStreamUnsupported) {
       stopCueRecovery();
       return;
     }

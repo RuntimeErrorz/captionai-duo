@@ -478,14 +478,20 @@ export function commitStateExtendLookahead(
   return true;
 }
 
-// Shrink lookahead demand when the user reduces prefetch depth without
-// touching active urgent playback demand.
-export function commitStateResetLookahead(state: CommitLaneState | null | undefined): boolean {
-  if (!state) return false;
+// Trim lookahead demand down to maxThrough (or idle if the cursor is already past it)
+// without touching active urgent playback demand.
+export function commitStateTrimLookahead(
+  state: CommitLaneState | null | undefined,
+  maxThroughValue: unknown
+): boolean {
+  if (!state || !Number.isInteger(state.lookaheadThrough)) return false;
+  const maxThrough = commitStateInt(maxThroughValue, -1);
   const idle = commitStateInt(state.cursor, 0) - 1;
-  const before = state.lookaheadThrough;
-  state.lookaheadThrough = Number.isInteger(before) ? Math.min(before, idle) : idle;
-  return state.lookaheadThrough !== before;
+  const cap = state.cursor > maxThrough ? idle : maxThrough;
+  const next = Math.min(state.lookaheadThrough, cap);
+  if (next === state.lookaheadThrough) return false;
+  state.lookaheadThrough = next;
+  return true;
 }
 
 // Demand belongs to the focus that created it; a focus change drops it.

@@ -7,12 +7,8 @@ import {
   FONT_STACKS,
   aiCredentialScope,
   aiRequestProfileScope,
-  inferAiProviderType,
   normalizeAiBaseUrl,
-  normalizeAiContextCount,
   normalizeAiMaxConcurrency,
-  normalizeAiPrefetchBatches,
-  normalizeAiProviderType,
   normalizeAiRateLimitRpm,
   normalizeAiRequestItems,
   normalizeTargetLang,
@@ -66,10 +62,6 @@ export interface ConfigBackup {
   };
 }
 
-export interface CreateConfigBackupOptions {
-  includeSecrets?: boolean;
-}
-
 function configPlainObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>) : {};
@@ -98,15 +90,8 @@ export function normalizeBackupSettings(value: unknown): ExtensionSettings {
 
   settings.targetLang = normalizeTargetLang(settings.targetLang);
   settings.aiBaseUrl = normalizeAiBaseUrl(settings.aiBaseUrl) || AI_DEFAULT_BASE_URL;
-  settings.aiProviderType = normalizeAiProviderType(
-    raw.aiProviderType,
-    inferAiProviderType(settings.aiBaseUrl)
-  );
   settings.aiModel = configBoundedString(String(settings.aiModel || "").trim(), 160) || AI_DEFAULT_MODEL;
   settings.aiExtraBodyRevision = Math.max(0, Math.round(Number(settings.aiExtraBodyRevision) || 0));
-  settings.aiContextPast = normalizeAiContextCount(settings.aiContextPast, DEFAULTS.aiContextPast);
-  settings.aiContextFuture = normalizeAiContextCount(settings.aiContextFuture, DEFAULTS.aiContextFuture);
-  settings.aiPrefetchBatches = normalizeAiPrefetchBatches(settings.aiPrefetchBatches);
   settings.aiRequestItems = normalizeAiRequestItems(settings.aiRequestItems, DEFAULTS.aiRequestItems);
   settings.aiRateLimitRpm = normalizeAiRateLimitRpm(settings.aiRateLimitRpm, DEFAULTS.aiRateLimitRpm);
   settings.aiMaxConcurrency = normalizeAiMaxConcurrency(settings.aiMaxConcurrency, DEFAULTS.aiMaxConcurrency);
@@ -176,21 +161,14 @@ export function normalizeBackupProfileStore(
     const rawBaseUrl = configBoundedString(source.baseUrl, 2048);
     const rawModel = configBoundedString(source.model, 160);
     if (!rawBaseUrl && !rawModel) continue;
-    const parsedPrefetch = configFiniteNumber(source.prefetchBatches, NaN, -Infinity, Infinity);
     const profile = normalizeAiConfigProfile({
       id: configBoundedString(source.id, 160),
       name: configBoundedString(source.name, 60),
       targetLang: configBoundedString(source.targetLang || fallbackSettings.targetLang, 32),
-      ...(source.providerType != null ? { providerType: configBoundedString(source.providerType, 32) } : {}),
       baseUrl: rawBaseUrl,
       model: rawModel,
       apiKey: configBoundedString(source.apiKey, 8192),
       extraBody: configBoundedString(source.extraBody, 4096),
-      contextPast: normalizeAiContextCount(source.contextPast, fallbackSettings.aiContextPast),
-      contextFuture: normalizeAiContextCount(source.contextFuture, fallbackSettings.aiContextFuture),
-      prefetchBatches: source.prefetchBatches == null || !Number.isFinite(parsedPrefetch)
-        ? fallbackSettings.aiPrefetchBatches
-        : normalizeAiPrefetchBatches(source.prefetchBatches),
       requestItems: normalizeAiRequestItems(source.requestItems, fallbackSettings.aiRequestItems),
       rateLimitRpm: normalizeAiRateLimitRpm(source.rateLimitRpm, fallbackSettings.aiRateLimitRpm),
       maxConcurrency: normalizeAiMaxConcurrency(source.maxConcurrency, fallbackSettings.aiMaxConcurrency)
@@ -224,20 +202,15 @@ export function normalizeConfigBackup(value: unknown): ConfigBackup {
     (profile) => profile.id === profileStore.activeId
   )!;
   settings.targetLang = activeProfile.targetLang;
-  settings.aiProviderType = activeProfile.providerType;
   settings.aiBaseUrl = activeProfile.baseUrl;
   settings.aiModel = activeProfile.model;
-  settings.aiContextPast = activeProfile.contextPast;
-  settings.aiContextFuture = activeProfile.contextFuture;
-  settings.aiPrefetchBatches = activeProfile.prefetchBatches;
   settings.aiRequestItems = activeProfile.requestItems;
   settings.aiRateLimitRpm = activeProfile.rateLimitRpm;
   settings.aiMaxConcurrency = activeProfile.maxConcurrency;
   const credentialScope = aiCredentialScope(activeProfile.baseUrl);
   const requestScope = aiRequestProfileScope(
     activeProfile.baseUrl,
-    activeProfile.model,
-    activeProfile.providerType
+    activeProfile.model
   );
   if (activeProfile.apiKey) apiKeys[credentialScope] = activeProfile.apiKey;
   else delete apiKeys[credentialScope];
@@ -261,29 +234,21 @@ export function normalizeConfigBackup(value: unknown): ConfigBackup {
 export function createConfigBackup(
   syncValue: unknown,
   localValue: unknown,
-  nowValue?: number | string | Date,
-  options?: CreateConfigBackupOptions
+  nowValue?: number | string | Date
 ): ConfigBackup {
-  const includeSecrets = !(options && options.includeSecrets === false);
   const sync = configPlainObject(syncValue);
   const local = configPlainObject(localValue);
   const settings = normalizeBackupSettings(sync);
-  const rawProfileStore = normalizeBackupProfileStore(local[AI_CONFIG_PROFILE_STORE_KEY], settings) ||
+  const profileStore = normalizeBackupProfileStore(local[AI_CONFIG_PROFILE_STORE_KEY], settings) ||
     normalizeBackupProfileStore(popupState.aiConfigProfileStore, settings);
-  if (!rawProfileStore) throw new Error("missing-profiles");
-  const profileStore: AiConfigProfileStore = includeSecrets
-    ? rawProfileStore
-    : {
-        activeId: rawProfileStore.activeId,
-        profiles: rawProfileStore.profiles.map((profile) => ({ ...profile, apiKey: "" }))
-      };
+  if (!profileStore) throw new Error("missing-profiles");
   const backup = {
     format: CONFIG_BACKUP_FORMAT,
     version: CONFIG_BACKUP_VERSION,
     exportedAt: new Date(nowValue == null ? Date.now() : nowValue).toISOString(),
     settings,
     local: {
-      aiApiKeys: includeSecrets ? normalizeBackupStringMap(local.aiApiKeys, 8192, false) : {},
+      aiApiKeys: normalizeBackupStringMap(local.aiApiKeys, 8192, false),
       aiExtraBodyProfiles: normalizeBackupStringMap(local.aiExtraBodyProfiles, 4096, true),
       [AI_CONFIG_PROFILE_STORE_KEY]: profileStore,
       [AI_CHANNEL_GLOSSARY_STORE_KEY]: normalizeChannelGlossaryStore(local[AI_CHANNEL_GLOSSARY_STORE_KEY]),
@@ -301,13 +266,13 @@ export function parseConfigBackupText(text: unknown): ConfigBackup {
   return normalizeConfigBackup(JSON.parse(source));
 }
 
-export async function readCurrentConfigBackup(options?: CreateConfigBackupOptions): Promise<ConfigBackup> {
+export async function readCurrentConfigBackup(): Promise<ConfigBackup> {
   await popupState.aiConfigProfilePersist.catch(() => {});
   const [sync, local] = await Promise.all([
     chrome.storage.sync.get(null),
     chrome.storage.local.get(CONFIG_LOCAL_KEYS as unknown as string[])
   ]);
-  return createConfigBackup(sync, local, undefined, options);
+  return createConfigBackup(sync, local);
 }
 
 export async function applyConfigBackup(backupValue: unknown): Promise<ConfigBackup> {

@@ -2,6 +2,7 @@
 import { scheduleCueRecovery, syncCaptions } from "./cue-recovery.ts";
 import { contentHooks } from "./dom-hooks.ts";
 import { applyStateToDom } from "./lifecycle.ts";
+import { captionSession } from "./session.ts";
 import {
   extensionContextAlive,
   getPlayer,
@@ -22,7 +23,14 @@ export const PLAYER_CONTROLS_SELECTOR = ".ytp-right-controls";
 
 export let playerToggleButton: HTMLButtonElement | null = null;
 
+function isLiveStreamAutoClosed(): boolean {
+  return !!(typeof captionSession === "object" && captionSession && captionSession.liveStreamUnsupported);
+}
+
 export function playerToggleLabel(enabled: boolean): string {
+  if (isLiveStreamAutoClosed()) {
+    return t("playerToggleLiveDisabled", "直播页面无字幕，已自动关闭 CaptionAI Duo");
+  }
   return enabled
     ? t("playerToggleDisable", "关闭 CaptionAI Duo")
     : t("playerToggleEnable", "开启 CaptionAI Duo");
@@ -30,13 +38,22 @@ export function playerToggleLabel(enabled: boolean): string {
 
 export function paintPlayerToggle(): void {
   if (!playerToggleButton) return;
-  const enabled = !!settings.enabled;
+  const liveClosed = isLiveStreamAutoClosed();
+  const enabled = !liveClosed && !!settings.enabled;
   const label = playerToggleLabel(enabled);
   playerToggleButton.setAttribute("aria-pressed", String(enabled));
+  if (liveClosed) {
+    playerToggleButton.setAttribute("aria-disabled", "true");
+  } else if (typeof playerToggleButton.removeAttribute === "function") {
+    playerToggleButton.removeAttribute("aria-disabled");
+  } else {
+    playerToggleButton.setAttribute("aria-disabled", "false");
+  }
   playerToggleButton.setAttribute("aria-label", label);
   playerToggleButton.title = label;
   playerToggleButton.classList.toggle("ytds-toggle-on", enabled);
   playerToggleButton.classList.toggle("ytds-toggle-off", !enabled);
+  playerToggleButton.classList.toggle("ytds-toggle-live-disabled", liveClosed);
 }
 
 function playerToggleControls(): Element | null {
@@ -126,6 +143,10 @@ export function onPlayerToggleClick(): void {
     if (typeof stopForInvalidatedExtensionContext === "function") {
       stopForInvalidatedExtensionContext();
     }
+    return;
+  }
+  if (isLiveStreamAutoClosed()) {
+    paintPlayerToggle();
     return;
   }
   const previous = !!settings.enabled;

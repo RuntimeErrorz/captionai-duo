@@ -599,9 +599,6 @@ test("popup flushPendingPopupEditsSync flushes aiBaseUrl, targetLang, and syncs 
       aiBaseUrl: "https://api.deepseek.com",
       aiModel: "deepseek-chat",
       aiExtraBodyRevision: 1,
-      aiContextPast: 1,
-      aiContextFuture: 1,
-      aiPrefetchBatches: 5,
       aiRequestItems: 320,
       aiRateLimitRpm: 0,
       aiMaxConcurrency: 4
@@ -628,7 +625,6 @@ test("popup flushPendingPopupEditsSync flushes aiBaseUrl, targetLang, and syncs 
         id: "p1", name: "Local", targetLang: "zh-CN",
         baseUrl: "https://api.deepseek.com", model: "deepseek-chat",
         apiKey: "old-ds-key", extraBody: '{"enable_thinking":false}',
-        contextPast: 1, contextFuture: 1, prefetchBatches: 5,
         requestItems: 320, rateLimitRpm: 0, maxConcurrency: 4
       }]
     };
@@ -653,9 +649,6 @@ test("config-transfer normalizeBackupProfileStore does not leak live popup state
       targetLang: "ja",
       aiBaseUrl: "https://live.example.com",
       aiModel: "live-model",
-      aiContextPast: 17,
-      aiContextFuture: 19,
-      aiPrefetchBatches: 9,
       aiRequestItems: 128,
       aiRateLimitRpm: 55,
       aiMaxConcurrency: 7
@@ -682,9 +675,9 @@ test("config-transfer normalizeBackupProfileStore does not leak live popup state
   }, shared.DEFAULTS);
 
   const p = normalized.profiles[0];
-  assert.equal(p.contextPast, shared.DEFAULTS.aiContextPast);
-  assert.equal(p.contextFuture, shared.DEFAULTS.aiContextFuture);
-  assert.equal(p.prefetchBatches, shared.DEFAULTS.aiPrefetchBatches);
+  assert.equal("contextPast" in p, false);
+  assert.equal("contextFuture" in p, false);
+  assert.equal("prefetchBatches" in p, false);
   assert.equal(p.requestItems, shared.DEFAULTS.aiRequestItems);
   assert.equal(p.rateLimitRpm, shared.DEFAULTS.aiRateLimitRpm);
   assert.equal(p.maxConcurrency, shared.DEFAULTS.aiMaxConcurrency);
@@ -1086,8 +1079,10 @@ test("MAIN world deletes bootstrap helper globals after inject.js boots, detects
   assert.equal(sqNocues.length, 1, "live sq= should emit one live-stream-sq nocues notice per video");
 });
 
-test("content bridge stops cue recovery and paints unsupported notice on live-stream-sq", () => {
+test("content bridge stops cue recovery and auto-closes overlay/sidebar on live-stream-sq", () => {
   const paints = [];
+  let overlayRemoved = 0;
+  let sidebarRemoved = 0;
   let recoveryScheduled = 0;
   let ccClicks = 0;
   const ctx = {
@@ -1096,6 +1091,7 @@ test("content bridge stops cue recovery and paints unsupported notice on live-st
     document: {
       hidden: false,
       readyState: "complete",
+      documentElement: { classList: { remove: () => {} } },
       querySelector: () => ({
         getAttribute: (k) => (k === "aria-pressed" ? "false" : "false"),
         click: () => { ccClicks++; }
@@ -1119,6 +1115,8 @@ test("content bridge stops cue recovery and paints unsupported notice on live-st
     getPlayer: () => null,
     getVideo: () => null,
     ensureOverlay: () => {},
+    removeOverlay: () => { overlayRemoved++; },
+    removeTranscriptSidebar: () => { sidebarRemoved++; },
     setOriginal: () => {},
     setTranslation: (text, _src, state) => paints.push({ text, state }),
     t: (_k, fb) => fb,
@@ -1129,8 +1127,9 @@ test("content bridge stops cue recovery and paints unsupported notice on live-st
 
   ctx.onNoCues({ videoId: "liveVid1234", nonce: 5, reason: "live-stream-sq" });
   assert.equal(ctx.captionSession.liveStreamUnsupported, true);
-  assert.equal(paints.length, 1);
-  assert.equal(paints[0].state, "error");
+  assert.equal(paints.length, 0, "must auto-close without painting an error banner over the live video");
+  assert.equal(overlayRemoved, 1, "must remove overlay on live-stream-sq");
+  assert.equal(sidebarRemoved, 1, "must remove transcript sidebar on live-stream-sq");
   assert.equal(recoveryScheduled, 0, "must not schedule cue recovery on live-stream-sq");
 
   // Subsequent recovery / CC enable calls remain blocked for this live video.

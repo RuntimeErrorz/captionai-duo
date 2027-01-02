@@ -97,6 +97,9 @@ const profileStore = {
       model: "gemini-flash",
       apiKey: "gemini-secret",
       extraBody: "{\"reasoning_effort\":\"low\"}",
+      requestItems: 192,
+      rateLimitRpm: 15,
+      maxConcurrency: 3,
       contextPast: 3,
       contextFuture: 4,
       prefetchBatches: 5
@@ -129,9 +132,12 @@ test("configuration backup round-trips settings, profiles, and API keys", () => 
   assert.equal(restored.version, 1);
   assert.equal(restored.settings.enabled, false);
   assert.equal(restored.settings.targetLang, "ja");
-  assert.equal(restored.settings.aiContextPast, 3);
-  assert.equal(restored.settings.aiContextFuture, 4);
-  assert.equal(restored.settings.aiPrefetchBatches, 5);
+  assert.equal(restored.settings.aiRequestItems, 192);
+  assert.equal(restored.settings.aiRateLimitRpm, 15);
+  assert.equal(restored.settings.aiMaxConcurrency, 3);
+  assert.equal("aiContextPast" in restored.settings, false);
+  assert.equal("aiContextFuture" in restored.settings, false);
+  assert.equal("aiPrefetchBatches" in restored.settings, false);
   assert.equal(restored.settings.rowGap, 17);
   assert.equal("aiThinking" in restored.settings, false);
   assert.equal(restored.local.aiApiKeys.deepseek, "deepseek-secret");
@@ -140,6 +146,9 @@ test("configuration backup round-trips settings, profiles, and API keys", () => 
     restored.local.aiConfigProfileStoreV1.profiles[1].targetLang, "ja"
   );
   assert.equal("thinking" in restored.local.aiConfigProfileStoreV1.profiles[0], false);
+  assert.equal("contextPast" in restored.local.aiConfigProfileStoreV1.profiles[1], false);
+  assert.equal("contextFuture" in restored.local.aiConfigProfileStoreV1.profiles[1], false);
+  assert.equal("prefetchBatches" in restored.local.aiConfigProfileStoreV1.profiles[1], false);
   assert.deepEqual(
     plain(restored.local.aiConfigProfileStoreV1.profiles.map((profile) => profile.apiKey)),
     ["deepseek-secret", "gemini-secret"]
@@ -166,9 +175,12 @@ test("restore allow-lists storage fields and emits one newer configuration revis
   await vm.runInContext("restoreConfigBackup(backup)", context);
 
   assert.equal(sync.targetLang, "ja");
-  assert.equal(sync.aiContextPast, 3);
-  assert.equal(sync.aiContextFuture, 4);
-  assert.equal(sync.aiPrefetchBatches, 5);
+  assert.equal(sync.aiRequestItems, 192);
+  assert.equal(sync.aiRateLimitRpm, 15);
+  assert.equal(sync.aiMaxConcurrency, 3);
+  assert.equal("aiContextPast" in sync, false);
+  assert.equal("aiContextFuture" in sync, false);
+  assert.equal("aiPrefetchBatches" in sync, false);
   assert.equal(sync.aiExtraBodyRevision, 13);
   assert.equal(sync.untrusted, undefined);
   assert.equal(sync.unrelatedSyncData, "keep");
@@ -350,7 +362,7 @@ test("popup onImportConfigFile applies profiles and sync settings without deadlo
   assert.equal(sync.aiBaseUrl, "https://generativelanguage.googleapis.com/v1beta/openai");
   assert.equal(sync.aiModel, "gemini-3.5-flash-lite");
   assert.equal(sync.aiRateLimitRpm, 15);
-  assert.equal(sync.aiPrefetchBatches, 1);
+  assert.equal("aiPrefetchBatches" in sync, false);
   assert.equal(sync.origSize, 29);
   assert.equal(sync.transSize, 30);
   assert.equal(local.aiConfigProfileStoreV1.activeId, "p-gemini");

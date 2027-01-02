@@ -3,12 +3,8 @@ import {
   AI_CACHE_CLEAR_REVISION_KEY,
   DEFAULTS,
   FONT_STACKS,
-  inferAiProviderType,
   isSameLanguage,
-  normalizeAiContextCount,
   normalizeAiMaxConcurrency,
-  normalizeAiPrefetchBatches,
-  normalizeAiProviderType,
   normalizeAiRateLimitRpm,
   normalizeAiRequestItems,
   normalizeTargetLang,
@@ -41,7 +37,6 @@ import {
 } from "./overlay.ts";
 import { stopPlayerToggle, syncPlayerToggle } from "./player-toggle.ts";
 import { aiRequestBatch, buildSemanticCommitRegions } from "./semantic.ts";
-import { cancelAiPrefetchRequests } from "./semantic-requests.ts";
 import { captionSession, invalidateCaptionSession, resetCaptionSessionState } from "./session.ts";
 import { loadAiTranslationLedger } from "./translation-ledger.ts";
 import { notifyTranscriptDataChanged, stopTranscriptSidebar } from "./transcript-sidebar.ts";
@@ -188,12 +183,6 @@ export function loadSettings(): Promise<void> {
       const got = (raw || {}) as Partial<ExtensionSettings>;
       Object.assign(settings, DEFAULTS, got);
       settings.targetLang = normalizeTargetLang(settings.targetLang);
-      settings.aiProviderType = normalizeAiProviderType(
-        settings.aiProviderType, inferAiProviderType(settings.aiBaseUrl)
-      );
-      settings.aiContextPast = normalizeAiContextCount(settings.aiContextPast, 1);
-      settings.aiContextFuture = normalizeAiContextCount(settings.aiContextFuture, 1);
-      settings.aiPrefetchBatches = normalizeAiPrefetchBatches(settings.aiPrefetchBatches);
       settings.aiRequestItems = normalizeAiRequestItems(settings.aiRequestItems, DEFAULTS.aiRequestItems);
       settings.aiRateLimitRpm = normalizeAiRateLimitRpm(settings.aiRateLimitRpm, 0);
       settings.aiMaxConcurrency = normalizeAiMaxConcurrency(settings.aiMaxConcurrency, 4);
@@ -204,8 +193,7 @@ export function loadSettings(): Promise<void> {
 }
 
 export const AI_RETRANSLATE_KEYS = new Set([
-  "targetLang", "aiProviderType", "aiBaseUrl", "aiModel", "aiExtraBodyRevision",
-  "aiContextPast", "aiContextFuture"
+  "targetLang", "aiBaseUrl", "aiModel", "aiExtraBodyRevision"
 ]);
 export const LIVE_STYLE_KEYS = new Set([
   "order", "rowGap", "position", "posMode", "posXpct", "posYpct",
@@ -270,7 +258,7 @@ function handleStorageChange(
   if (area === "local") {
     const change = changes && changes[AI_CACHE_CLEAR_REVISION_KEY];
     const activeVideo = String(captionSession.cueVideoId || captionSession.currentVideoId || "");
-    if (change && settings.enabled &&
+    if (change && settings.enabled && !captionSession.liveStreamUnsupported &&
         clearRevisionAppliesToVideo(change.newValue, change.oldValue, activeVideo)) {
       restartAiTranslationSession("cache-cleared", { discardLedger: true });
     }
@@ -302,7 +290,6 @@ function handleStorageChange(
   let needDisplayReflow = false;
   let enabledChanged = false;
   let prefetchChanged = false;
-  let lookaheadShrank = false;
   const settingsRecord = settings as unknown as Record<string, unknown>;
   const defaultsRecord = DEFAULTS as unknown as Record<string, unknown>;
   for (const k of Object.keys(changes)) {
@@ -311,22 +298,6 @@ function handleStorageChange(
       settingsRecord[k] = changes[k].newValue === undefined ? defaultsRecord[k] : changes[k].newValue;
       if (k === "enabled" && oldV !== settingsRecord[k]) enabledChanged = true;
       if (k === "targetLang") settings.targetLang = normalizeTargetLang(settings.targetLang);
-      if (k === "aiProviderType") {
-        settings.aiProviderType = normalizeAiProviderType(
-          settings.aiProviderType, inferAiProviderType(settings.aiBaseUrl)
-        );
-      }
-      if (k === "aiContextPast") {
-        settings.aiContextPast = normalizeAiContextCount(settings.aiContextPast, 1);
-      }
-      if (k === "aiContextFuture") {
-        settings.aiContextFuture = normalizeAiContextCount(settings.aiContextFuture, 1);
-      }
-      if (k === "aiPrefetchBatches") {
-        settings.aiPrefetchBatches = normalizeAiPrefetchBatches(settings.aiPrefetchBatches);
-        prefetchChanged = prefetchChanged || oldV !== settings.aiPrefetchBatches;
-        lookaheadShrank = settings.aiPrefetchBatches < Number(oldV);
-      }
       if (k === "aiRequestItems") {
         settings.aiRequestItems = normalizeAiRequestItems(settings.aiRequestItems, DEFAULTS.aiRequestItems);
         prefetchChanged = prefetchChanged || oldV !== settings.aiRequestItems;
@@ -359,21 +330,22 @@ function handleStorageChange(
   }
   if (needDisplayReflow && typeof scheduleAiDisplayReflow === "function") scheduleAiDisplayReflow(true);
   if (enabledChanged && typeof syncCaptions === "function") syncCaptions();
-  if (needRetranslate && settings.enabled) {
+  if (needRetranslate && settings.enabled && !captionSession.liveStreamUnsupported) {
     restartAiTranslationSession("settings-change");
   } else if (prefetchChanged) {
-    if (lookaheadShrank && typeof cancelAiPrefetchRequests === "function") cancelAiPrefetchRequests();
-    if (settings.enabled && captionSession.activeGroupIdx >= 0) {
+    if (settings.enabled && !captionSession.liveStreamUnsupported && captionSession.activeGroupIdx >= 0) {
       if (typeof aiRequestBatch === "function") aiRequestBatch(captionSession.activeGroupIdx, true, true);
       if (typeof prefetchAiBatches === "function") prefetchAiBatches(captionSession.activeGroupIdx, false);
     }
   }
-  if (!needRetranslate && settings.enabled && settings.autoGlossaryEnabled === true &&
+  if (!needRetranslate && settings.enabled && !captionSession.liveStreamUnsupported &&
+      settings.autoGlossaryEnabled === true &&
       (autoGlossaryChanged || enabledChanged) &&
       typeof maybeScheduleAutoGlossaryDistill === "function") {
     maybeScheduleAutoGlossaryDistill();
   }
-  if (enabledChanged && settings.enabled && captionSession.currentVideoId && !captionSession.cueList) {
+  if (enabledChanged && settings.enabled && captionSession.currentVideoId &&
+      !captionSession.cueList && !captionSession.liveStreamUnsupported) {
     if (typeof sendConfig === "function") sendConfig("enabled");
     if (typeof scheduleCueRecovery === "function") scheduleCueRecovery(INITIAL_CUE_RECOVERY_MS);
   }

@@ -9,7 +9,6 @@ import {
   AI_LEDGER_INDEX_KEY,
   AI_LEDGER_KEY_PREFIX,
   AI_PROMPT_CACHE_VERSION,
-  normalizeAiProviderType,
   parseFiniteNumber,
   utf8ByteLength
 } from "../shared/core.ts";
@@ -117,13 +116,10 @@ export function aiLedgerStorageKey(): string {
   const videoId = String(captionSession.cueVideoId || "");
   const track = String(captionSession.cueTrackSignature || "");
   if (!videoId || !track) return "";
-  const providerType = normalizeAiProviderType(settings.aiProviderType, "openai");
   const parts: unknown[] = [
     track, settings.targetLang, settings.aiBaseUrl, settings.aiModel,
-    settings.aiExtraBodyRevision, settings.aiContextPast, settings.aiContextFuture,
-    AI_PROMPT_CACHE_VERSION
+    settings.aiExtraBodyRevision, AI_PROMPT_CACHE_VERSION
   ];
-  if (providerType !== "openai") parts.push("provider:" + providerType);
   const glossaryFp = String(captionSession.channelGlossaryFingerprint || "");
   if (glossaryFp) parts.push("glossary:" + glossaryFp);
   return AI_LEDGER_KEY_PREFIX + videoId + ":" + aiLedgerHash(parts);

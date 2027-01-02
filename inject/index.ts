@@ -50,6 +50,7 @@ interface InjectGuardWindow extends Window {
   let latestOriginalUrl = "";
   let sessionDonorUrl = "";
   let liveStreamNotified = false;
+  let liveStreamReason = "";
   let videoMetadataFingerprint = "";
   let currentVideoId = videoIdFromLocation();
 
@@ -171,8 +172,45 @@ interface InjectGuardWindow extends Window {
     return false;
   }
 
+  function notifyLiveStream(reason: string, transport: string): void {
+    const normalizedReason = String(reason || "live-stream-player");
+    if (!liveStreamNotified) {
+      liveStreamNotified = true;
+      liveStreamReason = normalizedReason;
+      clearNocuesTimer();
+      postDiagnostic("live-stream-detected", {
+        reason: normalizedReason,
+        transport: String(transport || "player-response")
+      });
+      post("live-stream", {
+        isLive: true,
+        reason: normalizedReason
+      });
+      if (cfg) {
+        post("nocues", {
+          reason: normalizedReason,
+          detail: "live stream captions are not supported"
+        });
+      }
+    }
+  }
+
+  function checkLiveStreamFromPlayer(): boolean {
+    if (!currentVideoId) return false;
+    if (liveStreamNotified) return true;
+    try {
+      const detected = playerSession.detectLiveStream(currentVideoId);
+      if (detected.isLive) {
+        notifyLiveStream(detected.reason || "live-stream-player", "player-response");
+        return true;
+      }
+    } catch (_e) { /* never throw */ }
+    return false;
+  }
+
   function postCaptionTracks(force?: boolean, skipSourceSelection?: boolean): boolean {
     publishVideoMetadata(force);
+    if (checkLiveStreamFromPlayer()) return false;
     let catalog = null;
     try { catalog = trackCatalog.scan(currentVideoId); } catch (_e) {
       return availableCaptionTracks.length > 0;
@@ -266,19 +304,7 @@ interface InjectGuardWindow extends Window {
         checkVideoChange();
         const sqVid = trackTransport.vidOfUrl(url, "");
         if (!currentVideoId || !sqVid || sqVid === currentVideoId) {
-          if (!liveStreamNotified) {
-            liveStreamNotified = true;
-            clearNocuesTimer();
-            postDiagnostic("live-stream-detected", {
-              transport: String((captureMeta && captureMeta.transport) || "observer")
-            });
-            if (cfg) {
-              post("nocues", {
-                reason: "live-stream-sq",
-                detail: "live stream incremental captions are not supported"
-              });
-            }
-          }
+          notifyLiveStream("live-stream-sq", String((captureMeta && captureMeta.transport) || "observer"));
         }
         return false;
       }
@@ -335,6 +361,7 @@ interface InjectGuardWindow extends Window {
         selectedCaptionTrackId = "auto";
         translationCtrl.resetForVideo();
         liveStreamNotified = false;
+        liveStreamReason = "";
         provenance.clearTransport();
         preferredCaptionTrackId = "";
         catalogPreferredCaptionTrackId = "";
@@ -379,6 +406,13 @@ interface InjectGuardWindow extends Window {
       checkVideoChange();
       if (String(d.videoId || "") === currentVideoId &&
           typeof d.nonce === "number" && Number.isInteger(d.nonce) && d.nonce >= 0 && d.nonce === reqNonce) {
+        const alreadyNotifiedLive = liveStreamNotified;
+        if (checkLiveStreamFromPlayer()) {
+          if (alreadyNotifiedLive) {
+            post("live-stream", { isLive: true, reason: liveStreamReason || "live-stream-player" });
+          }
+          return;
+        }
         postCaptionTracks(d.force === true, true);
       }
       return;
@@ -403,7 +437,19 @@ interface InjectGuardWindow extends Window {
       captionTrackId: selectedCaptionTrackId,
       translationTrackId: translationCtrl.getSelectedTrackId()
     });
+    const alreadyNotifiedLive = liveStreamNotified;
     postCaptionTracks(true, true);
+    if (liveStreamNotified) {
+      clearNocuesTimer();
+      if (alreadyNotifiedLive) {
+        post("live-stream", { isLive: true, reason: liveStreamReason || "live-stream-player" });
+        post("nocues", {
+          reason: liveStreamReason || "live-stream-player",
+          detail: "live stream captions are not supported"
+        });
+      }
+      return;
+    }
     const actualSelectionChanged = selectionChanged || selectedCaptionTrackId !== nextTrackId;
     const actualTranslationChanged = translationSelectionChanged ||
       translationCtrl.getSelectedTrackId() !== nextTranslationTrackId;
@@ -427,14 +473,6 @@ interface InjectGuardWindow extends Window {
       }
       return;
     }
-    if (liveStreamNotified) {
-      clearNocuesTimer();
-      post("nocues", {
-        reason: "live-stream-sq",
-        detail: "live stream incremental captions are not supported"
-      });
-      return;
-    }
     sourceCtrl.onConfigSettled(armNocuesTimer);
   }
 
@@ -456,6 +494,11 @@ interface InjectGuardWindow extends Window {
           if (typeof incomingPort.start === "function") incomingPort.start();
           bridgePort = incomingPort;
           post("bridge-port-ack", {});
+          checkVideoChange();
+          const alreadyNotifiedLive = liveStreamNotified;
+          if (checkLiveStreamFromPlayer() && alreadyNotifiedLive) {
+            post("live-stream", { isLive: true, reason: liveStreamReason || "live-stream-player" });
+          }
         }
         return;
       }

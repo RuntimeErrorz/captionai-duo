@@ -3,7 +3,7 @@
 import {
   compactAiPromptContextRows,
   compactAiPromptCueRows,
-  preparePromptContexts
+  prepareAdaptivePromptContexts
 } from "../shared/core.ts";
 import {
   aiJsonlObjects,
@@ -24,7 +24,7 @@ import type {
   TranslationItem
 } from "../shared/types.ts";
 import { MAX_PROMPT_SOURCE_CHARS, appendDebug } from "./state.ts";
-import type { AiRuntimeConfig, CleanBatchItem } from "./types.ts";
+import type { CleanBatchItem } from "./types.ts";
 import type { AiCompletionTrace } from "./http.ts";
 import type { StreamControlSignal } from "./sse.ts";
 
@@ -102,8 +102,8 @@ export function prepareAiPromptPayload(
   items: CleanBatchItem[],
   contextBefore: PromptContextEntry[],
   contextAfter: PromptContextEntry[],
-  config: AiRuntimeConfig,
-  includeCueId: boolean
+  includeCueId: boolean,
+  hasTrailingRunway = false
 ) {
   const current = items.map((item) => ({
     id: item.id,
@@ -115,9 +115,11 @@ export function prepareAiPromptPayload(
     hardAfter: !!item.hardAfter,
     text: item.text
   }));
-  const preparedContext = preparePromptContexts(
-    contextBefore, contextAfter, config.contextPast, config.contextFuture,
-    current, MAX_PROMPT_SOURCE_CHARS
+  const preparedContext = prepareAdaptivePromptContexts(
+    contextBefore, contextAfter, current, {
+      hasTrailingRunway,
+      maxSourceChars: MAX_PROMPT_SOURCE_CHARS
+    }
   );
   const past = preparedContext.past;
   const future = preparedContext.future;

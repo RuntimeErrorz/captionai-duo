@@ -206,14 +206,27 @@ export function aiBatchEntry(gIdx: number) {
   };
 }
 
+const AI_CONTEXT_ENTRY_MAX_CHARS = 4000;
+
 export function aiCueContextEntry(cueIdx: number, temporal: "past" | "future") {
   const cue = captionSession.cueList && captionSession.cueList[cueIdx];
-  if (!cue) return null;
+  const text = String((cue && cue.text) || "").trim().slice(0, AI_CONTEXT_ENTRY_MAX_CHARS).trim();
+  if (!text) return null;
   return {
     id: `c${cueIdx}`,
-    text: cue.text,
+    text,
     temporal: temporal === "future" ? "future" as const : "past" as const
   };
+}
+
+function cueEndsOnHardPause(cueIdx: number): boolean {
+  const groups = captionSession.sentGroups || [];
+  const mapped = captionSession.cueToGroups && captionSession.cueToGroups[cueIdx];
+  if (Array.isArray(mapped) && mapped.length) {
+    const last = groups[mapped[mapped.length - 1]];
+    return !!(last && last.hardAfter);
+  }
+  return false;
 }
 
 export function aiContextsForRange(requestStart: number, requestEnd: number) {
@@ -221,17 +234,70 @@ export function aiContextsForRange(requestStart: number, requestEnd: number) {
   const startCue = Math.max(0, Number(groups[requestStart] && groups[requestStart].startIdx) || 0);
   const endCue = Math.max(startCue, Number(groups[requestEnd] && groups[requestEnd].endIdx) || startCue);
   const contextBefore = [];
-  for (let i = Math.max(0, startCue - AI_CONTEXT_GROUPS); i < startCue; i++) {
-    const entry = aiCueContextEntry(i, "past");
-    if (entry) contextBefore.push(entry);
+  const blockedBefore = requestStart > 0 && !!(groups[requestStart - 1] && groups[requestStart - 1].hardAfter);
+  if (!blockedBefore) {
+    let intraCueBlocked = false;
+    let intraCueBeforeText = "";
+    if (requestStart > 0 && Number(groups[requestStart - 1] && groups[requestStart - 1].startIdx) === startCue) {
+      const parts: string[] = [];
+      for (let k = requestStart - 1; k >= 0; k--) {
+        if (Number(groups[k] && groups[k].startIdx) !== startCue) break;
+        if (k < requestStart - 1 && groups[k] && groups[k].hardAfter) {
+          intraCueBlocked = true;
+          break;
+        }
+        const text = String((groups[k] && groups[k].text) || "").trim();
+        if (text) parts.unshift(text);
+      }
+      intraCueBeforeText = parts.join(" ").trim().slice(0, AI_CONTEXT_ENTRY_MAX_CHARS).trim();
+    }
+    const maxPriorCues = Math.max(0, AI_CONTEXT_GROUPS - (intraCueBeforeText ? 1 : 0));
+    if (!intraCueBlocked && maxPriorCues > 0) {
+      for (let i = startCue - 1; i >= Math.max(0, startCue - maxPriorCues); i--) {
+        if (cueEndsOnHardPause(i)) break;
+        const entry = aiCueContextEntry(i, "past");
+        if (entry) contextBefore.unshift(entry);
+      }
+    }
+    if (intraCueBeforeText) {
+      contextBefore.push({ id: `c${startCue}p`, text: intraCueBeforeText, temporal: "past" as const });
+    }
   }
   const contextAfter = [];
-  const cueLen = captionSession.cueList ? captionSession.cueList.length : 0;
-  for (let i = endCue + 1; i <= Math.min(cueLen - 1, endCue + AI_CONTEXT_GROUPS); i++) {
-    const entry = aiCueContextEntry(i, "future");
-    if (entry) contextAfter.push(entry);
+  const blockedAfter = !!(groups[requestEnd] && groups[requestEnd].hardAfter);
+  if (!blockedAfter) {
+    let intraCueBlocked = false;
+    if (requestEnd + 1 < groups.length &&
+        Number(groups[requestEnd + 1] && groups[requestEnd + 1].startIdx) === endCue) {
+      const parts: string[] = [];
+      for (let k = requestEnd + 1; k < groups.length; k++) {
+        if (Number(groups[k] && groups[k].startIdx) !== endCue) break;
+        const text = String((groups[k] && groups[k].text) || "").trim();
+        if (text) parts.push(text);
+        if (groups[k] && groups[k].hardAfter) {
+          intraCueBlocked = true;
+          break;
+        }
+      }
+      const intraCueAfterText = parts.join(" ").trim().slice(0, AI_CONTEXT_ENTRY_MAX_CHARS).trim();
+      if (intraCueAfterText) {
+        contextAfter.push({ id: `c${endCue}n`, text: intraCueAfterText, temporal: "future" as const });
+      }
+    }
+    const maxNextCues = Math.max(0, AI_CONTEXT_GROUPS - contextAfter.length);
+    if (!intraCueBlocked && maxNextCues > 0) {
+      const cueLen = captionSession.cueList ? captionSession.cueList.length : 0;
+      for (let i = endCue + 1; i <= Math.min(cueLen - 1, endCue + maxNextCues); i++) {
+        const entry = aiCueContextEntry(i, "future");
+        if (entry) contextAfter.push(entry);
+        if (cueEndsOnHardPause(i)) break;
+      }
+    }
   }
-  return { contextBefore, contextAfter };
+  return {
+    contextBefore: contextBefore.slice(-AI_CONTEXT_GROUPS),
+    contextAfter: contextAfter.slice(0, AI_CONTEXT_GROUPS)
+  };
 }
 
 export function semanticCommitState(regionIndex: number): CommitLaneState | null {

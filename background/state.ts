@@ -12,9 +12,8 @@ import {
   compactAiPromptContextRows,
   compactAiPromptCueRows,
   normalizeAiMaxConcurrency,
-  normalizeAiProviderType,
   parseFiniteNumber,
-  preparePromptContexts,
+  prepareAdaptivePromptContexts,
   utf8ByteLength
 } from "../shared/core.ts";
 import { aiConcurrencyStatus } from "../shared/commit-state.ts";
@@ -37,7 +36,6 @@ import type {
   AiControllerEntry,
   AiExtendedError,
   AiRuntimeConfig,
-  AiTokenUsageMeta,
   CleanBatchItem,
   DebugLogEntry,
   InflightBatchEntry
@@ -52,11 +50,9 @@ export {
   rememberDebugSecrets
 } from "./diagnostics-store.ts";
 export {
-  aiTokenScopeKey,
   currentAiTokenUsage,
   recordAiTokenUsage,
-  resetAiTokenUsage,
-  setAiTokenPricing
+  resetAiTokenUsage
 } from "./token-usage.ts";
 export type { StoredAiTokenUsage } from "./token-usage.ts";
 export { utf8ByteLength };
@@ -65,7 +61,6 @@ export type {
   AiControllerEntry,
   AiExtendedError,
   AiRuntimeConfig,
-  AiTokenUsageMeta,
   CleanBatchItem,
   DebugLogEntry,
   InflightBatchEntry
@@ -174,21 +169,22 @@ export function aiResponseCacheId(
   promptContext?: {
     videoMetadata?: VideoMetadata | null;
     channelGlossary?: ChannelGlossaryEntry[] | null;
+    hasTrailingRunway?: boolean;
   } | null
 ): string {
   const currentItems = Array.isArray(items) ? items.filter(Boolean) : [];
-  const preparedContext = preparePromptContexts(
-    contextBefore, contextAfter, config.contextPast, config.contextFuture,
-    currentItems, MAX_PROMPT_SOURCE_CHARS
+  const preparedContext = prepareAdaptivePromptContexts(
+    contextBefore, contextAfter, currentItems, {
+      hasTrailingRunway: !!(promptContext && promptContext.hasTrailingRunway),
+      maxSourceChars: MAX_PROMPT_SOURCE_CHARS
+    }
   );
   const metadataPrompt = promptContext && promptContext.videoMetadata
     ? compressVideoMetadataForPrompt(promptContext.videoMetadata) : "";
   const glossaryFp = promptContext && promptContext.channelGlossary
     ? channelGlossaryFingerprint(promptContext.channelGlossary) : "";
-  const providerType = normalizeAiProviderType(config.providerType, "openai");
   const canonical = JSON.stringify({
     version: AI_PROMPT_CACHE_VERSION,
-    ...(providerType !== "openai" ? { providerType } : {}),
     endpoint: String(config.endpoint || ""),
     endpointKind: String(config.endpointKind || ""),
     model: String(config.model || ""),

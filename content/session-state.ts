@@ -87,6 +87,7 @@ export function createCaptionSessionState(initialVideoId?: string): CaptionSessi
     cueRecoveryTimer: null,
     cueRecoveryDeferred: false,
     liveStreamUnsupported: false,
+    translateToEnd: false,
     captionEnableTimer: null,
     forceReloadTimers: [],
     forceReloadInProgress: false,

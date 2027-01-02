@@ -1,5 +1,5 @@
 // Background service-worker TypeScript interfaces.
-import type { AiProviderType, TranslationItem, TranslationListResult } from "../shared/types.ts";
+import type { TranslationItem, TranslationListResult } from "../shared/types.ts";
 
 export interface AiExtendedError extends Error {
   errorCode?: string;
@@ -54,7 +54,6 @@ export interface InflightBatchEntry {
 }
 
 export interface AiRuntimeConfig {
-  providerType?: AiProviderType;
   endpointKind: string;
   baseUrl: string;
   endpoint: string;
@@ -62,15 +61,6 @@ export interface AiRuntimeConfig {
   extraBody: Record<string, unknown>;
   extraBodyCanonical: string;
   rateLimitRpm: number;
-  contextPast: number;
-  contextFuture: number;
-}
-
-export interface AiTokenUsageMeta {
-  providerType?: AiProviderType;
-  baseUrl?: string;
-  model?: string;
-  requestClass?: string;
 }
 
 export interface CleanBatchItem {

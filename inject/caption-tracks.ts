@@ -239,11 +239,48 @@ function sameAudioLanguage(left: unknown, right: unknown): boolean {
   return !!a[0] && a[0] === b[0];
 }
 
+function rawAudioTrackId(audio: Record<string, unknown> | null): string {
+  if (!audio) return "";
+  if (typeof audio.audioTrackId === "string" && audio.audioTrackId) return audio.audioTrackId;
+  if (typeof audio.id === "string" && audio.id) return audio.id;
+  return "";
+}
+
+function audioTrackLanguage(audio: Record<string, unknown> | null): string {
+  if (!audio) return "";
+  const rawId = rawAudioTrackId(audio);
+  const idLang = rawId ? rawId.split(".")[0] : "";
+  return languageCode(audio.languageCode || audio.language || idLang);
+}
+
+function isOriginalAudioStream(audio: Record<string, unknown> | null): boolean {
+  if (!audio || audio.isAutoDubbed === true) return false;
+  return /\.4$/.test(rawAudioTrackId(audio));
+}
+
+function isDubbedAudioStream(audio: Record<string, unknown> | null): boolean {
+  if (!audio) return false;
+  if (audio.isAutoDubbed === true) return true;
+  return /\.10$/.test(rawAudioTrackId(audio));
+}
+
 function originalAudioTrack(response: Record<string, unknown> | null): Record<string, unknown> | null {
   const renderer = captionTrackRenderer(response);
   const audioTracks = Array.isArray(renderer && renderer.audioTracks)
     ? (renderer!.audioTracks as Record<string, unknown>[]) : [];
   if (!audioTracks.length) return null;
+  const originalStream = audioTracks.find((a) => isOriginalAudioStream(a));
+  if (originalStream) return originalStream;
+  const offNonDubbed = audioTracks.find((a) => a && !isDubbedAudioStream(a) &&
+    a.captionsInitialState === "CAPTIONS_INITIAL_STATE_OFF_RECOMMENDED"
+  );
+  if (offNonDubbed) return offNonDubbed;
+  const defaultNonDubbed = audioTracks.find((a) => a && !isDubbedAudioStream(a) &&
+    (a.isDefault === true || a.audioIsDefault === true || a.visibility === "DEFAULT")
+  );
+  if (defaultNonDubbed) return defaultNonDubbed;
+  const primaryStream = audioTracks.find((a) => a && !isDubbedAudioStream(a) && !!rawAudioTrackId(a));
+  if (primaryStream) return primaryStream;
   const offRecommended = audioTracks.find((a) => a &&
     a.captionsInitialState === "CAPTIONS_INITIAL_STATE_OFF_RECOMMENDED"
   );
@@ -252,10 +289,6 @@ function originalAudioTrack(response: Record<string, unknown> | null): Record<st
     (a.isDefault === true || a.audioIsDefault === true || a.visibility === "DEFAULT")
   );
   if (explicitDefault) return explicitDefault;
-  const primaryStream = audioTracks.find((a) => a &&
-    typeof a.audioTrackId === "string" && !a.audioTrackId.endsWith(".10")
-  );
-  if (primaryStream) return primaryStream;
   return audioTracks[0] || null;
 }
 
@@ -271,27 +304,45 @@ function audioLanguageCandidates(response: Record<string, unknown> | null): stri
   add(details && (details.defaultAudioLanguage || details.audioLanguage));
   add(microPlayer && (microPlayer.defaultAudioLanguage || microPlayer.audioLanguage));
   const origAudio = originalAudioTrack(response);
-  if (origAudio) {
-    const rawId = typeof origAudio.audioTrackId === "string" ? origAudio.audioTrackId.split(".")[0] : "";
-    add(origAudio.languageCode || origAudio.language || rawId);
+  if (origAudio && !isDubbedAudioStream(origAudio)) {
+    add(audioTrackLanguage(origAudio));
   }
   const renderer = captionTrackRenderer(response);
   const audioTracks = Array.isArray(renderer && renderer.audioTracks)
     ? (renderer!.audioTracks as Record<string, unknown>[]) : [];
   for (const audio of audioTracks) {
-    if (!audio || typeof audio !== "object") continue;
-    const rawId = typeof audio.audioTrackId === "string"
-      ? audio.audioTrackId.split(".")[0]
-      : (typeof audio.id === "string" ? audio.id.split(".")[0] : "");
-    add(audio.languageCode || audio.language || rawId);
+    if (isOriginalAudioStream(audio)) add(audioTrackLanguage(audio));
   }
   const streaming = asObject(response && response.streamingData);
+  const adaptiveAudios: Record<string, unknown>[] = [];
   for (const format of Array.isArray(streaming && streaming.adaptiveFormats)
     ? (streaming!.adaptiveFormats as Record<string, unknown>[]) : []) {
     const audio = asObject(format && format.audioTrack);
-    if (!audio) continue;
-    const rawId = typeof audio.id === "string" ? audio.id.split(".")[0] : "";
-    add(audio.languageCode || audio.language || rawId);
+    if (audio) adaptiveAudios.push(audio);
+  }
+  // Prefer YouTube's original (.4) and non-dubbed default audio tracks; never
+  // let AI-dubbed (.10 / isAutoDubbed) formats override the video's language.
+  for (const audio of adaptiveAudios) {
+    if (isOriginalAudioStream(audio)) add(audioTrackLanguage(audio));
+  }
+  for (const audio of adaptiveAudios) {
+    if (!isDubbedAudioStream(audio) && (audio.audioIsDefault === true || audio.isDefault === true)) {
+      add(audioTrackLanguage(audio));
+    }
+  }
+  const nonDubbedLangs = new Set<string>();
+  for (const audio of audioTracks) {
+    if (!audio || typeof audio !== "object" || isDubbedAudioStream(audio)) continue;
+    const lang = audioTrackLanguage(audio);
+    if (lang) nonDubbedLangs.add(lang);
+  }
+  for (const audio of adaptiveAudios) {
+    if (isDubbedAudioStream(audio)) continue;
+    const lang = audioTrackLanguage(audio);
+    if (lang) nonDubbedLangs.add(lang);
+  }
+  if (nonDubbedLangs.size === 1) {
+    for (const lang of nonDubbedLangs) add(lang);
   }
   return out;
 }
@@ -333,25 +384,52 @@ function preferredRawTrackIndex(
     if (primary >= 0) return primary;
   }
 
-  // 3. Original audio track's assigned default caption (for multi-audio / AI-dubbed videos)
+  // 3. Single spoken ASR language: when a video has no explicit audio-language
+  // metadata, a single ASR track identifies the video's spoken language even if
+  // many translated manual subtitle tracks are listed alphabetically first.
+  const asrTracks = rawTracks.filter((track) => track && track.kind === "asr" && languageCode(track.languageCode));
+  const asrPrimaryLangs = new Set(
+    asrTracks.map((track) => languageCode(track.languageCode).toLowerCase().split("-")[0]).filter(Boolean)
+  );
+  if (asrPrimaryLangs.size === 1) {
+    const spokenLang = languageCode(asrTracks[0].languageCode);
+    const exactLang = spokenLang.toLowerCase();
+    const manualExact = rawTracks.findIndex((track) => track &&
+      languageCode(track.languageCode).toLowerCase() === exactLang && track.kind !== "asr");
+    if (manualExact >= 0) return manualExact;
+    const manualPrimary = rawTracks.findIndex((track) => track &&
+      sameAudioLanguage(track.languageCode, spokenLang) && track.kind !== "asr");
+    if (manualPrimary >= 0) return manualPrimary;
+    const asrIndex = rawTracks.indexOf(asrTracks[0]);
+    if (asrIndex >= 0) return asrIndex;
+  }
+
+  const audioAssignedTrackIndex = (audio: Record<string, unknown> | null): number => {
+    if (!audio) return NaN;
+    if (audio.defaultCaptionTrackIndex != null) return parseTrackIndex(audio.defaultCaptionTrackIndex);
+    // captionTrackIndices lists all available tracks (often alphabetically);
+    // only treat it as authoritative when it points to a single track.
+    if (Array.isArray(audio.captionTrackIndices) && audio.captionTrackIndices.length === 1) {
+      return parseTrackIndex(audio.captionTrackIndices[0]);
+    }
+    return NaN;
+  };
+
+  // 4. Original audio track's assigned default caption (for multi-audio / AI-dubbed videos)
   const origAudio = originalAudioTrack(response);
   if (origAudio) {
-    const origIndex = parseTrackIndex(origAudio.defaultCaptionTrackIndex != null
-      ? origAudio.defaultCaptionTrackIndex
-      : (Array.isArray(origAudio.captionTrackIndices) ? origAudio.captionTrackIndices[0] : null));
+    const origIndex = audioAssignedTrackIndex(origAudio);
     if (Number.isInteger(origIndex) && origIndex >= 0 && origIndex < allTracks.length) {
       const filteredIndex = rawTracks.indexOf(allTracks[origIndex]);
       if (filteredIndex >= 0) return filteredIndex;
     }
   }
 
-  // 4. Default audio track's caption track indices across any audio track
+  // 5. Default audio track's caption track indices across any non-dubbed audio track
   for (const audio of Array.isArray(renderer && renderer.audioTracks)
     ? (renderer!.audioTracks as Record<string, unknown>[]) : []) {
-    if (!audio || typeof audio !== "object") continue;
-    const index = parseTrackIndex(audio.defaultCaptionTrackIndex != null
-      ? audio.defaultCaptionTrackIndex
-      : (Array.isArray(audio.captionTrackIndices) ? audio.captionTrackIndices[0] : null));
+    if (!audio || typeof audio !== "object" || isDubbedAudioStream(audio)) continue;
+    const index = audioAssignedTrackIndex(audio);
     if (Number.isInteger(index) && index >= 0 && index < allTracks.length) {
       const filteredIndex = rawTracks.indexOf(allTracks[index]);
       if (filteredIndex >= 0) return filteredIndex;

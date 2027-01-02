@@ -26,9 +26,9 @@ const locales = Object.fromEntries(localeNames.map((name) =>
 
 test("defaults keep both caption lines visually identical and target DeepSeek", () => {
   const d = shared.DEFAULTS;
-  assert.equal(d.aiContextPast, 1);
-  assert.equal(d.aiContextFuture, 1);
-  assert.equal(d.aiPrefetchBatches, 5);
+  assert.equal("aiContextPast" in d, false);
+  assert.equal("aiContextFuture" in d, false);
+  assert.equal("aiPrefetchBatches" in d, false);
   assert.equal(d.aiBaseUrl, "https://api.deepseek.com");
   assert.equal(d.aiModel, "deepseek-v4-flash");
   assert.equal(d.aiExtraBodyRevision, 0);
@@ -120,18 +120,20 @@ test("chat completion bodies adapt to provider, thinking mode and JSONL", () => 
 });
 
 test("numeric AI settings round and clamp", () => {
-  assert.equal(shared.normalizeAiPrefetchBatches(2.6), 3);
   assert.equal(shared.normalizeAiRequestItems(96.4), 96);
   assert.equal(shared.normalizeAiRequestItems("invalid", 128), 128);
-  assert.equal(shared.normalizeAiContextCount(12.6, 5), 13);
+  assert.equal(shared.normalizeAiRateLimitRpm(15.6), 16);
+  assert.equal(shared.normalizeAiMaxConcurrency(3.6), 4);
 });
 
 test("popup number inputs advertise exactly the range their normalizer enforces", () => {
+  for (const retired of ["aiContextPast", "aiContextFuture", "aiPrefetchBatches"]) {
+    assert.equal(popupHtml.includes(`id="${retired}"`), false, `popup should not expose retired #${retired}`);
+  }
   const normalizers = {
-    aiContextPast: (value) => shared.normalizeAiContextCount(value, 1),
-    aiContextFuture: (value) => shared.normalizeAiContextCount(value, 1),
-    aiPrefetchBatches: (value) => shared.normalizeAiPrefetchBatches(value),
-    aiRequestItems: (value) => shared.normalizeAiRequestItems(value, 96)
+    aiRequestItems: (value) => shared.normalizeAiRequestItems(value, 96),
+    aiRateLimitRpm: (value) => shared.normalizeAiRateLimitRpm(value, 0),
+    aiMaxConcurrency: (value) => shared.normalizeAiMaxConcurrency(value, 4)
   };
   for (const [id, normalize] of Object.entries(normalizers)) {
     const input = popupHtml.match(new RegExp(`<input id="${id}"[^>]*>`));

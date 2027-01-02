@@ -2,6 +2,7 @@
 
 export interface YouTubePlayerElement extends HTMLElement {
   getPlayerResponse?: () => unknown;
+  getVideoData?: () => unknown;
   setOption?: (module: string, option: string, value: unknown) => void;
 }
 

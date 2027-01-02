@@ -14,10 +14,7 @@ function profileContext(localSeed = {}) {
       targetLang: "zh-CN",
       aiBaseUrl: "https://api.deepseek.com",
       aiModel: "deepseek-v4-flash",
-      aiExtraBodyRevision: 4,
-      aiContextPast: 1,
-      aiContextFuture: 1,
-      aiPrefetchBatches: 2
+      aiExtraBodyRevision: 4
     },
     chrome: {
       storage: {
@@ -62,9 +59,9 @@ test("configuration profiles normalize every model setting", () => {
   assert.equal("thinking" in profile, false);
   assert.equal(profile.apiKey, "gemini-secret");
   assert.equal(profile.extraBody, '{"reasoning_effort":"low"}');
-  assert.equal(profile.contextPast, 3);
-  assert.equal(profile.contextFuture, 4);
-  assert.equal(profile.prefetchBatches, 5);
+  assert.equal("contextPast" in profile, false);
+  assert.equal("contextFuture" in profile, false);
+  assert.equal("prefetchBatches" in profile, false);
 });
 
 test("switching a profile materializes secrets locally and emits one unified revision", async () => {
@@ -80,9 +77,9 @@ test("switching a profile materializes secrets locally and emits one unified rev
     model: "gemini-3.1-flash-lite-preview",
     apiKey: "gemini-secret",
     extraBody: '{"reasoning_effort":"low"}',
-    contextPast: 3,
-    contextFuture: 4,
-    prefetchBatches: 5
+    requestItems: 160,
+    rateLimitRpm: 15,
+    maxConcurrency: 2
   };
   await vm.runInContext("materializeAiConfigProfile(profile, true)", context);
 
@@ -94,14 +91,14 @@ test("switching a profile materializes secrets locally and emits one unified rev
   assert.equal(local.aiExtraBodyProfiles[requestScope], '{"reasoning_effort":"low"}');
   assert.equal(syncWrites.length, 1);
   assert.deepEqual(Object.keys(syncWrites[0]).sort(), [
-    "aiBaseUrl", "aiContextFuture", "aiContextPast", "aiExtraBodyRevision", "aiMaxConcurrency",
-    "aiModel", "aiPrefetchBatches", "aiProviderType", "aiRateLimitRpm", "aiRequestItems", "targetLang"
+    "aiBaseUrl", "aiExtraBodyRevision", "aiMaxConcurrency",
+    "aiModel", "aiRateLimitRpm", "aiRequestItems", "targetLang"
   ]);
   assert.equal(syncWrites[0].aiExtraBodyRevision, 5);
   assert.equal(syncWrites[0].targetLang, "ko");
-  assert.equal(syncWrites[0].aiContextPast, 3);
-  assert.equal(syncWrites[0].aiContextFuture, 4);
-  assert.equal(syncWrites[0].aiPrefetchBatches, 5);
+  assert.equal(syncWrites[0].aiRequestItems, 160);
+  assert.equal(syncWrites[0].aiRateLimitRpm, 15);
+  assert.equal(syncWrites[0].aiMaxConcurrency, 2);
   assert.equal(JSON.stringify(syncWrites[0]).includes("gemini-secret"), false);
 });
 
@@ -146,10 +143,7 @@ test("profile renaming edits and persists the active profile inline", async () =
       baseUrl: "https://api.deepseek.com",
       model: "deepseek-v4-flash",
       apiKey: "",
-      extraBody: "{}",
-      contextPast: 1,
-      contextFuture: 1,
-      prefetchBatches: 1
+      extraBody: "{}"
     }]
   }; aiConfigProfileReady = true`, context);
 

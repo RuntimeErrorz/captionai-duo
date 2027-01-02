@@ -118,6 +118,7 @@ export function resetCaptionSessionState(
   captionSession.semanticVisibleErrors.clear();
   if (captionSession.semanticRegionAheadCache) captionSession.semanticRegionAheadCache.clear();
   captionSession.lastHotPrefetchAt = 0;
+  captionSession.translateToEnd = false;
   if (typeof resetSemanticCommitTimeline === "function") resetSemanticCommitTimeline();
   if (captionSession.captionEnableTimer) {
     clearTimeout(captionSession.captionEnableTimer);

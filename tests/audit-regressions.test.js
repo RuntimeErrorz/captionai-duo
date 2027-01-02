@@ -27,8 +27,6 @@ test("preparePromptContexts with pastCount 0 returns no past entries", () => {
 
 test("numeric normalizers and token usage reject null, blank string, and booleans", () => {
   for (const bad of [null, "", "   ", true, false, undefined]) {
-    assert.equal(shared.normalizeAiContextCount(bad, 3), 3);
-    assert.equal(shared.normalizeAiPrefetchBatches(bad), shared.DEFAULTS.aiPrefetchBatches);
     assert.equal(shared.normalizeAiRequestItems(bad, 128), 128);
     assert.equal(shared.normalizeAiRateLimitRpm(bad, 15), 15);
     assert.equal(shared.normalizeAiMaxConcurrency(bad, 4), 4);
@@ -734,7 +732,6 @@ test("popup aiBaseUrl rejects invalid URLs without writing to sync or wiping pro
     aiBaseUrl: baseInput, aiModel: modelInput, aiStatus: statusEl,
     aiGrantPermission: dummyEl(), targetLang: dummyEl(), aiApiKey: dummyEl(),
     toggleApiKey: dummyEl(), clearApiKey: dummyEl(), aiExtraBody: dummyEl(),
-    aiContextPast: dummyEl(), aiContextFuture: dummyEl(), aiPrefetchBatches: dummyEl(),
     aiRequestItems: dummyEl(), aiRateLimitRpm: dummyEl(), aiMaxConcurrency: dummyEl()
   };
   const context = {

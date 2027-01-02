@@ -43,103 +43,10 @@ function makeMockResponse(chunks, contentType = "text/event-stream") {
 }
 
 // =========================================================================
-// Feature #5: Native Multi-Provider Adapters & Provider-Aware SSE Parsing
+// Feature #5: OpenAI-Compatible SSE Parsing & Inline Error Rejection
 // =========================================================================
 
-test("multi-provider adapters build native endpoints, headers, and request bodies for all 4 protocols", () => {
-  const shared = loadShared();
-  const context = vm.createContext({
-    YTDS_SHARED: shared,
-    URL,
-    Date,
-    Math
-  });
-  loadTsModulesInVm(context, ["background/provider-adapters.ts"]);
-
-  const messages = [
-    { role: "system", content: "Translate captions to zh-CN as JSONL." },
-    { role: "user", content: '{"id":0,"text":"Hello world."}' }
-  ];
-
-  // 1) OpenAI Chat Completions
-  const openaiUrl = context.resolveProviderEndpointUrl(
-    "https://api.deepseek.com", "openai", "deepseek-chat", true
-  );
-  const openaiReq = context.buildProviderRequest({
-    providerType: "openai",
-    baseUrl: "https://api.deepseek.com",
-    model: "deepseek-chat",
-    extraBody: { temperature: 0.2 }
-  }, "sk-openai-test", messages, 2048, 0.2);
-  const openaiBody = JSON.parse(openaiReq.body);
-  assert.equal(openaiUrl, "https://api.deepseek.com/chat/completions");
-  assert.equal(openaiReq.headers.Authorization, "Bearer sk-openai-test");
-  assert.equal(openaiBody.stream, true);
-  assert.deepEqual(openaiBody.stream_options, { include_usage: true });
-  assert.equal(openaiBody.max_tokens, 2048);
-
-  // 2) Anthropic Messages with ephemeral prompt caching
-  const claudeUrl = context.resolveProviderEndpointUrl(
-    "https://api.anthropic.com", "anthropic", "claude-haiku-4-5", true
-  );
-  const claudeReq = context.buildProviderRequest({
-    providerType: "anthropic",
-    baseUrl: "https://api.anthropic.com",
-    model: "claude-haiku-4-5",
-    extraBody: {}
-  }, "sk-ant-test", messages, 2048, 0.2);
-  const claudeBody = JSON.parse(claudeReq.body);
-  assert.equal(claudeUrl, "https://api.anthropic.com/v1/messages");
-  assert.equal(claudeReq.headers["x-api-key"], "sk-ant-test");
-  assert.equal(claudeReq.headers["anthropic-version"], "2023-06-01");
-  assert.equal(claudeReq.headers["anthropic-dangerous-direct-browser-access"], "true");
-  assert.equal(claudeReq.headers.Authorization, undefined);
-  assert.equal(claudeBody.stream, true);
-  assert.equal(claudeBody.system[0].cache_control.type, "ephemeral");
-  assert.equal(claudeBody.messages.length, 1);
-  assert.equal(claudeBody.messages[0].role, "user");
-
-  // 3) Google Gemini Native
-  const geminiUrl = context.resolveProviderEndpointUrl(
-    "https://generativelanguage.googleapis.com", "gemini", "gemini-2.5-flash", true
-  );
-  const geminiReq = context.buildProviderRequest({
-    providerType: "gemini",
-    baseUrl: "https://generativelanguage.googleapis.com",
-    model: "gemini-2.5-flash",
-    extraBody: {}
-  }, "AIza-test-key", messages, 2048, 0.2);
-  const geminiBody = JSON.parse(geminiReq.body);
-  assert.equal(
-    geminiUrl,
-    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
-  );
-  assert.equal(geminiReq.headers["x-goog-api-key"], "AIza-test-key");
-  assert.equal(geminiReq.headers.Authorization, undefined);
-  assert.equal(geminiBody.systemInstruction.parts[0].text, messages[0].content);
-  assert.equal(geminiBody.contents[0].role, "user");
-  assert.equal(geminiBody.generationConfig.maxOutputTokens, 2048);
-
-  // 4) OpenAI Responses API
-  const respUrl = context.resolveProviderEndpointUrl(
-    "https://api.openai.com/v1", "openai-responses", "gpt-4.1-mini", true
-  );
-  const respReq = context.buildProviderRequest({
-    providerType: "openai-responses",
-    baseUrl: "https://api.openai.com/v1",
-    model: "gpt-4.1-mini",
-    extraBody: {}
-  }, "sk-resp-test", messages, 2048, 0.2);
-  const respBody = JSON.parse(respReq.body);
-  assert.equal(respUrl, "https://api.openai.com/v1/responses");
-  assert.equal(respReq.headers.Authorization, "Bearer sk-resp-test");
-  assert.equal(respBody.instructions, messages[0].content);
-  assert.equal(respBody.input[0].role, "user");
-  assert.equal(respBody.max_output_tokens, 2048);
-  assert.equal(respBody.stream, true);
-});
-
-test("provider-aware SSE parser handles Anthropic, Gemini, OpenAI Responses streams and rejects inline 200 OK SSE errors", async () => {
+test("SSE parser extracts deltas, usage, finish_reason and rejects inline 200 OK SSE errors", async () => {
   const shared = loadShared();
   const context = vm.createContext({
     YTDS_SHARED: shared,
@@ -150,140 +57,30 @@ test("provider-aware SSE parser handles Anthropic, Gemini, OpenAI Responses stre
     Math,
     AbortController
   });
-  loadTsModulesInVm(context, ["background/provider-adapters.ts", "background/sse.ts"]);
+  loadTsModulesInVm(context, ["background/sse.ts"]);
   const noop = () => {};
 
-  // Anthropic SSE stream with prompt cache read + creation tokens
-  const anthropicStream = makeMockResponse([
-    'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":80,"cache_creation_input_tokens":20}}}\n\n',
-    'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"[[0,0,\\"你好\\"]]"}}\n\n',
-    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}\n\n'
+  const okStream = makeMockResponse([
+    'data: {"choices":[{"delta":{"content":"[[0,0,"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"\\"世界\\"]]"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":15,"total_tokens":135,"prompt_cache_hit_tokens":60}}\n\n',
+    'data: [DONE]\n\n'
   ]);
-  const anthRes = await context.readSseResponse(anthropicStream, 5, Date.now(), null, noop, "anthropic");
-  assert.equal(anthRes.text, '[[0,0,"你好"]]');
-  assert.equal(anthRes.finishReason, "end_turn");
-  const anthUsage = shared.normalizeAiTokenUsage(anthRes.usage);
-  assert.equal(anthUsage.cacheHitTokens, 80);
-  assert.equal(anthUsage.completionTokens, 12);
-
-  // Gemini native SSE stream
-  const geminiStream = makeMockResponse([
-    'data: {"candidates":[{"content":{"parts":[{"text":"[[0,0,"}]}}]}\n\n',
-    'data: {"candidates":[{"content":{"parts":[{"text":"\\"世界\\"]]"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":15,"totalTokenCount":135,"cachedContentTokenCount":60}}\n\n'
-  ]);
-  const gemRes = await context.readSseResponse(geminiStream, 5, Date.now(), null, noop, "gemini");
-  assert.equal(gemRes.text, '[[0,0,"世界"]]');
-  assert.equal(gemRes.finishReason, "STOP");
-  const gemUsage = shared.normalizeAiTokenUsage(gemRes.usage);
-  assert.equal(gemUsage.promptTokens, 120);
-  assert.equal(gemUsage.cacheHitTokens, 60);
-  assert.equal(gemUsage.completionTokens, 15);
-
-  // OpenAI Responses SSE stream
-  const respStream = makeMockResponse([
-    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"[[0,0,\\"测试\\"]]"}\n\n',
-    'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":50,"output_tokens":9,"total_tokens":59,"input_tokens_details":{"cached_tokens":30}}}}\n\n'
-  ]);
-  const respRes = await context.readSseResponse(respStream, 5, Date.now(), null, noop, "openai-responses");
-  assert.equal(respRes.text, '[[0,0,"测试"]]');
-  assert.equal(respRes.finishReason, "completed");
-  const respUsage = shared.normalizeAiTokenUsage(respRes.usage);
-  assert.equal(respUsage.cacheHitTokens, 30);
-  assert.equal(respUsage.completionTokens, 9);
+  const res = await context.readSseResponse(okStream, 5, Date.now(), null, noop);
+  assert.equal(res.text, '[[0,0,"世界"]]');
+  assert.equal(res.finishReason, "stop");
+  const usage = shared.normalizeAiTokenUsage(res.usage);
+  assert.equal(usage.promptTokens, 120);
+  assert.equal(usage.cacheHitTokens, 60);
+  assert.equal(usage.completionTokens, 15);
 
   // Inline 200 OK SSE {"error": ...} must throw instead of succeeding with empty output
   const errStream = makeMockResponse([
     'data: {"error":{"type":"overloaded_error","message":"Provider overloaded"}}\n\n'
   ]);
   await assert.rejects(
-    () => context.readSseResponse(errStream, 5, Date.now(), null, noop, "anthropic"),
+    () => context.readSseResponse(errStream, 5, Date.now(), null, noop),
     (err) => err && /Provider overloaded/i.test(err.message)
   );
-});
-
-// =========================================================================
-// Feature #5: Per-Scope Token Usage Accounting & Popup USD Cost Dashboard
-// =========================================================================
-
-test("token usage buckets by provider/host/model scope, persists pricing, and computes USD cost in popup", async () => {
-  const shared = loadShared();
-  const session = {};
-  const local = {};
-  const bgCtx = vm.createContext({
-    YTDS_SHARED: shared,
-    chrome: {
-      storage: {
-        session: {
-          async get(defaults) { return { ...defaults, ...structuredClone(session) }; },
-          async set(patch) { Object.assign(session, structuredClone(patch)); }
-        },
-        local: {
-          async get(defaults) { return { ...defaults, ...structuredClone(local) }; },
-          async set(patch) { Object.assign(local, structuredClone(patch)); }
-        }
-      }
-    },
-    URL,
-    Date,
-    Math
-  });
-  loadTsModulesInVm(bgCtx, ["background/token-usage.ts"]);
-
-  await bgCtx.recordAiTokenUsage(
-    { prompt_tokens: 500000, completion_tokens: 100000, total_tokens: 600000, prompt_cache_hit_tokens: 200000 },
-    { providerType: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-haiku-4-5" }
-  );
-  await bgCtx.recordAiTokenUsage(
-    { promptTokenCount: 250000, candidatesTokenCount: 50000, totalTokenCount: 300000 },
-    { providerType: "gemini", baseUrl: "https://generativelanguage.googleapis.com", model: "gemini-2.5-flash" }
-  );
-
-  const scopeAnthropic = "anthropic|api.anthropic.com|claude-haiku-4-5";
-  const withPricing = await bgCtx.setAiTokenPricing(scopeAnthropic, {
-    inputPerMillion: 1.0,
-    outputPerMillion: 5.0,
-    cacheHitPerMillion: 0.1
-  });
-  assert.equal(withPricing.totalTokens, 900000);
-  assert.equal(withPricing.byScope[scopeAnthropic].provider, "anthropic");
-  assert.equal(withPricing.byScope[scopeAnthropic].cacheHitTokens, 200000);
-  assert.equal(withPricing.pricing[scopeAnthropic].outputPerMillion, 5);
-
-  // Verify popup cost calculation: (300k * $1 + 200k * $0.1 + 100k * $5) / 1e6 = $0.82
-  const popupEls = {
-    tokenTotal: { textContent: "", title: "", setAttribute() {} },
-    tokenInput: { textContent: "", title: "", setAttribute() {} },
-    tokenOutput: { textContent: "", title: "", setAttribute() {} },
-    tokenCacheHit: { textContent: "", title: "", setAttribute() {} },
-    tokenCacheMiss: { textContent: "", title: "", setAttribute() {} },
-    tokenReasoning: { textContent: "", title: "", setAttribute() {} },
-    tokenRequests: { textContent: "", title: "", setAttribute() {} },
-    tokenEstimatedCost: { textContent: "", hidden: true }
-  };
-  const popupCtx = vm.createContext({
-    YTDS_SHARED: shared,
-    $: (id) => popupEls[id] || null,
-    t: (_k, fb) => fb,
-    Intl,
-    Math,
-    Date,
-    chrome: { runtime: { sendMessage() {} }, storage: { local: {}, sync: {} } }
-  });
-  loadTsModulesInVm(popupCtx, ["popup/tools.ts"]);
-  const cost = popupCtx.estimateScopeCostUsd(
-    withPricing.byScope[scopeAnthropic],
-    withPricing.pricing[scopeAnthropic]
-  );
-  assert.ok(Math.abs(cost - 0.82) < 1e-9);
-  popupCtx.paintAiTokenUsage(withPricing);
-  assert.equal(popupEls.tokenEstimatedCost.hidden, false);
-  assert.match(popupEls.tokenEstimatedCost.textContent, /\$0\.82/);
-
-  // Resetting counters keeps configured pricing intact.
-  const reset = await bgCtx.resetAiTokenUsage();
-  assert.equal(reset.totalTokens, 0);
-  assert.deepEqual(Object.keys(reset.byScope), []);
-  assert.equal(reset.pricing[scopeAnthropic].outputPerMillion, 5);
 });
 
 // =========================================================================
@@ -423,15 +220,15 @@ test("background mutateGlossary serializes concurrent writes and enforces sender
 });
 
 // =========================================================================
-// Arch #1b: Delta Ledger Flush & Provider-Aware Ledger Key
+// Arch #1b: Delta Ledger Flush
 // =========================================================================
 
-test("translation-ledger flushes only dirtyUnitStarts deltas and separates keys by providerType", async () => {
+test("translation-ledger flushes only dirtyUnitStarts deltas and separates keys by baseUrl", async () => {
   const shared = loadShared();
   const sentWrites = [];
   const context = vm.createContext({
     YTDS_SHARED: shared,
-    settings: { ...shared.DEFAULTS, targetLang: "zh-CN", aiProviderType: "openai" },
+    settings: { ...shared.DEFAULTS, targetLang: "zh-CN" },
     extensionContextAlive: () => true,
     sendRuntimeMessage(msg, cb) {
       if (msg && msg.type === "ledgerRead") cb({ ok: true, record: null, clearState: { rev: 3, allRev: 0, byVideo: {} } });
@@ -459,14 +256,14 @@ test("translation-ledger flushes only dirtyUnitStarts deltas and separates keys 
     { startMs: 0, endMs: 2000, text: "First line." },
     { startMs: 2000, endMs: 4000, text: "Second line." }
   ];
-  const openaiKey = context.aiLedgerStorageKey();
-  context.settings.aiProviderType = "anthropic";
-  const anthropicKey = context.aiLedgerStorageKey();
-  assert.ok(openaiKey.startsWith("aiLedgerV1:vidLedger123:"));
-  assert.notEqual(anthropicKey, openaiKey);
+  const deepseekKey = context.aiLedgerStorageKey();
+  context.settings.aiBaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai";
+  const geminiKey = context.aiLedgerStorageKey();
+  assert.ok(deepseekKey.startsWith("aiLedgerV1:vidLedger123:"));
+  assert.notEqual(geminiKey, deepseekKey);
 
   context.captionSession.ledger = {
-    key: anthropicKey,
+    key: geminiKey,
     videoId: "vidLedger123",
     groups: 2,
     loaded: true,
@@ -828,123 +625,6 @@ test("popup writeSyncSerialized executes writes strictly in FIFO order", async (
     context.writeSyncSerialized({ targetLang: "ko" })
   ]);
   assert.deepEqual(order, [{ targetLang: "ja" }, { targetLang: "ko" }]);
-});
-
-test("switching #aiProviderType auto-fills default URLs without clobbering custom proxy URLs", async () => {
-  const shared = loadShared();
-  const listeners = new Map();
-  const makeEl = (id, init = {}) => ({
-    id,
-    value: "",
-    placeholder: "",
-    hidden: false,
-    setAttribute() {},
-    addEventListener(type, fn) { listeners.set(`${id}:${type}`, fn); },
-    ...init
-  });
-  const els = {
-    aiProviderType: makeEl("aiProviderType", { value: "openai" }),
-    aiBaseUrl: makeEl("aiBaseUrl", { value: "https://api.deepseek.com" }),
-    aiModel: makeEl("aiModel", { value: "deepseek-chat" }),
-    aiApiKey: makeEl("aiApiKey", { value: "" }),
-    aiExtraBody: makeEl("aiExtraBody", { value: "{}" }),
-    aiStatus: makeEl("aiStatus", { classList: { add() {}, remove() {} } })
-  };
-  const syncWrites = [];
-  const local = { aiApiKeys: {}, aiExtraBodyProfiles: {}, aiConfigProfileStoreV1: null };
-  const context = vm.createContext({
-    YTDS_SHARED: shared,
-    state: { ...shared.DEFAULTS, aiProviderType: "openai", aiBaseUrl: "https://api.deepseek.com", aiModel: "deepseek-chat" },
-    $: (id) => els[id] || null,
-    t: (_k, fb) => fb,
-    document: { querySelectorAll: () => [] },
-    chrome: {
-      permissions: { async contains() { return true; } },
-      storage: {
-        sync: {
-          async get(d) { return { ...d }; },
-          async set(p) { syncWrites.push(structuredClone(p)); }
-        },
-        local: {
-          async get(d) { return { ...d, ...structuredClone(local) }; },
-          async set(p) { Object.assign(local, structuredClone(p)); }
-        },
-        session: { async get() { return {}; }, async remove() {} }
-      }
-    },
-    crypto: { randomUUID: () => "prof-1" },
-    URL,
-    Date,
-    Math,
-    Set,
-    setTimeout,
-    clearTimeout
-  });
-  loadTsModulesInVm(context, ["popup/ai-profiles.ts", "popup/ai-controls.ts"]);
-  await context.initializeAiConfigProfiles();
-  context.wireAiConnectionControls();
-
-  // Default URL (api.deepseek.com) auto-fills to api.anthropic.com when switching to anthropic.
-  els.aiProviderType.value = "anthropic";
-  listeners.get("aiProviderType:change")({ target: els.aiProviderType });
-  await context.popupState.aiProfileMutationChain;
-  assert.equal(context.state.aiProviderType, "anthropic");
-  assert.equal(context.state.aiBaseUrl, "https://api.anthropic.com");
-  assert.equal(els.aiBaseUrl.value, "https://api.anthropic.com");
-
-  // Custom proxy URL must NOT be clobbered when switching protocol.
-  context.state.aiBaseUrl = "https://my-gateway.example/v1";
-  els.aiBaseUrl.value = "https://my-gateway.example/v1";
-  els.aiProviderType.value = "openai-responses";
-  listeners.get("aiProviderType:change")({ target: els.aiProviderType });
-  await context.popupState.aiProfileMutationChain;
-  assert.equal(context.state.aiProviderType, "openai-responses");
-  assert.equal(context.state.aiBaseUrl, "https://my-gateway.example/v1");
-});
-
-test("createConfigBackup strips all API keys when includeSecrets is false while preserving providerType", () => {
-  const shared = loadShared();
-  const context = vm.createContext({
-    YTDS_SHARED: shared,
-    state: { ...shared.DEFAULTS },
-    crypto: { randomUUID: () => "gen-1" },
-    t: (_k, fb) => fb,
-    URL,
-    Date,
-    Math,
-    Set,
-    TextEncoder
-  });
-  loadTsModulesInVm(context, ["popup/ai-profiles.ts", "popup/config-transfer.ts"]);
-
-  const backup = context.createConfigBackup(
-    { ...shared.DEFAULTS, aiProviderType: "anthropic", aiBaseUrl: "https://api.anthropic.com", aiModel: "claude-haiku-4-5" },
-    {
-      aiApiKeys: { "custom:https://api.anthropic.com": "sk-ant-top-secret" },
-      aiExtraBodyProfiles: {},
-      aiConfigProfileStoreV1: {
-        activeId: "p1",
-        profiles: [{
-          id: "p1",
-          name: "Claude",
-          targetLang: "zh-CN",
-          providerType: "anthropic",
-          baseUrl: "https://api.anthropic.com",
-          model: "claude-haiku-4-5",
-          apiKey: "sk-ant-top-secret",
-          extraBody: "{}"
-        }]
-      }
-    },
-    Date.UTC(2027, 0, 2),
-    { includeSecrets: false }
-  );
-
-  assert.equal(backup.settings.aiProviderType, "anthropic");
-  assert.equal(backup.local.aiConfigProfileStoreV1.profiles[0].providerType, "anthropic");
-  assert.equal(backup.local.aiConfigProfileStoreV1.profiles[0].apiKey, "");
-  assert.deepEqual(plain(backup.local.aiApiKeys), {});
-  assert.equal(JSON.stringify(backup).includes("sk-ant-top-secret"), false);
 });
 
 test("profile-menu drag captures pointer on menu container and persists order on lostpointercapture", async () => {

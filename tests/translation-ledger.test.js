@@ -135,7 +135,7 @@ test("a different model, prompt or track never reuses another ledger", async () 
   await first.context.flushAiLedger();
 
   for (const settings of [{ aiModel: "other-model" }, { targetLang: "ja" },
-    { aiExtraBodyRevision: 1 }, { aiContextPast: 3 }]) {
+    { aiExtraBodyRevision: 1 }, { aiBaseUrl: "https://other.example/v1" }]) {
     const other = createRuntime(storage, { settings });
     assert.equal(await other.context.loadAiTranslationLedger(), 0, JSON.stringify(settings));
     assert.equal(other.session.transCache.size, 0);

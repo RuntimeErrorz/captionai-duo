@@ -177,21 +177,34 @@ export function aiDelay(delayValue: unknown, signal?: AbortSignal | null): Promi
 }
 
 // Requests per minute are a budget over any 60 s window (plus a 5% margin),
-// the way providers count them, not a fixed spacing: a burst may start at
-// once. Simulated at 10-30 RPM this removed most rate-limit waiting. A
-// reserve of the budget for visible requests was measured too (8-60 RPM) and
-// changed nothing: visible requests already go first in the queue.
+// the way providers count them. Urgent playback/seek requests may use the full
+// RPM burst immediately, while non-urgent prefetch reserves urgent headroom and
+// paces steadily so full-video translation never drains the 60 s bucket and
+// stalls subsequent seeks.
 const AI_RATE_WINDOW_MS = 63000;
 const AI_RATE_MIN_SPACING_MS = 250;
 const AI_MAX_KEEP_REQUEST_IDS = 16;
 
-function aiRateWaitMs(state: RateBucketState, rpm: number, now: number): number {
+function aiRateUrgentReserve(rpm: number): number {
+  if (rpm >= 6) return Math.min(3, Math.floor(rpm * 0.2));
+  if (rpm >= 3) return 1;
+  return 0;
+}
+
+function aiRateWaitMs(state: RateBucketState, rpm: number, now: number, isUrgent = true): number {
   state.starts = state.starts.filter((t) => now - t < AI_RATE_WINDOW_MS);
-  const budget = rpm;
+  const reserve = isUrgent ? 0 : aiRateUrgentReserve(rpm);
+  const budget = Math.max(1, rpm - reserve);
   let wait = 0;
-  if (state.starts.length >= budget) wait = state.starts[state.starts.length - budget] + AI_RATE_WINDOW_MS - now;
+  if (state.starts.length >= budget) {
+    wait = state.starts[state.starts.length - budget] + AI_RATE_WINDOW_MS - now;
+  }
   if (state.lastStartedAt != null && Number.isFinite(state.lastStartedAt)) {
-    wait = Math.max(wait, state.lastStartedAt + AI_RATE_MIN_SPACING_MS - now);
+    let spacing = AI_RATE_MIN_SPACING_MS;
+    if (!isUrgent && state.starts.length >= Math.min(3, budget)) {
+      spacing = Math.max(AI_RATE_MIN_SPACING_MS, Math.floor(AI_RATE_WINDOW_MS / budget));
+    }
+    wait = Math.max(wait, state.lastStartedAt + spacing - now);
   }
   return Math.max(0, wait);
 }
@@ -283,7 +296,7 @@ function pumpAiRateQueue(key: string, state: RateBucketState, rpmValue?: number)
   }
 
   const effectiveRpm = Number(state.rpm) || rpm;
-  const waitMs = aiRateWaitMs(state, effectiveRpm, Date.now());
+  const waitMs = aiRateWaitMs(state, effectiveRpm, Date.now(), next.isUrgent);
 
   if (waitMs <= 0) {
     recordAiRateStart(state, Date.now());

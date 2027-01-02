@@ -66,7 +66,7 @@ export function teardownAll(reason?: string): void {
   captionSession.preferredCaptionTrackId = "";
   captionSession.selectedCaptionTrackId = "auto";
   captionSession.selectedTranslationTrackId = "ai";
-  captionSession.liveStreamUnsupported = false;
+  if (reason !== "disabled") captionSession.liveStreamUnsupported = false;
   captionSession.videoMetadata = null;
   if (typeof clearActiveChannelGlossary === "function") {
     clearActiveChannelGlossary();
@@ -87,13 +87,16 @@ export function applyStateToDom(sendConfiguration?: boolean): void {
     contentHooks.applyStateToDom(sendConfiguration);
     return;
   }
-  document.documentElement.classList.toggle(
-    "ytds-active", !!(settings.enabled && captionSession.currentVideoId)
-  );
+  const active = !!(settings.enabled && captionSession.currentVideoId && !captionSession.liveStreamUnsupported);
+  document.documentElement.classList.toggle("ytds-active", active);
   if (typeof syncPlayerToggle === "function") syncPlayerToggle();
   if (typeof syncTranscriptSidebar === "function") syncTranscriptSidebar();
   if (!settings.enabled) {
-    teardownAll();
+    teardownAll("disabled");
+  } else if (captionSession.liveStreamUnsupported) {
+    removeOverlay();
+    if (typeof removeTranscriptSidebar === "function") removeTranscriptSidebar();
+    stopCueRecovery();
   } else if (captionSession.currentVideoId) {
     // ensure overlay exists; cue mode will fill it once cues arrive.
     ensureOverlay();
@@ -120,7 +123,7 @@ export function onNav(): void {
     });
     if (typeof syncPlayerToggle === "function") syncPlayerToggle();
     if (typeof syncTranscriptSidebar === "function") syncTranscriptSidebar();
-    if (settings.enabled) {
+    if (settings.enabled && !captionSession.liveStreamUnsupported) {
       ensureOverlay();
       if (!captionSession.cueList) {
         sendConfig("same-video-navigation", true);
@@ -251,7 +254,7 @@ export function bootContentLifecycle(): Promise<void> {
     });
     applyStateToDom(true);
     initializePlayerToggle();
-    if (captionSession.currentVideoId) {
+    if (captionSession.currentVideoId && !captionSession.liveStreamUnsupported) {
       syncCaptions("boot");      // auto-enable YouTube CC so subtitles show on load
       scheduleCueRecovery(INITIAL_CUE_RECOVERY_MS);
     }

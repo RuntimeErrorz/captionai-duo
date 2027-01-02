@@ -54,15 +54,20 @@ export async function aiSegmentBatchFetch(
   signal?: AbortSignal | null,
   trace?: AiCompletionTrace | null
 ): Promise<TranslationListResult> {
+  const hasTrailingRunway = !!(trace && Number.isInteger(trace.commitGuardLocal) &&
+    (trace.commitGuardLocal as number) >= 0);
   const {
     preparedContext, past, future, currentRows, pastRows, futureRows
-  } = prepareAiPromptPayload(items, contextBefore, contextAfter, config, true);
+  } = prepareAiPromptPayload(items, contextBefore, contextAfter, true, hasTrailingRunway);
   const maxOutputTokens = AI_BATCH_OUTPUT_TOKENS;
   if (trace && trace.debug) appendDebug("background", "prompt-context-budget", {
     requestId: trace.requestId || "",
     currentChars: preparedContext.currentChars,
     usedChars: preparedContext.usedChars,
     maxSourceChars: preparedContext.maxSourceChars,
+    pastBudgetChars: preparedContext.pastBudgetChars,
+    futureBudgetChars: preparedContext.futureBudgetChars,
+    hasTrailingRunway,
     droppedPast: preparedContext.droppedPast,
     droppedFuture: preparedContext.droppedFuture,
     contextBefore: past,
@@ -179,9 +184,11 @@ export async function aiTranslateSemanticFallback(
   signal?: AbortSignal | null,
   trace?: AiCompletionTrace | null
 ): Promise<TranslationListResult> {
+  const hasTrailingRunway = !!(trace && Number.isInteger(trace.commitGuardLocal) &&
+    (trace.commitGuardLocal as number) >= 0);
   const {
     current, past, future, currentRows, pastRows, futureRows
-  } = prepareAiPromptPayload(items, contextBefore, contextAfter, config, false);
+  } = prepareAiPromptPayload(items, contextBefore, contextAfter, false, hasTrailingRunway);
   if (debug) appendDebug("background", "semantic-simple-fallback-request", {
     items: current,
     contextBefore: past,
@@ -328,16 +335,17 @@ export async function aiTranslateBatch(
       ? requestMeta.onRegisterPromote : null
   };
   if (signal && signal.aborted) throw makeBatchCancelledError();
+  const commitGuardLocal = requestMeta && Number.isInteger(requestMeta.commitGuardLocal)
+    ? (requestMeta.commitGuardLocal as number) : -1;
   const promptContext = {
     videoMetadata: (requestMeta && requestMeta.videoMetadata) || null,
-    channelGlossary: (requestMeta && requestMeta.channelGlossary) || null
+    channelGlossary: (requestMeta && requestMeta.channelGlossary) || null,
+    hasTrailingRunway: commitGuardLocal >= 0
   };
   const responseCacheId = aiResponseCacheId(
     config, items, targetLang, sourceLang, contextBefore, contextAfter, promptContext
   );
   const bypassCache = !!(requestMeta && requestMeta.bypassCache);
-  const commitGuardLocal = requestMeta && Number.isInteger(requestMeta.commitGuardLocal)
-    ? (requestMeta.commitGuardLocal as number) : -1;
   const key = `${AI_PROMPT_CACHE_VERSION}|scope:${scope}|guard:${commitGuardLocal}|` +
     `cache:${bypassCache ? "bypass" : "normal"}|${responseCacheId}`;
   const existingInflight = AI_BATCH_INFLIGHT.get(key);
@@ -399,12 +407,10 @@ export async function aiTranslateBatch(
     if (debug) appendDebug("background", "semantic-batch-request", {
       requestId: (requestMeta && requestMeta.requestId) || "",
       model: config.model,
-      providerType: config.providerType || "openai",
       endpointKind: config.endpointKind,
       extraBodyKeys: Object.keys(config.extraBody || {}),
       sourceLang,
-      contextPast: config.contextPast,
-      contextFuture: config.contextFuture,
+      hasTrailingRunway: commitGuardLocal >= 0,
       currentRows: items.map((item) => [
         String(item.id),
         String(item.text || ""),

@@ -2,12 +2,13 @@
 import {
   commitStateAdvance,
   commitStateExtendLookahead,
+  commitStateTrimLookahead,
   semanticCommitGuardStart,
   semanticEffectiveGuardItems
 } from "../shared/commit-state.ts";
 import { isSameLanguage } from "../shared/core.ts";
+import { scheduleLookaheadHorizon } from "../shared/schedule.ts";
 import type { CommitLaneState, TranslationItem } from "../shared/types.ts";
-import { aiPrefetchBatchCount } from "./cue-playback.ts";
 import { repaintActiveAiTranslation } from "./display.ts";
 import {
   commitSemanticResponsePrefix,
@@ -17,23 +18,133 @@ import {
   semanticCommitState
 } from "./semantic.ts";
 import { aiConfiguredRequestItems, aiMaxSpeculativeRequests } from "./semantic-policy.ts";
-import { aiUnitPreservingSlice } from "./semantic-requests.ts";
-import { captureCaptionSession, captionSession, isCaptionSessionCurrent } from "./session.ts";
 import {
+  aiLatencyEstimate,
+  aiRequestHolds,
+  aiUnitPreservingSlice,
+  releaseAiRequestHold,
+  releaseAiRequestOwner
+} from "./semantic-requests.ts";
+import {
+  captureCaptionSession,
+  captionSession,
+  emitCaptionStateTransition,
+  isCaptionSessionCurrent
+} from "./session.ts";
+import {
+  AI_MAX_PREFETCH_BATCHES,
   SEMANTIC_COMMIT_GUARD_ITEMS,
   SEMANTIC_MIN_COMMIT_RUNWAY_ITEMS,
+  getVideo,
+  sendRuntimeMessage,
   settings
 } from "./state-ui.ts";
 import { aiLedgerBlocksRequests, aiSkipCommittedBlock } from "./translation-ledger.ts";
 import type { SemanticRequestMeta, SemanticSpanRegion } from "./types.ts";
 
-// One prefetch "batch" in the settings UI is a scheduling distance of about
-// this many lexical coordinates.
+// Hysteresis unit for seek adoption and maximum lookahead cap calculation.
 export const AI_LOOKAHEAD_ITEMS_PER_BATCH = 32;
 
-export function aiLookaheadItems(): number {
-  const batches = typeof aiPrefetchBatchCount === "function" ? aiPrefetchBatchCount() : 0;
-  return Math.max(0, Math.floor(Number(batches) || 0)) * AI_LOOKAHEAD_ITEMS_PER_BATCH;
+function aiLookaheadPlanFor(groupIndex?: number) {
+  const groups = captionSession.sentGroups;
+  const video = typeof getVideo === "function" ? getVideo() : null;
+  const rate = Number(video && video.playbackRate);
+  const maxBatches = typeof AI_MAX_PREFETCH_BATCHES === "number" &&
+    Number.isFinite(AI_MAX_PREFETCH_BATCHES) && AI_MAX_PREFETCH_BATCHES >= 1
+    ? AI_MAX_PREFETCH_BATCHES : 12;
+  const resolvedIdx = typeof groupIndex === "number" && Number.isInteger(groupIndex)
+    ? groupIndex
+    : (Number.isInteger(captionSession.activeGroupIdx) && captionSession.activeGroupIdx >= 0
+      ? captionSession.activeGroupIdx : 0);
+  const estimate = typeof aiLatencyEstimate === "function" ? aiLatencyEstimate() : null;
+  return scheduleLookaheadHorizon({
+    groups,
+    groupIndex: resolvedIdx,
+    playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
+    estimate,
+    maxItems: Math.floor(maxBatches) * AI_LOOKAHEAD_ITEMS_PER_BATCH
+  });
+}
+
+export function aiLookaheadEndIndex(groupIndex: number): number {
+  const groups = captionSession.sentGroups;
+  if (captionSession.translateToEnd && groups && groups.length) {
+    return groups.length - 1;
+  }
+  return aiLookaheadPlanFor(groupIndex).endIndex;
+}
+
+export function aiLookaheadItems(groupIndex?: number): number {
+  const groups = captionSession.sentGroups;
+  if (captionSession.translateToEnd && groups && groups.length) {
+    const resolvedIdx = typeof groupIndex === "number" && Number.isInteger(groupIndex)
+      ? groupIndex
+      : (Number.isInteger(captionSession.activeGroupIdx) && captionSession.activeGroupIdx >= 0
+        ? captionSession.activeGroupIdx : 0);
+    return Math.max(0, groups.length - 1 - Math.max(0, resolvedIdx));
+  }
+  return aiLookaheadPlanFor(groupIndex).itemCount;
+}
+
+function trimAiLookaheadToHorizon(normalEnd: number): void {
+  const states = captionSession.semanticCommitStateByRegion;
+  if (states instanceof Map) {
+    for (const state of states.values()) {
+      commitStateTrimLookahead(state, normalEnd);
+    }
+  }
+  for (const [inflightKey, request] of Array.from(captionSession.semanticRequestMeta.entries())) {
+    if (!request || request.urgent) continue;
+    const reqStart = Number(request.requestStart);
+    if (!Number.isFinite(reqStart) || reqStart <= normalEnd) continue;
+    if (typeof sendRuntimeMessage === "function") {
+      sendRuntimeMessage({
+        type: "cancelAiTranslationRequest",
+        videoId: captionSession.cueVideoId,
+        requestId: request.requestId
+      });
+    }
+    if (typeof emitCaptionStateTransition === "function") {
+      emitCaptionStateTransition("semantic-request", "cancelled", {
+        requestId: request.requestId,
+        reason: "translate-to-end-off"
+      });
+    }
+    if (typeof releaseAiRequestOwner === "function") releaseAiRequestOwner(inflightKey);
+  }
+  if (typeof aiRequestHolds === "function" && typeof releaseAiRequestHold === "function") {
+    const regions = captionSession.semanticCommitRegions || [];
+    for (const [inflightKey, hold] of Array.from(aiRequestHolds().entries())) {
+      if (!hold || hold.urgent) continue;
+      const match = /^dsb:(\d+)$/.exec(inflightKey);
+      const rIdx = match ? Number(match[1]) : -1;
+      const region = rIdx >= 0 ? regions[rIdx] : null;
+      if (!region || region.start > normalEnd) releaseAiRequestHold(hold);
+    }
+  }
+}
+
+export function setAiTranslateToEnd(enabled: boolean): boolean {
+  const next = !!enabled;
+  if (!!captionSession.translateToEnd === next) return next;
+  captionSession.translateToEnd = next;
+  if (typeof emitCaptionStateTransition === "function") {
+    emitCaptionStateTransition("semantic-lookahead", next ? "translate-to-end-on" : "translate-to-end-off", {
+      activeGroup: captionSession.activeGroupIdx
+    });
+  }
+  const groups = captionSession.sentGroups;
+  const anchor = Number.isInteger(captionSession.activeGroupIdx) && captionSession.activeGroupIdx >= 0
+    ? captionSession.activeGroupIdx : 0;
+  if (next) {
+    if (groups && groups.length && settings.enabled && !captionSession.liveStreamUnsupported) {
+      advanceAiLookahead(anchor);
+    }
+  } else {
+    const normalEnd = groups && groups.length ? aiLookaheadEndIndex(anchor) : -1;
+    trimAiLookaheadToHorizon(normalEnd);
+  }
+  return next;
 }
 
 // How far a region's commit lane should run: the visible target, urgent
@@ -70,46 +181,55 @@ export function advanceAiLookahead(groupIndex: number): number {
   const regions = captionSession.semanticCommitRegions;
   const groupToRegion = captionSession.semanticGroupToCommitRegion;
   const gIdx = Math.floor(Number(groupIndex));
-  const distance = aiLookaheadItems();
-  if (!groups || !regions || !groupToRegion || distance <= 0 ||
+  if (!groups || !regions || !groupToRegion ||
       !Number.isInteger(gIdx) || gIdx < 0 || gIdx >= groups.length) return 0;
   if (isSameLanguage(captionSession.cueSourceLang, settings.targetLang) ||
       captionSession.semanticSeekSettling) return 0;
   if (typeof aiLedgerBlocksRequests === "function" && aiLedgerBlocksRequests()) return 0;
-  const lookaheadEnd = Math.min(groups.length - 1, gIdx + distance);
+  const lookaheadEnd = aiLookaheadEndIndex(gIdx);
+  if (lookaheadEnd <= gIdx && !captionSession.translateToEnd) return 0;
   const maxLanes = Math.max(1, aiMaxSpeculativeRequests());
   let active = aiActiveNonUrgentRequestCount();
   let started = 0;
-  for (let regionIndex = groupToRegion[gIdx];
-       Number.isInteger(regionIndex) && regionIndex < regions.length; regionIndex++) {
+  const startRegion = groupToRegion[gIdx];
+  const tryAdvanceRegion = (regionIndex: number, targetEnd: number, forwardPass: boolean): boolean => {
     const region = regions[regionIndex];
-    if (!region || region.start > lookaheadEnd) break;
-    if (captionSession.semanticExhaustedRegions.has(regionIndex)) continue;
+    if (!region || (forwardPass && region.start > targetEnd)) return false;
+    if (captionSession.semanticExhaustedRegions.has(regionIndex)) return true;
     const state = semanticCommitState(regionIndex);
-    if (!state) continue;
-    // Lookahead runs ahead of playback only. If the user sought into a cached
-    // island past an earlier uncached gap in the active region, reseed past the
-    // cached island so lookahead still warms the remainder of the region.
-    if (state.limitEnd < gIdx) {
-      if (regionIndex === groupToRegion[gIdx] &&
+    if (!state) return true;
+    if (forwardPass && state.limitEnd < gIdx) {
+      if (regionIndex === startRegion &&
           !captionSession.transInflight.has(`dsb:${regionIndex}`) &&
           captionSession.transCache.has(groupKey(gIdx)) &&
           typeof reseedSemanticCommitState === "function") {
         reseedSemanticCommitState(regionIndex, gIdx, false);
-        if (state.limitEnd < gIdx) continue;
+        if (state.limitEnd < gIdx) return true;
       } else {
-        continue;
+        return true;
       }
     }
-    const through = Math.min(state.limitEnd, lookaheadEnd);
+    const through = Math.min(state.limitEnd, targetEnd);
     commitStateExtendLookahead(state, through);
-    if (!aiCommitPending(state) || captionSession.transInflight.has(`dsb:${regionIndex}`)) continue;
-    if (active >= maxLanes) break;
+    if (!aiCommitPending(state) || captionSession.transInflight.has(`dsb:${regionIndex}`)) return true;
+    if (active >= maxLanes) return false;
     const before = captionSession.semanticRequestMeta.size;
     pumpAiCommitRegion(regionIndex, false);
     if (captionSession.semanticRequestMeta.size > before) {
       active++;
       started++;
+    }
+    return true;
+  };
+  for (let regionIndex = startRegion;
+       Number.isInteger(regionIndex) && regionIndex < regions.length; regionIndex++) {
+    if (!tryAdvanceRegion(regionIndex, lookaheadEnd, true)) break;
+  }
+  if (captionSession.translateToEnd && active < maxLanes && Number.isInteger(startRegion) && startRegion > 0) {
+    for (let regionIndex = 0; regionIndex < startRegion; regionIndex++) {
+      const region = regions[regionIndex];
+      if (!region) continue;
+      if (!tryAdvanceRegion(regionIndex, region.end, false)) break;
     }
   }
   return started;

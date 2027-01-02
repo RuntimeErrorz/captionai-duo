@@ -1,7 +1,7 @@
 // Bridge messages from the MAIN-world timedtext interceptor.
 import { normalizeChannelId, normalizeVideoMetadata } from "../shared/context-metadata.ts";
 import { maybeScheduleAutoGlossaryDistill, refreshActiveChannelGlossary } from "./channel-glossary.ts";
-import { notifyTranscriptDataChanged } from "./transcript-sidebar.ts";
+import { notifyTranscriptDataChanged, removeTranscriptSidebar } from "./transcript-sidebar.ts";
 import { computeCueEnds } from "./display.ts";
 import { onCues } from "./cue-indicator.ts";
 import type { IncomingCuesMessage } from "./cue-indicator.ts";
@@ -9,10 +9,12 @@ import { activeCueIdxInList, cueTick, stopCueLoop } from "./cue-playback.ts";
 import {
   captionButtonDebugState,
   forceCaptionReload,
+  restoreCaptionsIfWeEnabled,
   scheduleCueRecovery,
   stopCueRecovery
 } from "./cue-recovery.ts";
 import { emitDebug } from "./diagnostics.ts";
+import { syncPlayerToggle } from "./player-toggle.ts";
 import { captionSession, resetCaptionSessionState } from "./session.ts";
 import {
   ensureOverlay,
@@ -20,11 +22,9 @@ import {
   nextConfigNonce,
   removeOverlay,
   sanitizeCueList,
-  setOriginal,
-  setTranslation,
   settings,
-  t,
-  uiDom
+  uiDom,
+  videoIdFromLocation
 } from "./state-ui.ts";
 import type { CaptionTrackEntry } from "./types.ts";
 
@@ -105,6 +105,12 @@ export function handleInjectPayload(rawData: unknown): void {
   if (d.source !== "ytds-inject") return;
   if (d.type === "bridge-port-ack") {
     injectBridgePortReady = true;
+    return;
+  }
+  if (d.type === "live-stream") {
+    if (d.isLive === true) {
+      onLiveStreamDetected({ videoId: d.videoId, reason: d.reason });
+    }
     return;
   }
   if (d.type === "video-metadata") {
@@ -258,10 +264,58 @@ export function clearCaptionTrackState(): void {
   captionSession.lastDebugCueIdx = -1;
 }
 
+export function isLiveStreamNoCuesReason(reason: unknown): boolean {
+  const text = String(reason || "");
+  return text === "live-stream-sq" || text.startsWith("live-stream");
+}
+
+export function onLiveStreamDetected(data: {
+  videoId?: unknown;
+  reason?: unknown;
+} | null | undefined): void {
+  if (!data || typeof data !== "object") return;
+  const activeVideoId = captionSession.currentVideoId ||
+    (typeof videoIdFromLocation === "function" ? videoIdFromLocation() : "");
+  if (!activeVideoId || data.videoId !== activeVideoId) return;
+  const firstNotice = !captionSession.liveStreamUnsupported;
+  captionSession.liveStreamUnsupported = true;
+  if (typeof stopCueLoop === "function") stopCueLoop();
+  if (typeof resetCaptionSessionState === "function") {
+    resetCaptionSessionState("live-stream-auto-closed");
+  }
+  clearCaptionTrackState();
+  clearManualTranslationCues(false);
+  if (typeof stopCueRecovery === "function") stopCueRecovery();
+  if (typeof restoreCaptionsIfWeEnabled === "function") restoreCaptionsIfWeEnabled();
+  if (typeof removeOverlay === "function") removeOverlay();
+  if (typeof removeTranscriptSidebar === "function") removeTranscriptSidebar();
+  if (typeof document === "object" && document && document.documentElement &&
+      document.documentElement.classList) {
+    document.documentElement.classList.remove("ytds-active");
+  }
+  if (typeof syncPlayerToggle === "function") syncPlayerToggle();
+  if (firstNotice && typeof emitDebug === "function") {
+    emitDebug("live-stream-auto-closed", {
+      videoId: activeVideoId,
+      reason: String(data.reason || "live-stream").slice(0, 60)
+    });
+  }
+}
+
 export function onNoCues(data: IncomingCuesMessage | null | undefined): void {
   if (!data || !captionSession.currentVideoId || data.videoId !== captionSession.currentVideoId) return;
   if (typeof data.nonce !== "number" || !Number.isInteger(data.nonce) || data.nonce <= 0 ||
       data.nonce !== captionSession.configNonce) return;
+  if (isLiveStreamNoCuesReason(data.reason)) {
+    emitDebug("cues-unavailable", {
+      reason: String(data.reason || "live-stream"),
+      detail: String(data.detail || "").slice(0, 240),
+      requestFreshSource: false,
+      captionButton: captionButtonDebugState()
+    });
+    onLiveStreamDetected(data);
+    return;
+  }
   stopCueLoop();
   resetCaptionSessionState("caption-cues-unavailable");
   clearCaptionTrackState();
@@ -273,19 +327,6 @@ export function onNoCues(data: IncomingCuesMessage | null | undefined): void {
     captionButton: captionButtonDebugState()
   });
   if (!settings.enabled) return;
-  if (data.reason === "live-stream-sq") {
-    captionSession.liveStreamUnsupported = true;
-    stopCueRecovery();
-    if (typeof ensureOverlay === "function") ensureOverlay();
-    if (typeof setOriginal === "function") setOriginal("");
-    if (typeof setTranslation === "function") {
-      const msg = typeof t === "function"
-        ? t("liveStreamUnsupported", "暂不支持 YouTube 直播实时字幕。")
-        : "暂不支持 YouTube 直播实时字幕。";
-      setTranslation(msg, "", "error");
-    }
-    return;
-  }
   if (data.requestFreshSource) forceCaptionReload("empty-player-source");
   scheduleCueRecovery();
 }
@@ -433,14 +474,16 @@ export function ensureDomFallbackVideoMetadata(): void {
 export function captionTrackResponse() {
   ensureDomFallbackVideoMetadata();
   const meta = captionSession.videoMetadata;
+  const liveStream = !!captionSession.liveStreamUnsupported;
   return {
     ok: true,
     videoId: captionSession.currentVideoId,
     channelId: String((meta && meta.channelId) || ""),
     channelName: String((meta && meta.channelName) || ""),
     videoTitle: String((meta && meta.title) || ""),
-    tracks: captionSession.availableCaptionTracks.map((track) => ({ ...track })),
-    preferredTrackId: captionSession.preferredCaptionTrackId,
+    liveStream,
+    tracks: liveStream ? [] : captionSession.availableCaptionTracks.map((track) => ({ ...track })),
+    preferredTrackId: liveStream ? "" : captionSession.preferredCaptionTrackId,
     selectedTrackId: normalizeCaptionTrackSelection(captionSession.selectedCaptionTrackId) || "auto",
     selectedTranslationTrackId:
       normalizeTranslationTrackSelection(captionSession.selectedTranslationTrackId) || "ai"
@@ -490,6 +533,7 @@ export function clearCaptionTrackPresentation(clearTranslation = true): void {
 }
 
 export function setCaptionTrackSelection(value: unknown) {
+  if (captionSession.liveStreamUnsupported) return { ok: false, reason: "livestream" };
   const trackId = normalizeCaptionTrackSelection(value);
   if (!trackId) return { ok: false, reason: "invalid-track" };
   if (trackId !== "auto" &&
@@ -509,6 +553,7 @@ export function setCaptionTrackSelection(value: unknown) {
 }
 
 export function setCaptionTranslationSelection(value: unknown) {
+  if (captionSession.liveStreamUnsupported) return { ok: false, reason: "livestream" };
   const trackId = normalizeTranslationTrackSelection(value);
   if (!trackId) return { ok: false, reason: "invalid-track" };
   if (trackId !== "ai" &&

@@ -26,8 +26,7 @@ import {
   parseStrictFiniteNumber,
   persistAiStatus,
   resetAiTokenUsage,
-  senderPageUrls,
-  setAiTokenPricing
+  senderPageUrls
 } from "./state.ts";
 import type { AiExtendedError } from "./state.ts";
 import {
@@ -595,13 +594,6 @@ const RUNTIME_MESSAGE_HANDLERS: Readonly<Record<string, MessageHandler>> = Objec
     respondPopupAsync(sender, sendResponse, () => currentAiTokenUsage(), (usage) => ({ ok: true, usage })),
   resetAiTokenUsage: (_msg, sender, sendResponse) =>
     respondPopupAsync(sender, sendResponse, () => resetAiTokenUsage(), (usage) => ({ ok: true, usage })),
-  setAiTokenPricing: (msg, sender, sendResponse) =>
-    respondPopupAsync(
-      sender,
-      sendResponse,
-      () => setAiTokenPricing(msg.scope, msg.pricing),
-      (usage) => ({ ok: true, usage })
-    ),
   debugLog: handleDebugLog,
   getDebugLogs: (_msg, sender, sendResponse) =>
     respondPopupAsync(sender, sendResponse, () => exportDebugLogs(), (logs) => ({ ok: true, logs })),

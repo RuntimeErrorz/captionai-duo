@@ -5,6 +5,7 @@
 // click-to-seek, full-video bilingual search, select-to-lock terminology with
 // instant matching-line re-translation, per-row re-translation, and Markdown copy.
 
+import { isSameLanguage } from "../shared/core.ts";
 import {
   activeTranscriptIndex,
   buildTranscriptMarkdown,
@@ -14,6 +15,7 @@ import {
 import type { TranscriptEntry, VideoChapter } from "../shared/types.ts";
 import { contentHooks } from "./dom-hooks.ts";
 import { videoTitle } from "./export.ts";
+import { setAiTranslateToEnd } from "./semantic-lookahead.ts";
 import {
   findEntriesMatchingTerm,
   retranslateSemanticEntries
@@ -21,6 +23,7 @@ import {
 import { captionSession, onCaptionSessionEvent } from "./session.ts";
 import {
   extensionContextAlive,
+  getPlayer,
   getVideo,
   settings,
   t,
@@ -36,9 +39,17 @@ import {
   requestAiTopicForLockedTerm
 } from "./transcript-data.ts";
 import {
+  attachSidebarHeightSync,
   buildChapterNode,
   buildSidebarDom,
-  populateSidebarRow
+  buildSpacerEl,
+  buildVirtualOffsets,
+  findVisibleScrollAnchor,
+  indexAtOffset,
+  measureVirtualRows,
+  populateSidebarRow,
+  syncSidebarHeightToPlayer,
+  transcriptRowSignature
 } from "./transcript-sidebar-dom.ts";
 import type { SidebarDom } from "./transcript-sidebar-dom.ts";
 import {
@@ -52,8 +63,11 @@ export { buildSessionTranscriptEntries, cleanSelectedTranscriptTerm };
 export const TRANSCRIPT_SIDEBAR_ID = "ytds-transcript-sidebar";
 export const TRANSCRIPT_SIDEBAR_OPEN_KEY = "ytdsTranscriptSidebarOpen";
 export const SIDEBAR_VIRTUALIZE_THRESHOLD = 300;
-const VIRTUAL_ESTIMATED_ROW_PX = 64;
+const VIRTUAL_TRANSLATED_ROW_PX = 112;
+const VIRTUAL_UNTRANSLATED_ROW_PX = 58;
+const VIRTUAL_ROW_GAP_PX = 2;
 const VIRTUAL_OVERSCAN_ROWS = 20;
+const USER_SCROLL_INTENT_WINDOW_MS = 1000;
 
 interface RenderedRowRecord {
   el: HTMLElement;
@@ -70,11 +84,17 @@ let selectedTermSource = "";
 let programmaticScrolling = false;
 let programmaticScrollTimer: ReturnType<typeof setTimeout> | null = null;
 let userScrollIntent = false;
+let userScrollIntentAt = 0;
 let allEntries: TranscriptEntry[] = [];
 let visibleEntries: TranscriptEntry[] = [];
 let entryById = new Map<string, TranscriptEntry>();
 let rowById = new Map<string, HTMLElement>();
 let rowRecordsById = new Map<string, RenderedRowRecord>();
+let rowHeightsById = new Map<string, number>();
+let estimatedTranslatedPx = VIRTUAL_TRANSLATED_ROW_PX;
+let estimatedUntranslatedPx = VIRTUAL_UNTRANSLATED_ROW_PX;
+let estimatedTranslatedLocked = false;
+let estimatedUntranslatedLocked = false;
 let retranslatingIds = new Set<string>();
 let activeEntryId = "";
 let lastPlaybackTimeMs = -1;
@@ -86,6 +106,7 @@ let pendingDeferredRender = false;
 let virtualWindowStart = -1;
 let virtualWindowEnd = -1;
 let virtualScrollFrame: number | null = null;
+let detachHeightSync: (() => void) | null = null;
 let unsubSessionEvents: (() => void) | null = null;
 
 function isWatchPage(): boolean {
@@ -93,6 +114,10 @@ function isWatchPage(): boolean {
   const pathname = String(location.pathname || "");
   if (pathname.startsWith("/shorts/")) return false;
   return !!videoIdFromLocation();
+}
+
+function canMountTranscriptSidebar(): boolean {
+  return !!(settings.enabled && isWatchPage() && !captionSession.liveStreamUnsupported);
 }
 
 function loadSidebarOpenPref(): void {
@@ -123,6 +148,11 @@ function updateBadgeAndControls(): void {
   if (!sidebarDom) return;
   const total = allEntries.length;
   const translated = allEntries.reduce((n, item) => n + (item.translated ? 1 : 0), 0);
+  if (captionSession.translateToEnd && total > 0 && translated >= total) {
+    if (typeof setAiTranslateToEnd === "function") setAiTranslateToEnd(false);
+    else captionSession.translateToEnd = false;
+    showSidebarStatus(t("transcriptTranslateAllDone", "已翻译完全部字幕"));
+  }
   if (searchQuery.trim()) {
     sidebarDom.badgeEl.textContent = `${visibleEntries.length}/${total}`;
   } else if (total > 0 && translated > 0 && translated < total) {
@@ -132,6 +162,13 @@ function updateBadgeAndControls(): void {
   } else {
     sidebarDom.badgeEl.textContent = "0";
   }
+  const canTranslateAll = total > 0 &&
+    String(captionSession.selectedTranslationTrackId || "ai") === "ai" &&
+    !isSameLanguage(captionSession.cueSourceLang, settings.targetLang);
+  const translateAllOn = !!captionSession.translateToEnd;
+  sidebarDom.translateAllBtn.hidden = !canTranslateAll;
+  sidebarDom.translateAllBtn.classList.toggle("ytds-ts-btn-on", translateAllOn);
+  sidebarDom.translateAllBtn.setAttribute("aria-pressed", String(translateAllOn));
   sidebarDom.searchClearBtn.hidden = !searchQuery;
   sidebarDom.followBtn.classList.toggle("ytds-ts-btn-on", followPlayback);
   sidebarDom.followBtn.setAttribute("aria-pressed", String(followPlayback));
@@ -142,18 +179,33 @@ function applySidebarOpenState(): void {
   if (!sidebarDom) return;
   sidebarDom.root.classList.toggle("ytds-ts-open", sidebarOpen);
   sidebarDom.headerBtn.setAttribute("aria-expanded", String(sidebarOpen));
+  sidebarDom.chevronBtn.setAttribute("aria-expanded", String(sidebarOpen));
   sidebarDom.bodyEl.hidden = !sidebarOpen;
+  if (sidebarOpen) syncSidebarHeightToPlayer(sidebarDom, typeof getPlayer === "function" ? getPlayer() : null);
   updateBadgeAndControls();
 }
 
 function markProgrammaticScroll(): void {
   programmaticScrolling = true;
   userScrollIntent = false;
+  userScrollIntentAt = 0;
   if (programmaticScrollTimer) clearTimeout(programmaticScrollTimer);
   programmaticScrollTimer = setTimeout(() => {
     programmaticScrollTimer = null;
     programmaticScrolling = false;
-  }, 420);
+  }, 800);
+}
+
+function measureRenderedRows(): void {
+  const { transAvg, rawAvg } = measureVirtualRows(rowById, entryById, rowHeightsById, VIRTUAL_ROW_GAP_PX);
+  if (!estimatedTranslatedLocked && transAvg != null) {
+    estimatedTranslatedPx = transAvg;
+    estimatedTranslatedLocked = true;
+  }
+  if (!estimatedUntranslatedLocked && rawAvg != null) {
+    estimatedUntranslatedPx = rawAvg;
+    estimatedUntranslatedLocked = true;
+  }
 }
 
 function scrollToEntryId(id: string): void {
@@ -161,25 +213,39 @@ function scrollToEntryId(id: string): void {
   const list = sidebarDom.listEl;
   const listHeight = list.clientHeight;
   if (!listHeight) return;
-  const row = rowById.get(id);
-  let targetTop = -1;
-  if (row) {
-    targetTop = Math.max(0, row.offsetTop - Math.round(listHeight * 0.28));
-  } else if (visibleEntries.length > SIDEBAR_VIRTUALIZE_THRESHOLD) {
-    const idx = visibleEntries.findIndex((e) => e.id === id);
-    if (idx >= 0) {
-      targetTop = Math.max(0, idx * VIRTUAL_ESTIMATED_ROW_PX - Math.round(listHeight * 0.28));
+  const isVirtualized = visibleEntries.length > SIDEBAR_VIRTUALIZE_THRESHOLD;
+  let row = rowById.get(id);
+  let jumpedAcrossWindow = false;
+  let idx = -1;
+  if (isVirtualized) {
+    idx = visibleEntries.findIndex((e) => e.id === id);
+    if (idx < 0) return;
+    if (!row || idx < virtualWindowStart + 4 || idx > virtualWindowEnd - 5) {
+      jumpedAcrossWindow = !row;
+      renderVirtualizedWindow(true, idx);
+      row = rowById.get(id);
     }
   }
-  if (targetTop < 0) return;
-  markProgrammaticScroll();
-  if (typeof list.scrollTo === "function") {
-    list.scrollTo({ top: targetTop, behavior: "smooth" });
-  } else {
-    list.scrollTop = targetTop;
+  let targetTop = -1;
+  if (row) {
+    const rowTop = Number(row.offsetTop) || 0;
+    if (rowTop > 0 || idx === 0 || !isVirtualized) {
+      targetTop = Math.max(0, rowTop - Math.round(listHeight * 0.28));
+    }
   }
-  if (!row && visibleEntries.length > SIDEBAR_VIRTUALIZE_THRESHOLD) {
-    renderVirtualizedWindow(true);
+  if (targetTop < 0 && isVirtualized && idx >= 0) {
+    const offsets = buildVirtualOffsets(
+      visibleEntries, rowHeightsById, estimatedTranslatedPx, estimatedUntranslatedPx
+    );
+    targetTop = Math.max(0, Math.round(offsets[idx] - listHeight * 0.28));
+  }
+  if (targetTop < 0) return;
+  if (Math.abs((Number(list.scrollTop) || 0) - targetTop) < 2) return;
+  markProgrammaticScroll();
+  if (jumpedAcrossWindow || typeof list.scrollTo !== "function") {
+    list.scrollTop = targetTop;
+  } else {
+    list.scrollTo({ top: targetTop, behavior: "smooth" });
   }
 }
 
@@ -207,19 +273,20 @@ function showSidebarStatus(
     sidebarDom.statusActionBtn.hidden = true;
     sidebarDom.statusActionBtn.textContent = "";
   }
-  sidebarDom.statusRowEl.hidden = !text;
-  sidebarDom.copyStatusEl.hidden = !text;
+  const setStatusVisible = (visible: boolean) => {
+    if (!sidebarDom) return;
+    sidebarDom.statusRowEl.hidden = !visible;
+    sidebarDom.copyStatusEl.hidden = !visible;
+    if (!visible) sidebarDom.statusActionBtn.hidden = true;
+  };
+  setStatusVisible(!!text);
   if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
   if (text) {
     const ttl = action ? Math.max(2200, Number(action.durationMs) || 8500) : 2200;
     copyFeedbackTimer = setTimeout(() => {
       copyFeedbackTimer = null;
       pendingStatusAction = null;
-      if (sidebarDom) {
-        sidebarDom.statusRowEl.hidden = true;
-        sidebarDom.copyStatusEl.hidden = true;
-        sidebarDom.statusActionBtn.hidden = true;
-      }
+      setStatusVisible(false);
     }, ttl);
   }
 }
@@ -394,57 +461,61 @@ function handleRetranslateClick(id: string, e: Event): void {
   void retranslateTranscriptEntries([entry], "sidebar-row");
 }
 
-function rowSignature(entry: TranscriptEntry, transTop: boolean, query: string): string {
-  return `${entry.startMs}|${entry.translated ? 1 : 0}|${transTop ? 1 : 0}|` +
-    `${retranslatingIds.has(entry.id) ? 1 : 0}|${query}|${entry.source}|${entry.translation}`;
-}
-
 function buildOrPatchRow(
   entry: TranscriptEntry,
   terms: string[],
   transTop: boolean,
   queryKey: string
 ): HTMLElement {
-  const sig = rowSignature(entry, transTop, queryKey);
+  const busy = retranslatingIds.has(entry.id);
+  const sig = transcriptRowSignature(entry, transTop, busy, queryKey);
   const existing = rowRecordsById.get(entry.id);
   if (existing && existing.sig === sig) {
     existing.entry = entry;
     existing.el.classList.toggle("ytds-ts-active", entry.id === activeEntryId);
     return existing.el;
   }
-  let row: HTMLElement;
-  if (existing) {
-    row = existing.el;
-  } else {
-    row = document.createElement("div");
+  const row = existing ? existing.el : document.createElement("div");
+  if (!existing) {
     row.className = "ytds-ts-item";
     row.setAttribute("role", "listitem");
     row.addEventListener("click", () => handleRowClick(row));
   }
   populateSidebarRow(row, entry, {
-    terms,
-    transTop,
-    active: entry.id === activeEntryId,
-    busy: retranslatingIds.has(entry.id),
-    onTimeClick: handleTimeClick,
-    onRetranslateClick: handleRetranslateClick
+    terms, transTop, active: entry.id === activeEntryId, busy,
+    onTimeClick: handleTimeClick, onRetranslateClick: handleRetranslateClick
   });
   rowRecordsById.set(entry.id, { el: row, sig, entry });
   return row;
 }
 
-function renderVirtualizedWindow(force = false): void {
+function renderVirtualizedWindow(force = false, targetIndexOverride?: number): void {
   if (!sidebarDom || !sidebarOpen) return;
   const total = visibleEntries.length;
   if (total <= SIDEBAR_VIRTUALIZE_THRESHOLD) return;
+  measureRenderedRows();
   const list = sidebarDom.listEl;
   const viewHeight = Math.max(240, Number(list.clientHeight) || 400);
-  const scrollTop = Math.max(0, Number(list.scrollTop) || 0);
-  const firstVisible = Math.floor(scrollTop / VIRTUAL_ESTIMATED_ROW_PX);
-  const visibleCount = Math.ceil(viewHeight / VIRTUAL_ESTIMATED_ROW_PX);
+  const prevScrollTop = Math.max(0, Number(list.scrollTop) || 0);
+  const prevScrollHeight = Number(list.scrollHeight) || 0;
+  const atBottom = targetIndexOverride == null && !followPlayback &&
+    prevScrollHeight > viewHeight + 8 && prevScrollTop >= prevScrollHeight - viewHeight - 8;
+  const anchor = targetIndexOverride == null && !atBottom
+    ? findVisibleScrollAnchor(rowById, prevScrollTop, viewHeight) : null;
+  const offsets = buildVirtualOffsets(
+    visibleEntries, rowHeightsById, estimatedTranslatedPx, estimatedUntranslatedPx
+  );
+  const totalHeight = offsets[total];
+  const minEstPx = Math.max(32, Math.min(estimatedTranslatedPx, estimatedUntranslatedPx));
+  const visibleCount = Math.max(6, Math.ceil(viewHeight / minEstPx));
+  const firstVisible = targetIndexOverride != null && targetIndexOverride >= 0 && targetIndexOverride < total
+    ? targetIndexOverride
+    : atBottom
+      ? Math.max(0, total - visibleCount)
+      : indexAtOffset(offsets, total, prevScrollTop);
   const start = Math.max(0, firstVisible - VIRTUAL_OVERSCAN_ROWS);
   const end = Math.min(total, firstVisible + visibleCount + VIRTUAL_OVERSCAN_ROWS);
-  if (!force && start === virtualWindowStart && end === virtualWindowEnd) return;
+  if (!force && !atBottom && start === virtualWindowStart && end === virtualWindowEnd) return;
   virtualWindowStart = start;
   virtualWindowEnd = end;
 
@@ -452,12 +523,7 @@ function renderVirtualizedWindow(force = false): void {
   const transTop = settings.order !== "orig-top";
   const queryKey = searchQuery.trim();
   const frag = document.createDocumentFragment();
-  if (start > 0) {
-    const topSpacer = document.createElement("div");
-    topSpacer.className = "ytds-ts-spacer";
-    topSpacer.style.height = `${start * VIRTUAL_ESTIMATED_ROW_PX}px`;
-    frag.appendChild(topSpacer);
-  }
+  if (start > 0) frag.appendChild(buildSpacerEl(offsets[start]));
   const nextRowById = new Map<string, HTMLElement>();
   for (let i = start; i < end; i++) {
     const entry = visibleEntries[i];
@@ -465,15 +531,23 @@ function renderVirtualizedWindow(force = false): void {
     nextRowById.set(entry.id, row);
     frag.appendChild(row);
   }
-  const remaining = total - end;
-  if (remaining > 0) {
-    const bottomSpacer = document.createElement("div");
-    bottomSpacer.className = "ytds-ts-spacer";
-    bottomSpacer.style.height = `${remaining * VIRTUAL_ESTIMATED_ROW_PX}px`;
-    frag.appendChild(bottomSpacer);
-  }
+  const bottomHeight = Math.max(0, Math.round(totalHeight - offsets[end]));
+  if (end < total && bottomHeight > 0) frag.appendChild(buildSpacerEl(bottomHeight));
   rowById = nextRowById;
   list.replaceChildren(frag);
+  measureRenderedRows();
+  if (targetIndexOverride == null) {
+    if (atBottom) {
+      const nextScrollHeight = Number(list.scrollHeight) || 0;
+      if (nextScrollHeight > viewHeight) list.scrollTop = Math.max(0, nextScrollHeight - viewHeight);
+    } else if (anchor && nextRowById.has(anchor.id)) {
+      const anchorTop = Number(nextRowById.get(anchor.id)!.offsetTop) || 0;
+      const targetTop = Math.max(0, Math.round(anchorTop - anchor.delta));
+      if (anchorTop > 0 && Math.abs((Number(list.scrollTop) || 0) - targetTop) > 1) list.scrollTop = targetTop;
+    } else if (Math.abs((Number(list.scrollTop) || 0) - prevScrollTop) > 1) {
+      list.scrollTop = prevScrollTop;
+    }
+  }
 }
 
 function createSidebarDom(): SidebarDom {
@@ -487,6 +561,18 @@ function createSidebarDom(): SidebarDom {
         renderTranscriptList();
         if (activeEntryId && followPlayback) scrollToEntryId(activeEntryId);
       }
+    },
+    onToggleTranslateAll: () => {
+      const total = allEntries.length;
+      const translated = allEntries.reduce((n, item) => n + (item.translated ? 1 : 0), 0);
+      if (total > 0 && translated >= total) {
+        showSidebarStatus(t("transcriptTranslateAllDone", "已翻译完全部字幕"));
+        return;
+      }
+      const next = !captionSession.translateToEnd;
+      if (typeof setAiTranslateToEnd === "function") setAiTranslateToEnd(next);
+      else captionSession.translateToEnd = next;
+      updateBadgeAndControls();
     },
     onStatusAction: () => {
       const fn = pendingStatusAction;
@@ -530,10 +616,15 @@ function createSidebarDom(): SidebarDom {
         termTargetInput.focus();
       }
     },
-    onUserScrollIntent: () => { userScrollIntent = true; },
+    onUserScrollIntent: () => {
+      userScrollIntent = true;
+      userScrollIntentAt = Date.now();
+    },
     onScrollEnd: () => { programmaticScrolling = false; },
     onListScroll: () => {
-      if (visibleEntries.length > SIDEBAR_VIRTUALIZE_THRESHOLD) {
+      const recentUserIntent = userScrollIntent ||
+        (userScrollIntentAt > 0 && Date.now() - userScrollIntentAt <= USER_SCROLL_INTENT_WINDOW_MS);
+      if (visibleEntries.length > SIDEBAR_VIRTUALIZE_THRESHOLD && (!programmaticScrolling || recentUserIntent)) {
         if (typeof requestAnimationFrame === "function") {
           if (virtualScrollFrame == null) {
             virtualScrollFrame = requestAnimationFrame(() => {
@@ -546,8 +637,9 @@ function createSidebarDom(): SidebarDom {
         }
       }
       if (!followPlayback) return;
-      if (programmaticScrolling && !userScrollIntent) return;
+      if (!recentUserIntent) return;
       userScrollIntent = false;
+      userScrollIntentAt = 0;
       programmaticScrolling = false;
       followPlayback = false;
       updateBadgeAndControls();
@@ -567,6 +659,7 @@ export function renderTranscriptList(): void {
   if (!sidebarDom) return;
   updateBadgeAndControls();
   if (!sidebarOpen) return;
+  syncSidebarHeightToPlayer(sidebarDom, typeof getPlayer === "function" ? getPlayer() : null);
 
   if (hasActiveSelectionInList()) {
     pendingDeferredRender = true;
@@ -592,7 +685,10 @@ export function renderTranscriptList(): void {
   sidebarDom.emptyEl.hidden = true;
 
   if (visibleEntries.length > SIDEBAR_VIRTUALIZE_THRESHOLD) {
-    renderVirtualizedWindow(true);
+    const activeIdx = followPlayback && activeEntryId && !searchQuery.trim()
+      ? visibleEntries.findIndex((e) => e.id === activeEntryId) : -1;
+    renderVirtualizedWindow(true, activeIdx >= 0 ? activeIdx : undefined);
+    if (activeIdx >= 0 && !userScrollIntent) scrollToEntryId(activeEntryId);
     return;
   }
 
@@ -655,7 +751,7 @@ export function notifyTranscriptDataChanged(immediate = false): void {
     contentHooks.syncTranscriptSidebar();
     return;
   }
-  if (!sidebarDom && settings.enabled && isWatchPage()) {
+  if (!sidebarDom && canMountTranscriptSidebar()) {
     ensureTranscriptSidebar();
   }
   if (!sidebarDom) return;
@@ -676,7 +772,7 @@ export function ensureTranscriptSidebar(): HTMLElement | null {
     contentHooks.syncTranscriptSidebar();
     return null;
   }
-  if (!settings.enabled || !isWatchPage()) {
+  if (!canMountTranscriptSidebar()) {
     removeTranscriptSidebar();
     return null;
   }
@@ -707,6 +803,13 @@ export function ensureTranscriptSidebar(): HTMLElement | null {
       }
     });
   }
+  if (!detachHeightSync) {
+    detachHeightSync = attachSidebarHeightSync(
+      sidebarDom,
+      () => (typeof getPlayer === "function" ? getPlayer() : null),
+      () => sidebarOpen
+    );
+  }
   renderTranscriptList();
   return sidebarDom.root;
 }
@@ -715,7 +818,7 @@ export function observeTranscriptSidebarMount(): void {
   registerWatchHostMount({
     id: "transcript-sidebar",
     needsMount: () => {
-      if (!settings.enabled || !isWatchPage()) return false;
+      if (!canMountTranscriptSidebar()) return false;
       if (sidebarDom && sidebarDom.root.isConnected) {
         const parent = sidebarDom.root.parentElement;
         if (parent && !parent.hidden) return false;
@@ -731,7 +834,7 @@ export function syncTranscriptSidebar(): void {
     contentHooks.syncTranscriptSidebar();
     return;
   }
-  if (!settings.enabled || !isWatchPage()) {
+  if (!canMountTranscriptSidebar()) {
     removeTranscriptSidebar();
     notifyWatchHostChanged();
     return;
@@ -753,11 +856,20 @@ export function removeTranscriptSidebar(): void {
     unsubSessionEvents();
     unsubSessionEvents = null;
   }
+  if (detachHeightSync) {
+    detachHeightSync();
+    detachHeightSync = null;
+  }
   allEntries = [];
   visibleEntries = [];
   entryById.clear();
   rowById.clear();
   rowRecordsById.clear();
+  rowHeightsById.clear();
+  estimatedTranslatedPx = VIRTUAL_TRANSLATED_ROW_PX;
+  estimatedUntranslatedPx = VIRTUAL_UNTRANSLATED_ROW_PX;
+  estimatedTranslatedLocked = false;
+  estimatedUntranslatedLocked = false;
   retranslatingIds.clear();
   pendingStatusAction = null;
   pendingDeferredRender = false;
@@ -771,6 +883,7 @@ export function removeTranscriptSidebar(): void {
   followPlayback = true;
   programmaticScrolling = false;
   userScrollIntent = false;
+  userScrollIntentAt = 0;
   if (sidebarDom) {
     sidebarDom.root.remove();
     sidebarDom = null;

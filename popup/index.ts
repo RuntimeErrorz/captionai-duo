@@ -3,12 +3,8 @@
 
 import {
   DEFAULTS,
-  inferAiProviderType,
   normalizeAiBaseUrl,
-  normalizeAiContextCount,
   normalizeAiMaxConcurrency,
-  normalizeAiPrefetchBatches,
-  normalizeAiProviderType,
   normalizeAiRateLimitRpm,
   normalizeAiRequestItems,
   normalizeTargetLang
@@ -52,7 +48,6 @@ import { normalizeBackupSettings } from "./config-transfer.ts";
 import {
   clearAiSessionStatus,
   refreshEngineStatus,
-  updateProviderPlaceholders,
   wireAiConnectionControls
 } from "./ai-controls.ts";
 import {
@@ -217,6 +212,7 @@ interface CaptionTrackResponse {
   channelName?: string;
   videoTitle?: string;
   notYoutube?: boolean;
+  liveStream?: boolean;
 }
 
 export function paintCaptionTrackOptions(response: CaptionTrackResponse | null | undefined): void {
@@ -228,11 +224,12 @@ export function paintCaptionTrackOptions(response: CaptionTrackResponse | null |
     ? response!.tracks!.map(safeCaptionTrack).filter((v): v is SafeCaptionTrack => v !== null).slice(0, 100)
     : [];
   const notYoutube = Boolean(response && response.notYoutube) && tracks.length === 0;
+  const liveStream = Boolean(response && response.liveStream) && tracks.length === 0;
   const wanted = String((response && response.selectedTrackId) || "auto");
   const preferredTrackId = String((response && response.preferredTrackId) || "");
   const displayedTrackId = wanted === "auto" ? preferredTrackId : wanted;
   const wantedTranslation = String((response && response.selectedTranslationTrackId) || "ai");
-  const optionsKey = JSON.stringify([tracks.map((track) => [track.id, track.label]), notYoutube]);
+  const optionsKey = JSON.stringify([tracks.map((track) => [track.id, track.label]), notYoutube, liveStream]);
   const paintKey = JSON.stringify([optionsKey, displayedTrackId, wantedTranslation]);
   if (paintKey === lastCaptionTrackPaintKey) return;
   lastCaptionTrackPaintKey = paintKey;
@@ -250,9 +247,11 @@ export function paintCaptionTrackOptions(response: CaptionTrackResponse | null |
     } else {
       const placeholder = document.createElement("option");
       placeholder.value = "";
-      placeholder.textContent = notYoutube
-        ? t("captionTrackUnavailable", "未检测到视频")
-        : t("captionTrackLoadingShort", "读取中…");
+      placeholder.textContent = liveStream
+        ? t("captionTrackLiveShort", "直播无字幕")
+        : notYoutube
+          ? t("captionTrackUnavailable", "未检测到视频")
+          : t("captionTrackLoadingShort", "读取中…");
       placeholder.disabled = true;
       placeholder.selected = true;
       select.replaceChildren(placeholder);
@@ -273,7 +272,7 @@ export function paintCaptionTrackOptions(response: CaptionTrackResponse | null |
     translationSelect.replaceChildren(...translationOptions);
   }
   select.disabled = tracks.length === 0;
-  translationSelect.disabled = notYoutube;
+  translationSelect.disabled = notYoutube || liveStream;
   const fallbackTrackId = tracks.length ? tracks[0].id : "";
   select.value = tracks.some((track) => track.id === displayedTrackId)
     ? displayedTrackId : fallbackTrackId;
@@ -284,9 +283,11 @@ export function paintCaptionTrackOptions(response: CaptionTrackResponse | null |
     hint.textContent = "";
     hint.hidden = true;
   } else {
-    hint.textContent = notYoutube
-      ? t("captionTrackNotYoutube", "仅在 YouTube 视频页可用")
-      : t("captionTrackLoading", "正在读取字幕轨…");
+    hint.textContent = liveStream
+      ? t("liveStreamAutoClosed", "直播页面无字幕，已自动关闭")
+      : notYoutube
+        ? t("captionTrackNotYoutube", "仅在 YouTube 视频页可用")
+        : t("captionTrackLoading", "正在读取字幕轨…");
     hint.hidden = false;
   }
   hint.classList.remove("warn");
@@ -328,7 +329,7 @@ export async function refreshCaptionTracks(): Promise<void> {
       paintCaptionTrackOptions(response);
       updateActiveTabChannel(response.channelId, response.channelName);
       const hasTracks = Array.isArray(response.tracks) && response.tracks.length > 0;
-      captionTrackRefreshIntervalMs = hasTracks
+      captionTrackRefreshIntervalMs = hasTracks || response.liveStream
         ? CAPTION_TRACK_REFRESH_IDLE_MS : CAPTION_TRACK_REFRESH_FAST_MS;
     } else {
       paintCaptionTrackOptions({ tracks: [], selectedTrackId: "auto", notYoutube: true });
@@ -437,15 +438,10 @@ export function bindUI(): void {
   const debugEl = $<HTMLInputElement>("debugEnabled");
   if (debugEl) debugEl.checked = !!state.debugEnabled;
   setVal("targetLang", state.targetLang);
-  setVal("aiProviderType", state.aiProviderType);
-  updateProviderPlaceholders(state.aiProviderType);
   setVal("aiBaseUrl", state.aiBaseUrl);
   $("aiBaseUrl")?.setAttribute("aria-invalid", "false");
   setVal("aiModel", state.aiModel);
   $("aiModel")?.setAttribute("aria-invalid", "false");
-  setVal("aiContextPast", state.aiContextPast);
-  setVal("aiContextFuture", state.aiContextFuture);
-  setVal("aiPrefetchBatches", state.aiPrefetchBatches);
   setVal("aiRequestItems", state.aiRequestItems);
   setVal("aiRateLimitRpm", state.aiRateLimitRpm);
   setVal("aiMaxConcurrency", state.aiMaxConcurrency);
@@ -658,14 +654,7 @@ export function bootPopup(): void {
     const state = { ...DEFAULTS, ...raw };
     state.targetLang = normalizeTargetLang(state.targetLang);
     state.aiBaseUrl = normalizeAiBaseUrl(state.aiBaseUrl) || DEFAULTS.aiBaseUrl;
-    state.aiProviderType = normalizeAiProviderType(
-      raw.aiProviderType,
-      inferAiProviderType(state.aiBaseUrl)
-    );
     state.aiModel = String(state.aiModel || "").trim() || DEFAULTS.aiModel;
-    state.aiContextPast = normalizeAiContextCount(state.aiContextPast, DEFAULTS.aiContextPast);
-    state.aiContextFuture = normalizeAiContextCount(state.aiContextFuture, DEFAULTS.aiContextFuture);
-    state.aiPrefetchBatches = normalizeAiPrefetchBatches(state.aiPrefetchBatches);
     state.aiRequestItems = normalizeAiRequestItems(state.aiRequestItems, DEFAULTS.aiRequestItems);
     state.aiRateLimitRpm = normalizeAiRateLimitRpm(state.aiRateLimitRpm, DEFAULTS.aiRateLimitRpm);
     state.aiMaxConcurrency = normalizeAiMaxConcurrency(state.aiMaxConcurrency, DEFAULTS.aiMaxConcurrency);

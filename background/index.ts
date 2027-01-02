@@ -6,7 +6,6 @@ import "./ledger.ts";
 import "./state.ts";
 import "./network.ts";
 import "./rate-limit.ts";
-import "./provider-adapters.ts";
 import "./sse.ts";
 import "./http.ts";
 import "./jsonl-observer.ts";

@@ -4,11 +4,25 @@
 
 import type { CaptionCatalog, CaptionTrackInfo } from "./caption-tracks.ts";
 import {
+  collectPlayerResponses,
   currentPlayerResponseRef,
+  orderedPlayerElements,
+  parsePlayerResponseObject,
   subscribeYouTubeNavigationEvents
 } from "./player-adapter.ts";
 
 export { currentPlayerResponseRef };
+
+export interface LiveStreamDetection {
+  known: boolean;
+  isLive: boolean;
+  reason: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>) : null;
+}
 
 export function isLiveStreamTimedtextUrl(url: unknown): boolean {
   try {
@@ -16,6 +30,71 @@ export function isLiveStreamTimedtextUrl(url: unknown): boolean {
   } catch (_e) {
     return false;
   }
+}
+
+export function isLiveStreamPlayerResponse(
+  response: Record<string, unknown> | null | undefined,
+  videoId: string
+): LiveStreamDetection {
+  const res = asRecord(response);
+  if (!res || !videoId) return { known: false, isLive: false, reason: "" };
+  const details = asRecord(res.videoDetails);
+  const respVid = typeof (details && details.videoId) === "string" ? String(details!.videoId) : "";
+  if (respVid !== videoId) return { known: false, isLive: false, reason: "" };
+
+  // Archived live VOD replays keep videoDetails.isLiveContent === true while
+  // isLive is false/absent and liveBroadcastDetails.isLiveNow is false. Only
+  // active broadcasts and upcoming/offline live rooms lack VOD subtitles.
+  if (details && details.isLive === true) {
+    return { known: true, isLive: true, reason: "live-stream-player" };
+  }
+  const micro = asRecord(asRecord(res.microformat) && asRecord(res.microformat)!.playerMicroformatRenderer);
+  const broadcast = asRecord(micro && micro.liveBroadcastDetails);
+  if (broadcast && broadcast.isLiveNow === true) {
+    return { known: true, isLive: true, reason: "live-stream-broadcast" };
+  }
+  const playability = asRecord(res.playabilityStatus);
+  if ((details && details.isUpcoming === true) ||
+      (playability && playability.status === "LIVE_STREAM_OFFLINE")) {
+    return { known: true, isLive: true, reason: "live-stream-upcoming" };
+  }
+  return { known: true, isLive: false, reason: "" };
+}
+
+export function detectLiveStream(videoId: string): LiveStreamDetection {
+  if (!videoId) return { known: false, isLive: false, reason: "" };
+  let known = false;
+  for (const response of collectPlayerResponses()) {
+    const det = isLiveStreamPlayerResponse(response, videoId);
+    if (det.isLive) return det;
+    if (det.known) known = true;
+  }
+  for (const player of orderedPlayerElements()) {
+    if (!player) continue;
+    try {
+      const videoData = typeof player.getVideoData === "function" ? asRecord(player.getVideoData()) : null;
+      const dataVid = typeof (videoData && videoData.video_id) === "string"
+        ? String(videoData!.video_id) : "";
+      if (dataVid !== videoId) continue;
+      if (videoData && videoData.isLive === true) {
+        return { known: true, isLive: true, reason: "live-stream-player" };
+      }
+      if (player.classList && typeof player.classList.contains === "function" &&
+          player.classList.contains("ytp-live")) {
+        return { known: true, isLive: true, reason: "live-stream-player" };
+      }
+      known = true;
+    } catch (_e) { /* never throw into the page */ }
+  }
+  return { known, isLive: false, reason: "" };
+}
+
+function responseRefMatchesVideoId(responseRef: unknown, videoId: string): boolean {
+  const parsed = parsePlayerResponseObject(responseRef);
+  if (!parsed) return false;
+  const details = asRecord(parsed.videoDetails);
+  const respVid = typeof (details && details.videoId) === "string" ? String(details!.videoId) : "";
+  return !respVid || respVid === videoId;
 }
 
 function mergeTrackSource(
@@ -213,12 +292,13 @@ export function createVideoPollController(options: {
       return;
     }
     const responseRef = currentPlayerResponseRef();
+    const responseMatches = !!responseRef && responseRefMatchesVideoId(responseRef, videoId);
     if (!changed && videoId === lastPolledVideoId &&
-        responseRef && responseRef === lastPolledPlayerResponse) {
+        responseMatches && responseRef === lastPolledPlayerResponse) {
       return;
     }
     lastPolledVideoId = videoId;
-    lastPolledPlayerResponse = responseRef;
+    lastPolledPlayerResponse = responseMatches ? responseRef : null;
     onCatalogNeeded(false);
   }
 

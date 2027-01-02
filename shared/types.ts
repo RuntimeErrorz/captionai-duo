@@ -111,8 +111,6 @@ export interface ScheduleLatencyEstimate {
   measured: boolean;
 }
 
-export type AiProviderType = "openai" | "anthropic" | "gemini" | "openai-responses";
-
 export type ScriptFamily =
   | "latin"
   | "han"
@@ -132,23 +130,6 @@ export interface AiTokenUsage {
   cacheHitTokens: number;
   cacheMissTokens: number;
   reasoningTokens: number;
-}
-
-export interface AiTokenScopeUsage extends AiTokenUsage {
-  scope: string;
-  provider: AiProviderType;
-  model: string;
-  baseUrlHost: string;
-  requests: number;
-  reportedResponses: number;
-  unreportedResponses: number;
-  updatedAt: number;
-}
-
-export interface AiTokenPricing {
-  inputPerMillion: number;
-  outputPerMillion: number;
-  cacheHitPerMillion?: number;
 }
 
 export interface CacheClearState {
@@ -175,13 +156,9 @@ export interface AiErrorDescriptor {
 export interface ExtensionSettings {
   enabled: boolean;
   targetLang: string;
-  aiProviderType?: AiProviderType;
   aiBaseUrl: string;
   aiModel: string;
   aiExtraBodyRevision: number;
-  aiContextPast: number;
-  aiContextFuture: number;
-  aiPrefetchBatches: number;
   aiRequestItems: number;
   aiRateLimitRpm: number;
   aiMaxConcurrency: number;

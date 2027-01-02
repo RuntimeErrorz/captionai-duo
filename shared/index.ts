@@ -10,7 +10,6 @@ export {
 export { sanitizeDiagnosticValue } from "./diagnostics.ts";
 export {
   TARGET_LANGS,
-  AI_PROVIDER_TYPES,
   AI_DEFAULT_BASE_URL,
   AI_DEFAULT_MODEL,
   AI_PROMPT_CACHE_VERSION,
@@ -20,8 +19,6 @@ export {
   DEFAULTS,
   FONT_STACKS,
   utf8ByteLength,
-  normalizeAiProviderType,
-  inferAiProviderType,
   normalizeTargetLang,
   scriptFamilyOf,
   isBicameralScript,
@@ -41,13 +38,13 @@ export {
   compactAiPromptContextRows,
   aiExtraBodyUsesThinking,
   aiChatCompletionBody,
-  normalizeAiPrefetchBatches,
   normalizeAiRequestItems,
   aiRequestItemsLimit,
   normalizeAiRateLimitRpm,
   normalizeAiMaxConcurrency,
-  normalizeAiContextCount,
-  preparePromptContexts
+  preparePromptContexts,
+  adaptivePromptContextBudgets,
+  prepareAdaptivePromptContexts
 } from "./core.ts";
 export {
   cuePauseMs,
@@ -74,7 +71,7 @@ export {
   commitStateSkipCommitted,
   commitStateRaiseDemand,
   commitStateExtendLookahead,
-  commitStateResetLookahead,
+  commitStateTrimLookahead,
   commitStateDropDemand,
   commitStateNoProgress,
   commitStateViolations
@@ -85,7 +82,8 @@ export {
   scheduleLatencyEstimate,
   scheduleProgressFresh,
   scheduleFirstOverdue,
-  scheduleWriterStuck
+  scheduleWriterStuck,
+  scheduleLookaheadHorizon
 } from "./schedule.ts";
 export {
   aiJsonlObjects,

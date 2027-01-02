@@ -4,7 +4,6 @@ import { sanitizeDiagnosticValue } from "./diagnostics.ts";
 import type {
   AiErrorDescriptor,
   AiExtraBodyResult,
-  AiProviderType,
   AiTokenUsage,
   ExtensionSettings,
   PromptContextEntry,
@@ -18,11 +17,6 @@ export const TARGET_LANGS = Object.freeze([
 ] as const);
 const TARGET_LANG_SET = new Set<string>(TARGET_LANGS);
 
-export const AI_PROVIDER_TYPES = Object.freeze([
-  "openai", "anthropic", "gemini", "openai-responses"
-] as const);
-const AI_PROVIDER_TYPE_SET = new Set<string>(AI_PROVIDER_TYPES);
-
 export const AI_DEFAULT_BASE_URL = "https://api.deepseek.com";
 export const AI_DEFAULT_MODEL = "deepseek-v4-flash";
 // The one request-size cap (items per request) for every lane, the popup
@@ -30,7 +24,7 @@ export const AI_DEFAULT_MODEL = "deepseek-v4-flash";
 const AI_REQUEST_ITEMS_MAX = 320;
 // Identity of the translation prompt and output protocol. Response caches
 // and the per-video ledger are invalidated whenever it changes.
-export const AI_PROMPT_CACHE_VERSION = "prompt-v35-line-discipline-jsonl";
+export const AI_PROMPT_CACHE_VERSION = "prompt-v36-adaptive-context-jsonl";
 export const AI_LEDGER_KEY_PREFIX = "aiLedgerV1:";
 export const AI_LEDGER_INDEX_KEY = "aiLedgerIndexV1";
 export const AI_CACHE_CLEAR_REVISION_KEY = "aiTranslationCacheRevision";
@@ -45,7 +39,7 @@ const AI_EXTRA_BODY_FORBIDDEN_KEYS = new Set([
 const AI_EXTRA_BODY_RESERVED_KEYS = new Set([
   "messages", "model", "stream", "max_tokens", "max_completion_tokens",
   "response_format", "tools", "tool_choice", "parallel_tool_calls", "n",
-  "modalities", "audio", "system", "contents", "input", "instructions"
+  "modalities", "audio"
 ]);
 
 const AI_MAX_RATE_LIMIT_RPM = 600;
@@ -58,13 +52,9 @@ const AI_MAX_CONCURRENCY = 16;
 export const DEFAULTS: Readonly<ExtensionSettings> = Object.freeze({
   enabled: true,
   targetLang: "zh-CN",
-  aiProviderType: "openai",
   aiBaseUrl: AI_DEFAULT_BASE_URL,
   aiModel: AI_DEFAULT_MODEL,
   aiExtraBodyRevision: 0,
-  aiContextPast: 1,
-  aiContextFuture: 1,
-  aiPrefetchBatches: 5,
   aiRequestItems: AI_REQUEST_ITEMS_MAX,
   aiRateLimitRpm: 0,
   aiMaxConcurrency: 4,
@@ -128,25 +118,6 @@ export function utf8ByteLength(value: unknown): number {
     else bytes += 3;
   }
   return bytes;
-}
-
-export function normalizeAiProviderType(value: unknown, fallback: AiProviderType = "openai"): AiProviderType {
-  const raw = String(value == null ? "" : value).trim().toLowerCase();
-  return AI_PROVIDER_TYPE_SET.has(raw) ? (raw as AiProviderType) : fallback;
-}
-
-export function inferAiProviderType(baseUrlValue: unknown): AiProviderType {
-  const raw = String(baseUrlValue == null ? "" : baseUrlValue).trim();
-  if (!raw) return "openai";
-  try {
-    const url = new URL(raw);
-    const host = url.hostname.toLowerCase();
-    const path = url.pathname.replace(/\/+$/, "").toLowerCase();
-    if (host === "api.anthropic.com" || path.endsWith("/messages")) return "anthropic";
-    if (host === "generativelanguage.googleapis.com" && !path.includes("/openai")) return "gemini";
-    if (path.endsWith("/responses")) return "openai-responses";
-  } catch (_e) { /* fall back to openai */ }
-  return "openai";
 }
 
 export function normalizeTargetLang(value: unknown): string {
@@ -287,18 +258,12 @@ export function aiCredentialScope(baseUrlValue: unknown): string {
 
 export function aiRequestProfileScope(
   baseUrlValue: unknown,
-  modelValue: unknown,
-  providerTypeValue?: unknown
+  modelValue: unknown
 ): string {
   const baseUrl = normalizeAiBaseUrl(baseUrlValue);
   const model = String(modelValue || "").trim().slice(0, 160);
   if (!baseUrl || !model) return "";
-  const providerType = providerTypeValue == null || providerTypeValue === ""
-    ? "openai"
-    : normalizeAiProviderType(providerTypeValue, "openai");
-  return providerType === "openai"
-    ? JSON.stringify([baseUrl, model])
-    : JSON.stringify([providerType, baseUrl, model]);
+  return JSON.stringify([baseUrl, model]);
 }
 
 function aiExtraBodyError(code: string, key?: string): AiExtraBodyResult {
@@ -611,15 +576,6 @@ export function aiChatCompletionBody(
   return body;
 }
 
-export function normalizeAiPrefetchBatches(value: unknown, fallbackValue?: unknown): number {
-  const count = parseFiniteNumber(value);
-  const parsedFallback = parseFiniteNumber(fallbackValue);
-  const fallback = Number.isFinite(parsedFallback) ? parsedFallback : DEFAULTS.aiPrefetchBatches;
-  return Number.isFinite(count)
-    ? Math.max(0, Math.min(10, Math.round(count)))
-    : Math.max(0, Math.min(10, Math.round(fallback)));
-}
-
 export function normalizeAiRequestItems(value: unknown, fallbackValue?: unknown): number {
   const items = parseFiniteNumber(value);
   const parsedFallback = parseFiniteNumber(fallbackValue);
@@ -650,13 +606,10 @@ export function normalizeAiMaxConcurrency(value: unknown, fallbackValue?: unknow
   return Math.max(1, Math.min(AI_MAX_CONCURRENCY, Math.round(chosen)));
 }
 
-export function normalizeAiContextCount(value: unknown, fallbackValue?: unknown): number {
+function clampPromptContextCount(value: unknown, fallbackValue: number): number {
   const count = parseFiniteNumber(value);
-  const parsedFallback = parseFiniteNumber(fallbackValue);
-  const fallback = Number.isFinite(parsedFallback) ? parsedFallback : 0;
-  return Number.isFinite(count)
-    ? Math.max(0, Math.min(20, Math.round(count)))
-    : Math.max(0, Math.min(20, Math.round(fallback)));
+  const chosen = Number.isFinite(count) ? count : fallbackValue;
+  return Math.max(0, Math.min(20, Math.round(chosen)));
 }
 
 function normalizedContextText(value: unknown): string {
@@ -699,8 +652,8 @@ export function preparePromptContexts(
   currentItemsValue: unknown,
   maxSourceCharsValue?: unknown
 ) {
-  const pastCount = normalizeAiContextCount(pastCountValue, 0);
-  const futureCount = normalizeAiContextCount(futureCountValue, 0);
+  const pastCount = clampPromptContextCount(pastCountValue, 1);
+  const futureCount = clampPromptContextCount(futureCountValue, 1);
   const currentItems = Array.isArray(currentItemsValue) ? currentItemsValue.filter(Boolean) : [];
   const currentText = currentItems
     .map((item) => String((item as Record<string, unknown>).text || ""))
@@ -741,6 +694,126 @@ export function preparePromptContexts(
   return {
     past,
     future,
+    currentChars,
+    usedChars: Math.max(currentChars, maxSourceChars - remaining),
+    maxSourceChars,
+    droppedPast: Math.max(0, pastCandidates.length - past.length),
+    droppedFuture: Math.max(0, futureCandidates.length - future.length)
+  };
+}
+
+const CJK_WEIGHT_PATTERN = /[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/;
+const AI_SHORT_WINDOW_ITEMS = 48;
+const AI_SHORT_WINDOW_WEIGHTED_CHARS = 320;
+const AI_PAST_BUDGET_SHORT_CHARS = 320;
+const AI_PAST_BUDGET_NORMAL_CHARS = 200;
+const AI_FUTURE_BUDGET_SHORT_CHARS = 240;
+const AI_FUTURE_BUDGET_NORMAL_CHARS = 140;
+
+function semanticContextCharWeight(value: unknown): number {
+  const text = String(value || "").replace(/\s+/g, " ").trim();
+  let weight = 0;
+  for (const ch of text) {
+    weight += CJK_WEIGHT_PATTERN.test(ch) ? 2 : 1;
+  }
+  return weight;
+}
+
+export function adaptivePromptContextBudgets(
+  currentItemsValue: unknown,
+  hasTrailingRunway = false
+): { pastBudgetChars: number; futureBudgetChars: number; shortWindow: boolean } {
+  const currentItems = Array.isArray(currentItemsValue) ? currentItemsValue.filter(Boolean) : [];
+  let weightedChars = 0;
+  for (let i = 0; i < currentItems.length; i++) {
+    const item = currentItems[i] as Record<string, unknown>;
+    weightedChars += semanticContextCharWeight(item && item.text);
+    if (i > 0) weightedChars += 1;
+  }
+  const shortWindow = currentItems.length <= AI_SHORT_WINDOW_ITEMS ||
+    weightedChars < AI_SHORT_WINDOW_WEIGHTED_CHARS;
+  return {
+    pastBudgetChars: shortWindow ? AI_PAST_BUDGET_SHORT_CHARS : AI_PAST_BUDGET_NORMAL_CHARS,
+    futureBudgetChars: hasTrailingRunway
+      ? 0
+      : (shortWindow ? AI_FUTURE_BUDGET_SHORT_CHARS : AI_FUTURE_BUDGET_NORMAL_CHARS),
+    shortWindow
+  };
+}
+
+// Adaptive context preparation: deduplicate rolling ASR candidates FIRST so
+// overlapping fragments never starve the prompt, then fill outward from the
+// active window edge up to semantic character budgets. Requests that already
+// carry an uncommitted trailing runway omit FUTURE_CONTEXT entirely.
+export function prepareAdaptivePromptContexts(
+  beforeValue: unknown,
+  afterValue: unknown,
+  currentItemsValue: unknown,
+  options?: { hasTrailingRunway?: boolean; maxSourceChars?: unknown } | null
+) {
+  const currentItems = Array.isArray(currentItemsValue) ? currentItemsValue.filter(Boolean) : [];
+  const currentText = currentItems
+    .map((item) => String((item as Record<string, unknown>).text || ""))
+    .join(" ");
+  const currentChars = currentItems.reduce(
+    (sum, item) => sum + String((item as Record<string, unknown>).text || "").length + AI_CONTEXT_ITEM_OVERHEAD_CHARS,
+    0
+  );
+  const maxSourceChars = Math.max(
+    1024, Math.floor(parseFiniteNumber(options && options.maxSourceChars) || AI_DEFAULT_MAX_SOURCE_CHARS)
+  );
+  let remaining = Math.max(0, maxSourceChars - currentChars);
+  const { pastBudgetChars, futureBudgetChars, shortWindow } = adaptivePromptContextBudgets(
+    currentItems, !!(options && options.hasTrailingRunway)
+  );
+
+  const pastCandidates = pastBudgetChars > 0
+    ? dedupeRollingContext(beforeValue, currentText) : [];
+  const futureCandidates = futureBudgetChars > 0
+    ? dedupeRollingContext(afterValue, currentText) : [];
+
+  const past: Array<PromptContextEntry & Record<string, unknown>> = [];
+  const future: Array<PromptContextEntry & Record<string, unknown>> = [];
+  const seen = new Set<string>();
+
+  let pastWeight = 0;
+  for (let i = pastCandidates.length - 1; i >= 0; i--) {
+    const entry = pastCandidates[i];
+    if (!entry) continue;
+    const key = normalizedContextText(entry.text);
+    if (!key || seen.has(key)) continue;
+    const weight = semanticContextCharWeight(entry.text);
+    if (past.length > 0 && pastWeight + weight > pastBudgetChars) break;
+    const cost = String(entry.text || "").length + 64;
+    if (cost > remaining) break;
+    seen.add(key);
+    remaining -= cost;
+    pastWeight += weight;
+    past.unshift(entry);
+  }
+
+  let futureWeight = 0;
+  for (let i = 0; i < futureCandidates.length; i++) {
+    const entry = futureCandidates[i];
+    if (!entry) continue;
+    const key = normalizedContextText(entry.text);
+    if (!key || seen.has(key)) continue;
+    const weight = semanticContextCharWeight(entry.text);
+    if (future.length > 0 && futureWeight + weight > futureBudgetChars) break;
+    const cost = String(entry.text || "").length + 64;
+    if (cost > remaining) break;
+    seen.add(key);
+    remaining -= cost;
+    futureWeight += weight;
+    future.push(entry);
+  }
+
+  return {
+    past,
+    future,
+    pastBudgetChars,
+    futureBudgetChars,
+    shortWindow,
     currentChars,
     usedChars: Math.max(currentChars, maxSourceChars - remaining),
     maxSourceChars,

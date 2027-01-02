@@ -53,7 +53,7 @@ export function handleContentRuntimeMessage(
     return;
   }
   if (msg.type === "getCaptionTracks") {
-    if (typeof requestCaptionTrackCatalog === "function") {
+    if (typeof requestCaptionTrackCatalog === "function" && !captionSession.liveStreamUnsupported) {
       const tracks = Array.isArray(captionSession.availableCaptionTracks)
         ? captionSession.availableCaptionTracks : [];
       requestCaptionTrackCatalog(tracks.length === 0);

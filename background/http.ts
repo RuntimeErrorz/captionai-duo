@@ -3,18 +3,17 @@
 import {
   AI_DEFAULT_BASE_URL,
   AI_DEFAULT_MODEL,
+  aiChatCompletionBody,
+  aiChatCompletionsUrl,
   aiCredentialScope,
   aiEndpointKind,
   aiHostPermissionPattern,
   aiRequestProfileScope,
-  inferAiProviderType,
   normalizeAiBaseUrl,
-  normalizeAiContextCount,
-  normalizeAiProviderType,
   normalizeAiRateLimitRpm,
   parseAiExtraBody
 } from "../shared/core.ts";
-import type { AiProviderType, ChannelGlossaryEntry, VideoMetadata } from "../shared/types.ts";
+import type { ChannelGlossaryEntry, VideoMetadata } from "../shared/types.ts";
 import {
   AI_MAX_ATTEMPTS,
   AI_RETRY_AFTER_ATTEMPT_MAX_MS,
@@ -43,10 +42,6 @@ import {
   recordAiFirstByte,
   waitForAiRequestSlot
 } from "./rate-limit.ts";
-import {
-  buildProviderRequest,
-  resolveProviderEndpointUrl
-} from "./provider-adapters.ts";
 import {
   readBoundedResponseText,
   readNonSseResponse,
@@ -86,8 +81,7 @@ export async function fetchAiStreamWithTimeout(
   connectTimeoutMs: number,
   externalSignal?: AbortSignal | null,
   onHeaders?: ((response: Response, firstByteMs: number) => void) | null,
-  onTextDelta?: TextDeltaHandler | null,
-  providerType?: AiProviderType
+  onTextDelta?: TextDeltaHandler | null
 ): Promise<AiStreamAttemptResult> {
   const controller = new AbortController();
   const started = Date.now();
@@ -131,9 +125,9 @@ export async function fetchAiStreamWithTimeout(
     }
     const contentType = String(response.headers.get("Content-Type") || "").toLowerCase();
     if (!contentType.includes("text/event-stream")) {
-      return await readNonSseResponse(response, firstByteMs, started, onTextDelta, providerType);
+      return await readNonSseResponse(response, firstByteMs, started, onTextDelta);
     }
-    return await readSseResponse(response, firstByteMs, started, onTextDelta, markStopped, providerType);
+    return await readSseResponse(response, firstByteMs, started, onTextDelta, markStopped);
   } catch (cause: unknown) {
     const c = cause && typeof cause === "object" ? (cause as AiExtendedError) : null;
     const err = new Error((c && c.message) || "AI HTTP attempt failed") as AiExtendedError;
@@ -195,7 +189,7 @@ function annotateAiHttpError(
 export async function getAiConfig(): Promise<AiRuntimeConfig> {
   const [stored, local] = await Promise.all([
     chrome.storage.sync.get([
-      "aiProviderType", "aiBaseUrl", "aiModel", "aiRateLimitRpm", "aiContextPast", "aiContextFuture"
+      "aiBaseUrl", "aiModel", "aiRateLimitRpm"
     ]),
     chrome.storage.local.get({ aiExtraBodyProfiles: {} })
   ]);
@@ -203,28 +197,19 @@ export async function getAiConfig(): Promise<AiRuntimeConfig> {
   const baseUrl = normalizeAiBaseUrl(rawBaseUrl);
   const rawModel = stored.aiModel === undefined ? AI_DEFAULT_MODEL : stored.aiModel;
   const model = String(rawModel == null ? "" : rawModel).trim().slice(0, 160);
-  const inferredProvider = inferAiProviderType(baseUrl);
-  const providerType = stored.aiProviderType === undefined
-    ? inferredProvider
-    : normalizeAiProviderType(stored.aiProviderType, inferredProvider);
   const endpointKind = aiEndpointKind(baseUrl);
   const profiles = local.aiExtraBodyProfiles && typeof local.aiExtraBodyProfiles === "object"
     ? (local.aiExtraBodyProfiles as Record<string, unknown>) : {};
-  const profileScope = aiRequestProfileScope(baseUrl, model, providerType);
-  const legacyScope = aiRequestProfileScope(baseUrl, model);
-  const rawExtra = (profileScope && profiles[profileScope]) || (legacyScope && profiles[legacyScope]) || "";
-  const parsedExtra = parseAiExtraBody(rawExtra);
+  const profileScope = aiRequestProfileScope(baseUrl, model);
+  const parsedExtra = parseAiExtraBody(profileScope ? profiles[profileScope] || "" : "");
   return {
-    providerType,
     endpointKind,
     baseUrl,
-    endpoint: resolveProviderEndpointUrl(baseUrl, providerType, model, true),
+    endpoint: aiChatCompletionsUrl(baseUrl),
     model,
     extraBody: parsedExtra.ok ? parsedExtra.value : {},
     extraBodyCanonical: parsedExtra.ok ? parsedExtra.canonical : "{}",
-    rateLimitRpm: normalizeAiRateLimitRpm(stored.aiRateLimitRpm, 0),
-    contextPast: normalizeAiContextCount(stored.aiContextPast, 1),
-    contextFuture: normalizeAiContextCount(stored.aiContextFuture, 1)
+    rateLimitRpm: normalizeAiRateLimitRpm(stored.aiRateLimitRpm, 0)
   };
 }
 
@@ -315,7 +300,6 @@ async function fetchAiCompletionAttempt(
     ...requestOptions,
     headers: { ...requestOptions.headers, [AI_NETWORK_TRACE_HEADER]: String(attemptInfo.networkTraceId) }
   };
-  const providerType = normalizeAiProviderType(config.providerType, "openai");
   const result = await fetchAiStreamWithTimeout(
     config.endpoint,
     attemptOptions,
@@ -332,8 +316,7 @@ async function fetchAiCompletionAttempt(
         status: response.status
       });
     },
-    typeof trace.onTextDelta === "function" ? trace.onTextDelta : null,
-    providerType
+    typeof trace.onTextDelta === "function" ? trace.onTextDelta : null
   );
   recordAiAttemptResult(attemptInfo, result);
   if (result.response.ok && !attemptInfo.earlyStopped) recordAiCompleteResponse(config, result.totalMs);
@@ -409,9 +392,16 @@ export async function aiRawCompletion(
   const apiKey = await aiApiKeyForConfig(config);
   await ensureAiHostPermission(config);
   const trace: AiCompletionTrace = traceValue && typeof traceValue === "object" ? traceValue : {};
-  const requestOptions = buildProviderRequest(
-    config, apiKey, messages, maxTokens, temperature, { jsonLines: !!trace.jsonLines }
-  );
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const requestOptions: { method: string; credentials: RequestCredentials; headers: Record<string, string>; body: string } = {
+    method: "POST",
+    credentials: "omit",
+    headers,
+    body: JSON.stringify(aiChatCompletionBody(
+      config, messages, maxTokens, temperature, { jsonLines: !!trace.jsonLines }
+    ))
+  };
 
   let res: Response | undefined;
   let responseText = "";
@@ -533,12 +523,7 @@ export async function aiRawCompletion(
     throw err;
   }
   const usage = typeof recordAiTokenUsage === "function"
-    ? await recordAiTokenUsage(responseUsage, {
-        providerType: normalizeAiProviderType(config.providerType, "openai"),
-        baseUrl: config.baseUrl,
-        model: config.model,
-        requestClass
-      })
+    ? await recordAiTokenUsage(responseUsage)
     : null;
   const raw = String(responseText || "").trim();
   if (trace.debug) appendDebug("background", "ai-token-usage", {

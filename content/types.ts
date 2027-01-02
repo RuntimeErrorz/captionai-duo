@@ -228,6 +228,7 @@ export interface CaptionSessionState {
   cueRecoveryTimer: ReturnType<typeof setTimeout> | null;
   cueRecoveryDeferred: boolean;
   liveStreamUnsupported: boolean;
+  translateToEnd: boolean;
   captionEnableTimer: ReturnType<typeof setTimeout> | null;
   forceReloadTimers: Array<ReturnType<typeof setTimeout>>;
   forceReloadInProgress: boolean;

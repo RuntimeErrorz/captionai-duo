@@ -731,3 +731,313 @@ test("transcript sidebar virtualizes long transcripts (>300 entries) into a boun
   const spacers = listEl.querySelectorAll(".ytds-ts-spacer");
   assert.equal(spacers.length, 2);
 });
+
+test("virtualized transcript keeps auto-following tall bilingual rows past 4 minutes and survives re-render scroll events", () => {
+  const { context } = makeSimpleSidebarContext({
+    video: { currentTime: 0, paused: false, play() {} }
+  });
+  const totalEntries = 420;
+  const REAL_ROW_HEIGHT = 112;
+  const cues = [];
+  const groups = [];
+  for (let i = 0; i < totalEntries; i++) {
+    const start = i * 4000;
+    const end = start + 3800;
+    cues.push({ start, end, dur: 3800, text: `English sentence number ${i} with enough words to wrap.` });
+    groups.push({ startIdx: i, endIdx: i, start, end, text: `English sentence number ${i}`, hardAfter: true, softAfter: true });
+    const k = `abcdefghijk g${i}`;
+    context.captionSession.transCache.set(k, `这是第 ${i} 句完整的中文双语翻译文本，换行后实际高度超过 100 像素。`);
+    context.captionSession.semanticUnitCache.set(k, `semantic-${i}-${i}`);
+    context.captionSession.semanticSourceCache.set(k, `English sentence number ${i} with enough words to wrap.`);
+  }
+  context.captionSession.cueList = cues;
+  context.captionSession.sentGroups = groups;
+  loadTsModulesInVm(context, ["content/transcript-sidebar.ts"]);
+
+  const root = context.ensureTranscriptSidebar();
+  const listEl = root.querySelectorAll(".ytds-ts-list")[0];
+  const followBtn = root.querySelectorAll(".ytds-ts-action-btn")[0];
+  const jumpBtn = root.querySelectorAll(".ytds-ts-jump-current")[0];
+  listEl.clientHeight = 500;
+
+  // Simulate realistic browser geometry: each rendered .ytds-ts-item is 112px tall,
+  // and offsetTop reflects topSpacer.height + preceding rendered rows * (112 + 2).
+  const layoutList = () => {
+    let y = 0;
+    for (const child of listEl.children) {
+      child.offsetTop = y;
+      if (child.classList.contains("ytds-ts-spacer")) {
+        const px = parseFloat(String(child.style.height || "0")) || 0;
+        child.offsetHeight = px;
+        y += px;
+      } else {
+        child.offsetHeight = REAL_ROW_HEIGHT;
+        y += REAL_ROW_HEIGHT + 2;
+      }
+    }
+    return y;
+  };
+
+  // Override scrollTo to fire scroll event (like a real browser) and layout children.
+  listEl.scrollTo = (opts) => {
+    if (opts && typeof opts.top === "number") {
+      listEl.scrollTop = opts.top;
+      listEl.dispatchEvent({ type: "scroll" });
+      layoutList();
+    }
+  };
+
+  context.notifyTranscriptDataChanged(true);
+  layoutList();
+
+  // Advance playback steadily from 0s up to ~25 minutes (entries 0..380),
+  // interleaving data re-renders that trigger non-user scroll events.
+  for (let i = 0; i <= 380; i += 10) {
+    context.syncTranscriptPlayback(i * 4000 + 500, i);
+    layoutList();
+    // Simulate a browser reflow scroll event fired after batch translation re-render
+    if (i % 30 === 0) {
+      context.notifyTranscriptDataChanged(true);
+      layoutList();
+      listEl.dispatchEvent({ type: "scroll" });
+    }
+    assert.equal(
+      followBtn.classList.contains("ytds-ts-btn-on"),
+      true,
+      `followPlayback must stay ON at entry ${i} (${Math.floor(i * 4 / 60)}m)`
+    );
+    const activeRow = listEl.querySelectorAll(".ytds-ts-active")[0];
+    assert.ok(activeRow, `active row for entry ${i} must stay rendered in the virtualized window`);
+    assert.equal(activeRow.dataset.entryId, `semantic-${i}-${i}`);
+    const rowTop = activeRow.offsetTop;
+    assert.ok(
+      rowTop >= listEl.scrollTop - 20 && rowTop <= listEl.scrollTop + listEl.clientHeight,
+      `entry ${i} (offsetTop=${rowTop}) must stay inside viewport [${listEl.scrollTop}, ${listEl.scrollTop + listEl.clientHeight}]`
+    );
+  }
+
+  // Explicit user wheel + scroll MUST pause followPlayback and show "Jump to current".
+  listEl.dispatchEvent({ type: "wheel" });
+  listEl.scrollTop = 0;
+  listEl.dispatchEvent({ type: "scroll" });
+  assert.equal(followBtn.classList.contains("ytds-ts-btn-on"), false);
+  assert.equal(jumpBtn.hidden, false);
+
+  // Clicking "Jump to current" re-enables follow and jumps straight back to entry 380.
+  jumpBtn.click();
+  layoutList();
+  assert.equal(followBtn.classList.contains("ytds-ts-btn-on"), true);
+  assert.equal(jumpBtn.hidden, true);
+  const jumpedRow = listEl.querySelectorAll(".ytds-ts-active")[0];
+  assert.ok(jumpedRow && jumpedRow.dataset.entryId === "semantic-380-380");
+});
+
+test("1-hour virtualized transcript scrolls smoothly to the end without resetting to top and keeps non-shrinking spacers", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const css = fs.readFileSync(path.join(__dirname, "..", "content.css"), "utf8");
+  const spacerBlock = css.match(/\.ytds-ts-spacer\s*\{[^}]*\}/);
+  assert.ok(spacerBlock && /flex-shrink\s*:\s*0/.test(spacerBlock[0]),
+    ".ytds-ts-spacer must set flex-shrink: 0 so flex-direction: column never collapses spacers to 0px");
+  const listBlock = css.match(/\.ytds-ts-list\s*\{[^}]*\}/);
+  assert.ok(listBlock && /overflow-anchor\s*:\s*none/.test(listBlock[0]),
+    ".ytds-ts-list must disable overflow-anchor to prevent scroll jumps during virtual DOM swaps");
+
+  const { context } = makeSimpleSidebarContext({
+    video: { currentTime: 0, paused: false, play() {} }
+  });
+  const totalEntries = 900; // ~1 hour at 4s/entry
+  const REAL_ROW_HEIGHT = 104;
+  for (let i = 0; i < totalEntries; i++) {
+    const start = i * 4000;
+    const end = start + 3800;
+    context.captionSession.cueList.push({ start, end, dur: 3800, text: `Sentence ${i}` });
+    context.captionSession.sentGroups.push({ startIdx: i, endIdx: i, start, end, text: `Sentence ${i}`, hardAfter: true });
+    const k = `abcdefghijk g${i}`;
+    context.captionSession.transCache.set(k, `第 ${i} 句译文`);
+    context.captionSession.semanticUnitCache.set(k, `semantic-${i}-${i}`);
+    context.captionSession.semanticSourceCache.set(k, `Sentence ${i}`);
+  }
+  loadTsModulesInVm(context, ["content/transcript-sidebar.ts"]);
+
+  const root = context.ensureTranscriptSidebar();
+  const listEl = root.querySelectorAll(".ytds-ts-list")[0];
+  listEl.clientHeight = 500;
+
+  const layoutList = () => {
+    let y = 0;
+    for (const child of listEl.children) {
+      child.offsetTop = y;
+      if (child.classList.contains("ytds-ts-spacer")) {
+        assert.equal(child.style.flexShrink, "0", "spacer must never shrink in flex column");
+        const px = parseFloat(String(child.style.height || "0")) || 0;
+        child.offsetHeight = px;
+        y += px;
+      } else {
+        child.offsetHeight = REAL_ROW_HEIGHT;
+        y += REAL_ROW_HEIGHT + 2;
+      }
+    }
+    return y;
+  };
+
+  context.notifyTranscriptDataChanged(true);
+  layoutList();
+  context.syncTranscriptPlayback(1000, 0);
+  layoutList();
+
+  // User manually scrolls down across the entire 1-hour transcript.
+  let prevFirstIndex = 0;
+  for (const targetScroll of [600, 2500, 9000, 28000, 55000, 88000]) {
+    listEl.dispatchEvent({ type: "wheel" });
+    listEl.scrollTop = targetScroll;
+    listEl.dispatchEvent({ type: "scroll" });
+    const totalHeight = layoutList();
+    assert.ok(totalHeight > 70000, `virtualized total scrollHeight must stay full-length, got ${totalHeight}`);
+    assert.equal(listEl.scrollTop, targetScroll, `scrollTop must not reset to top at ${targetScroll}`);
+    const rows = listEl.querySelectorAll(".ytds-ts-item");
+    assert.ok(rows.length > 0);
+    const firstIdx = Number(rows[0].dataset.entryId.split("-")[1]);
+    assert.ok(firstIdx >= prevFirstIndex, `scrolling down must advance window (${firstIdx} >= ${prevFirstIndex})`);
+    prevFirstIndex = firstIdx;
+  }
+  assert.ok(prevFirstIndex >= 700, `scrolling near bottom of 1-hour video must reach late entries, got ${prevFirstIndex}`);
+});
+
+test("sidebar header translate-all toggle triggers setAiTranslateToEnd without collapsing and auto-completes at 100%", () => {
+  const calls = [];
+  const { context } = makeSimpleSidebarContext();
+  context.captionSession.selectedTranslationTrackId = "ai";
+  context.captionSession.cueSourceLang = "en";
+  context.captionSession.translateToEnd = false;
+  context.setAiTranslateToEnd = (next) => {
+    calls.push(!!next);
+    context.captionSession.translateToEnd = !!next;
+    return !!next;
+  };
+  for (let i = 0; i < 4; i++) {
+    const start = i * 4000;
+    const end = start + 3500;
+    context.captionSession.cueList.push({ start, end, dur: 3500, text: `Line ${i}` });
+    context.captionSession.sentGroups.push({ startIdx: i, endIdx: i, start, end, text: `Line ${i}`, hardAfter: true });
+    if (i < 2) {
+      const k = `abcdefghijk g${i}`;
+      context.captionSession.transCache.set(k, `第 ${i} 句`);
+      context.captionSession.semanticUnitCache.set(k, `semantic-${i}-${i}`);
+      context.captionSession.semanticSourceCache.set(k, `Line ${i}`);
+    }
+  }
+  loadTsModulesInVm(context, ["content/transcript-sidebar.ts"]);
+
+  const root = context.ensureTranscriptSidebar();
+  const headerBar = root.querySelectorAll(".ytds-ts-header-bar")[0];
+  const headerBtn = root.querySelectorAll(".ytds-ts-header")[0];
+  const translateAllBtn = root.querySelectorAll(".ytds-ts-translate-all")[0];
+  const chevronBtn = root.querySelectorAll(".ytds-ts-chevron-btn")[0];
+  assert.ok(headerBar && headerBtn && translateAllBtn && chevronBtn);
+  assert.deepEqual(headerBar.children, [headerBtn, translateAllBtn, chevronBtn],
+    "translate-all button sits between title header and chevron without nesting buttons");
+  assert.equal(translateAllBtn.hidden, false);
+  assert.equal(translateAllBtn.getAttribute("aria-pressed"), "false");
+
+  // Clicking translate-all activates full-video translation without collapsing the sidebar.
+  translateAllBtn.click();
+  assert.deepEqual(calls, [true]);
+  assert.equal(translateAllBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(translateAllBtn.classList.contains("ytds-ts-btn-on"), true);
+  assert.equal(headerBtn.getAttribute("aria-expanded"), "true");
+
+  // Once all remaining entries finish translating, translate-all settles cleanly back to off.
+  for (let i = 2; i < 4; i++) {
+    const k = `abcdefghijk g${i}`;
+    context.captionSession.transCache.set(k, `第 ${i} 句`);
+    context.captionSession.semanticUnitCache.set(k, `semantic-${i}-${i}`);
+    context.captionSession.semanticSourceCache.set(k, `Line ${i}`);
+  }
+  context.notifyTranscriptDataChanged(true);
+  assert.deepEqual(calls, [true, false]);
+  assert.equal(translateAllBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(translateAllBtn.classList.contains("ytds-ts-btn-on"), false);
+});
+
+test("computeSidebarListMaxHeight aligns with 16:9 player width so ultrawide 21:9 videos stay comfortably tall", () => {
+  const ctx = { Math, Number, String, Array, Object };
+  loadTsModulesInVm(ctx, ["content/transcript-sidebar-dom.ts"]);
+  // 16:9 player (1180x664 inside 740px viewport) aligns flush with player height (not cut by 0.82*vh).
+  assert.equal(ctx.computeSidebarListMaxHeight(1180, 740, true, 104, 664, 0), 560);
+  // 21:9 ultrawide video at the same 1180px width (actual player height 505px) keeps full 16:9 height 664px.
+  assert.equal(ctx.computeSidebarListMaxHeight(1180, 740, true, 104, 505, 0), 560);
+  // Large 1440px 16:9 player aligns with 810px height -> list 706px.
+  assert.equal(ctx.computeSidebarListMaxHeight(1440, 1200, true, 104, 810, 0), 706);
+  // Narrow side-by-side player keeps at least 480px total -> list 376px.
+  assert.equal(ctx.computeSidebarListMaxHeight(680, 800, true, 104, 382, 0), 376);
+  // Stacked / theater mode uses bounded viewport ratio.
+  assert.equal(ctx.computeSidebarListMaxHeight(1600, 900, false, 104, 720, 400), 508);
+});
+
+test("virtualized transcript reaches the very last entry when dragging scrollbar to bottom or wheeling past tall bilingual rows", () => {
+  const { context } = makeSimpleSidebarContext({
+    video: { currentTime: 0, paused: true, play() {} }
+  });
+  // First 1200 rows are short untranslated cues (~56px); last 84 rows are tall translated bilingual rows (~152px).
+  const totalEntries = 1284;
+  for (let i = 0; i < totalEntries; i++) {
+    const start = i * 4800;
+    const end = start + 4500;
+    context.captionSession.cueList.push({ start, end, dur: 4500, text: `Line ${i} original subtitle text` });
+    context.captionSession.sentGroups.push({ startIdx: i, endIdx: i, start, end, text: `Line ${i} original`, hardAfter: true });
+    if (i >= 1200) {
+      const k = `abcdefghijk g${i}`;
+      context.captionSession.transCache.set(k, `这是第 ${i} 句很长的中文双语翻译文本，换行后有六行高度。`);
+      context.captionSession.semanticUnitCache.set(k, `semantic-${i}-${i}`);
+      context.captionSession.semanticSourceCache.set(k, `Line ${i} original subtitle text`);
+    }
+  }
+  loadTsModulesInVm(context, ["content/transcript-sidebar.ts"]);
+
+  const root = context.ensureTranscriptSidebar();
+  const listEl = root.querySelectorAll(".ytds-ts-list")[0];
+  listEl.clientHeight = 560;
+
+  const layoutList = () => {
+    let y = 0;
+    for (const child of listEl.children) {
+      child.offsetTop = y;
+      if (child.classList.contains("ytds-ts-spacer")) {
+        const px = parseFloat(String(child.style.height || "0")) || 0;
+        child.offsetHeight = px;
+        y += px;
+      } else {
+        const h = child.classList.contains("ytds-ts-untranslated") ? 56 : 152;
+        child.offsetHeight = h;
+        y += h + 2;
+      }
+    }
+    listEl.scrollHeight = y;
+    return y;
+  };
+
+  context.notifyTranscriptDataChanged(true);
+  layoutList();
+
+  // 1) User drags scrollbar thumb straight from top to the very bottom.
+  listEl.dispatchEvent({ type: "pointerdown" });
+  listEl.scrollTop = Math.max(0, listEl.scrollHeight - listEl.clientHeight);
+  listEl.dispatchEvent({ type: "scroll" });
+  layoutList();
+
+  const renderedIds = listEl.querySelectorAll(".ytds-ts-item").map((r) => r.dataset.entryId);
+  assert.equal(
+    renderedIds[renderedIds.length - 1],
+    `semantic-${totalEntries - 1}-${totalEntries - 1}`,
+    "dragging scrollbar to bottom must render the very last entry"
+  );
+  // 2) Wheeling further down near the bottom must never push the user backward.
+  const scrollBeforeWheel = listEl.scrollTop;
+  listEl.dispatchEvent({ type: "wheel" });
+  listEl.scrollTop = Math.min(listEl.scrollHeight - listEl.clientHeight, listEl.scrollTop + 200);
+  listEl.dispatchEvent({ type: "scroll" });
+  layoutList();
+  assert.ok(listEl.scrollTop >= scrollBeforeWheel,
+    `wheeling down must not bounce backward (${listEl.scrollTop} < ${scrollBeforeWheel})`);
+});

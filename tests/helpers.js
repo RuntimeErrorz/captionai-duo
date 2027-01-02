@@ -69,7 +69,6 @@ const BACKGROUND_FILES = Object.freeze([
   "background/state.ts",
   "background/network.ts",
   "background/rate-limit.ts",
-  "background/provider-adapters.ts",
   "background/sse.ts",
   "background/http.ts",
   "background/jsonl-observer.ts",
@@ -229,7 +228,6 @@ function loadTsModulesInVm(context, files, options = {}) {
     loadedSet.add("background/token-usage.ts");
   }
   if (loadedSet.has("background/http.ts")) {
-    loadedSet.add("background/provider-adapters.ts");
     loadedSet.add("background/sse.ts");
   }
   if (loadedSet.has("background/translation.ts")) {

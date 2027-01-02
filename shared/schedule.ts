@@ -141,3 +141,104 @@ export function scheduleWriterStuck(input?: ScheduleCheckInput | null): boolean 
     progressCursor > requestStart && Number.isFinite(lastProgressAt) && lastProgressAt > 0;
   return producing ? !scheduleProgressFresh(input) : scheduleFirstOverdue(input);
 }
+
+const LOOKAHEAD_BASE_WALL_MS = 45000;
+const LOOKAHEAD_MAX_WALL_MS = 90000;
+const LOOKAHEAD_FIRST_MS_FACTOR = 4;
+const LOOKAHEAD_RUNWAY_ITEMS = 160;
+const LOOKAHEAD_MIN_ITEMS_FLOOR = 64;
+const LOOKAHEAD_MIN_ITEMS_PER_SPEED_STEP = 32;
+const LOOKAHEAD_DEFAULT_MAX_ITEMS = 384;
+// Real human speech rarely exceeds ~6 words/sec (~166 ms/atom). A span whose
+// average spacing is under 50 ms/atom (>20 words/sec) indicates collapsed or
+// synthetic timestamps, so fall back to a speed-scaled coordinate horizon.
+const LOOKAHEAD_MIN_PLAUSIBLE_MS_PER_ATOM = 50;
+const LOOKAHEAD_COLLAPSED_CHECK_MIN_ITEMS = 32;
+
+export interface ScheduleLookaheadInput {
+  groups?: ReadonlyArray<{ start?: unknown; end?: unknown }> | null;
+  groupIndex?: unknown;
+  playbackRate?: unknown;
+  estimate?: ScheduleLatencyEstimate | null;
+  minItems?: unknown;
+  maxItems?: unknown;
+}
+
+export interface ScheduleLookaheadPlan {
+  wallLeadMs: number;
+  videoLeadMs: number;
+  itemCount: number;
+  endIndex: number;
+}
+
+// Compute how far ahead lookahead should reach in lexical coordinates by
+// converting a latency-safe wall-clock buffer into video timeline time.
+// Fast speech, high playback speed, or a slow provider automatically expands
+// the coordinate horizon; slow speech or long pauses shrink it toward the floor.
+export function scheduleLookaheadHorizon(input?: ScheduleLookaheadInput | null): ScheduleLookaheadPlan {
+  const rawRate = parseFiniteNumber(input && input.playbackRate);
+  const safeRate = Number.isFinite(rawRate) && rawRate > 0 ? Math.max(0.25, Math.min(16, rawRate)) : 1;
+  const estimate = (input && input.estimate) || scheduleLatencyEstimate(null);
+  const rawFirst = parseFiniteNumber(estimate && estimate.firstMs);
+  const firstMs = Number.isFinite(rawFirst) && rawFirst > 0 ? rawFirst : PRIOR_FIRST_MS;
+  const rawIps = parseFiniteNumber(estimate && estimate.itemsPerSecond);
+  const itemsPerSecond = Math.max(5, Number.isFinite(rawIps) && rawIps > 0 ? rawIps : PRIOR_ITEMS_PER_SECOND);
+  const latencyNeedMs = firstMs * LOOKAHEAD_FIRST_MS_FACTOR + (LOOKAHEAD_RUNWAY_ITEMS * 1000) / itemsPerSecond;
+  const wallLeadMs = Math.min(
+    LOOKAHEAD_MAX_WALL_MS,
+    Math.max(LOOKAHEAD_BASE_WALL_MS, Math.round(latencyNeedMs))
+  );
+  const videoLeadMs = Math.round(wallLeadMs * safeRate);
+
+  const rawMax = parseFiniteNumber(input && input.maxItems);
+  const maxItems = Number.isFinite(rawMax) && rawMax >= 1
+    ? Math.floor(rawMax) : LOOKAHEAD_DEFAULT_MAX_ITEMS;
+  const speedFloor = Math.max(
+    LOOKAHEAD_MIN_ITEMS_FLOOR,
+    Math.round(safeRate + 1) * LOOKAHEAD_MIN_ITEMS_PER_SPEED_STEP
+  );
+  const rawMin = parseFiniteNumber(input && input.minItems);
+  const minItems = Math.min(
+    maxItems,
+    Number.isFinite(rawMin) && rawMin >= 0 ? Math.floor(rawMin) : speedFloor
+  );
+  const fallbackItems = Math.min(
+    maxItems,
+    Math.max(minItems, Math.max(5, Math.round(safeRate * 2 + 2)) * LOOKAHEAD_MIN_ITEMS_PER_SPEED_STEP)
+  );
+
+  const groups = input && Array.isArray(input.groups) ? input.groups : null;
+  const parsedIdx = parseFiniteNumber(input && input.groupIndex);
+  const gIdx = Number.isFinite(parsedIdx) ? Math.floor(parsedIdx) : -1;
+  if (!groups || !groups.length || !Number.isInteger(gIdx) || gIdx < 0 || gIdx >= groups.length) {
+    return { wallLeadMs, videoLeadMs, itemCount: fallbackItems, endIndex: -1 };
+  }
+
+  const lastPossible = Math.min(groups.length - 1, gIdx + maxItems);
+  const floorEnd = Math.min(lastPossible, gIdx + minItems);
+  const fallbackEnd = Math.min(lastPossible, gIdx + fallbackItems);
+  const anchorMs = parseFiniteNumber(groups[gIdx] && groups[gIdx].start);
+  let endIndex = fallbackEnd;
+  if (Number.isFinite(anchorMs)) {
+    const deadlineMs = anchorMs + videoLeadMs;
+    let timeEnd = gIdx;
+    let timeEndStart = anchorMs;
+    for (let i = gIdx + 1; i <= lastPossible; i++) {
+      const startMs = parseFiniteNumber(groups[i] && groups[i].start);
+      if (!Number.isFinite(startMs)) continue;
+      if (startMs > deadlineMs) break;
+      timeEnd = i;
+      timeEndStart = startMs;
+    }
+    const spanItems = timeEnd - gIdx;
+    const collapsedTimestamps = spanItems >= LOOKAHEAD_COLLAPSED_CHECK_MIN_ITEMS &&
+      (timeEndStart - anchorMs) / spanItems < LOOKAHEAD_MIN_PLAUSIBLE_MS_PER_ATOM;
+    endIndex = collapsedTimestamps ? fallbackEnd : Math.max(floorEnd, timeEnd);
+  }
+  return {
+    wallLeadMs,
+    videoLeadMs,
+    itemCount: Math.max(0, endIndex - gIdx),
+    endIndex
+  };
+}

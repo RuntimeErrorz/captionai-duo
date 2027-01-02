@@ -83,14 +83,12 @@ an unpacked extension in Chrome.
 - **Blocks start at sentences.** A recovered alignment chunk carries its
   sentence start, so a committed block never opens mid-sentence.
 
-- **Output protocol & multi-provider adapters.** Every provider gets the same
-  prompt: one JSONL line per sentence, each chunk `[start,end,"translation"]`.
-  The parser also tolerates end-only `[end,"translation"]` chunks (start implied
-  by the previous chunk) and accepts closed sentences while their line is still
-  streaming. `background/provider-adapters.ts` and `background/sse.ts` translate
-  that protocol onto native endpoints (OpenAI Chat Completions, Anthropic
-  Messages with prompt caching, Google Gemini native `streamGenerateContent`,
-  and OpenAI Responses API) while surfacing inline `200 OK` SSE error frames.
+- **Output protocol.** Every OpenAI-compatible endpoint gets the same prompt:
+  one JSONL line per sentence, each chunk `[start,end,"translation"]`. The
+  parser also tolerates end-only `[end,"translation"]` chunks (start implied by
+  the previous chunk) and accepts closed sentences while their line is still
+  streaming. `background/sse.ts` handles streamed SSE/JSON responses while
+  surfacing inline `200 OK` SSE error frames.
 - **Stuck is measured, not timed.** `schedule*` (`shared/schedule.ts`)
   decides when a writer is stuck from the provider's measured latency per
   endpoint and model: first streamed progress and committed items per
@@ -122,7 +120,7 @@ an unpacked extension in Chrome.
   it, so a scheduling change is measured exactly as it ships.
 - **Ledger & versioned cache clearing.** Committed units are stored per video in
   `chrome.storage.local` under a key covering the caption track, target
-  language, provider protocol, base URL, model, extra parameters, context sizes
+  language, base URL, model, extra parameters, context sizes
   and `AI_PROMPT_CACHE_VERSION`, delta-flushed by `content/translation-ledger.ts`
   and serialized/merged across concurrent tabs by `background/ledger.ts`. Cache
   clears carry versioned `allRev` + per-video `byVideo` revisions so interleaved
@@ -137,13 +135,12 @@ an unpacked extension in Chrome.
   newly term-locked sentences via `bypassCache: true` and updates in-memory
   caches, the translation ledger, the active overlay, and the sidebar in place.
 - `background/` contains service-worker types (`types.ts`), diagnostics ring
-  store (`diagnostics-store.ts`), per-scope token usage and local USD pricing
+  store (`diagnostics-store.ts`), session token usage accounting
   (`token-usage.ts`), serialized translation-ledger persistence (`ledger.ts`),
   shared config/cache state (`state.ts`), two-layer AI glossary distillation,
   term classification, and serialized mutations (`glossary.ts`), Chromium
   network diagnostics (`network.ts`), adaptive latency/RPM rate limiting and tab
-  cancellation (`rate-limit.ts`), multi-provider adapters (`provider-adapters.ts`),
-  provider-aware SSE/JSON parser (`sse.ts`), HTTP transport (`http.ts`),
+  cancellation (`rate-limit.ts`), SSE/JSON parser (`sse.ts`), HTTP transport (`http.ts`),
   streamed JSONL observer (`jsonl-observer.ts`), translation batch orchestrator
   (`translation.ts`), message routing (`messages.ts`), production entry
   (`index.ts`), and simulator entry (`sim-entry.ts`). Network diagnostics
@@ -170,11 +167,10 @@ an unpacked extension in Chrome.
   self-contained IIFE with no bootstrap globals on `window`.
 - `popup/` contains shared popup state/helpers with serialized sync writes
   (`state.ts`), local connection profile/configuration logic (`ai-profiles.ts`,
-  `profile-menu.ts`, `config-transfer.ts`), AI connection & provider protocol
-  controls (`ai-controls.ts`, including per-origin host-permission requests),
+  `profile-menu.ts`, `config-transfer.ts`), AI connection controls
+  (`ai-controls.ts`, including per-origin host-permission requests),
   the channel/topic glossary manager (`channel-glossary.ts`), the Tools
-  workspace with per-model token/cost dashboard (`tools.ts`), and the popup
-  controller entry (`index.ts`).
+  workspace (`tools.ts`), and the popup controller entry (`index.ts`).
 
 ## Permissions
 

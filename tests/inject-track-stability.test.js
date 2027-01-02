@@ -1583,3 +1583,89 @@ test("auto selection identifies original track in multi-audio videos without dec
   assert.equal(preferred.languageCode, "en");
   assert.equal(preferred.label, "English (auto-generated)");
 });
+
+test("auto selection ignores dubbed .10/isAutoDubbed adaptiveFormats and viewer-locale dubbed OFF_RECOMMENDED tracks", () => {
+  const context = {
+    URL,
+    location: {
+      href: "https://www.youtube.com/watch?v=dubbedVid01",
+      origin: "https://www.youtube.com"
+    },
+    YTDS_SHARED: {
+      videoIdFromUrl: () => "dubbedVid01",
+      isAllowedTimedtextUrl: (url) => String(url).startsWith("https://www.youtube.com/api/timedtext")
+    },
+    ytInitialPlayerResponse: {
+      videoDetails: { videoId: "dubbedVid01", title: "Tech Deep Dive" },
+      streamingData: {
+        adaptiveFormats: [
+          { audioTrack: { id: "ar.10", displayName: "Arabic", isAutoDubbed: true } },
+          { audioTrack: { id: "zh-CN.10", displayName: "Chinese", audioIsDefault: true, isAutoDubbed: true } },
+          { audioTrack: { id: "en.4", displayName: "English original", audioIsDefault: false } }
+        ]
+      },
+      captions: {
+        playerCaptionsTracklistRenderer: {
+          audioTracks: [
+            { audioTrackId: "zh-CN.10", captionsInitialState: "CAPTIONS_INITIAL_STATE_OFF_RECOMMENDED", defaultCaptionTrackIndex: 2 },
+            { audioTrackId: "en.4", captionsInitialState: "CAPTIONS_INITIAL_STATE_ON_RECOMMENDED", defaultCaptionTrackIndex: 1 }
+          ],
+          captionTracks: [
+            { baseUrl: "https://www.youtube.com/api/timedtext?v=dubbedVid01&lang=ar", languageCode: "ar", vssId: ".ar", name: { simpleText: "Arabic" } },
+            { baseUrl: "https://www.youtube.com/api/timedtext?v=dubbedVid01&lang=en", languageCode: "en", vssId: ".en", name: { simpleText: "English" } },
+            { baseUrl: "https://www.youtube.com/api/timedtext?v=dubbedVid01&lang=zh-Hans", languageCode: "zh-Hans", vssId: ".zh-Hans", name: { simpleText: "Chinese (Simplified)" } }
+          ]
+        }
+      }
+    },
+    window: null
+  };
+  context.window = context;
+  vm.createContext(context);
+  loadTsModulesInVm(context, ["inject/caption-tracks.ts"]);
+
+  const catalog = vm.runInContext("scan('dubbedVid01')", context);
+  assert.ok(catalog);
+  const preferred = catalog.tracks.find((t) => t.id === catalog.preferredTrackId);
+  assert.ok(preferred);
+  assert.equal(preferred.languageCode, "en", `expected original .4 English track, got ${preferred.languageCode}`);
+});
+
+test("auto selection uses unique ASR spoken language instead of alphabetical captionTrackIndices[0]", () => {
+  const context = {
+    URL,
+    location: {
+      href: "https://www.youtube.com/watch?v=singleAud01",
+      origin: "https://www.youtube.com"
+    },
+    YTDS_SHARED: {
+      videoIdFromUrl: () => "singleAud01",
+      isAllowedTimedtextUrl: (url) => String(url).startsWith("https://www.youtube.com/api/timedtext")
+    },
+    ytInitialPlayerResponse: {
+      videoDetails: { videoId: "singleAud01", title: "English Lecture" },
+      captions: {
+        playerCaptionsTracklistRenderer: {
+          audioTracks: [{ captionTrackIndices: [0, 1, 2, 3] }],
+          captionTracks: [
+            { baseUrl: "https://www.youtube.com/api/timedtext?v=singleAud01&lang=ar", languageCode: "ar", vssId: ".ar", name: { simpleText: "Arabic" } },
+            { baseUrl: "https://www.youtube.com/api/timedtext?v=singleAud01&lang=en", languageCode: "en", vssId: ".en", name: { simpleText: "English" } },
+            { baseUrl: "https://www.youtube.com/api/timedtext?v=singleAud01&lang=en&kind=asr", languageCode: "en", kind: "asr", vssId: "a.en", name: { simpleText: "English (auto-generated)" } },
+            { baseUrl: "https://www.youtube.com/api/timedtext?v=singleAud01&lang=zh-Hans", languageCode: "zh-Hans", vssId: ".zh-Hans", name: { simpleText: "Chinese (Simplified)" } }
+          ]
+        }
+      }
+    },
+    window: null
+  };
+  context.window = context;
+  vm.createContext(context);
+  loadTsModulesInVm(context, ["inject/caption-tracks.ts"]);
+
+  const catalog = vm.runInContext("scan('singleAud01')", context);
+  assert.ok(catalog);
+  const preferred = catalog.tracks.find((t) => t.id === catalog.preferredTrackId);
+  assert.ok(preferred);
+  assert.equal(preferred.languageCode, "en", `expected English via unique ASR spoken language, got ${preferred.languageCode}`);
+  assert.equal(preferred.kind, "manual", "should prefer manual track in the spoken ASR language over auto-generated");
+});

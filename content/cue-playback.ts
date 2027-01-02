@@ -15,7 +15,6 @@ import {
 } from "./display.ts";
 import { aiRequestBatch, groupKey } from "./semantic.ts";
 import { advanceAiLookahead } from "./semantic-lookahead.ts";
-import { aiPlaybackLookaheadFloor } from "./semantic-policy.ts";
 import {
   adoptAiRequestsAfterSeek,
   adoptAiRequestsForSession,
@@ -25,7 +24,6 @@ import {
 } from "./semantic-requests.ts";
 import { captionSession, invalidateCaptionSession } from "./session.ts";
 import {
-  AI_MAX_PREFETCH_BATCHES,
   AI_SEEK_SETTLE_MS,
   ensureOverlay,
   extensionContextAlive,
@@ -469,28 +467,13 @@ export function prefetchFrom(startIdx: number): void {
   }
 }
 
-export function aiPrefetchBatchCount(): number {
-  const configured = Math.min(
-    AI_MAX_PREFETCH_BATCHES,
-    Math.max(0, Math.floor(Number(settings.aiPrefetchBatches) || 0))
-  );
-  const floor = typeof aiPlaybackLookaheadFloor === "function"
-    ? aiPlaybackLookaheadFloor()
-    : (() => {
-        const video = getVideo();
-        const rate = Number(video && video.playbackRate);
-        return Math.round((Number.isFinite(rate) && rate > 0 ? rate : 1) + 1);
-      })();
-  return Math.min(AI_MAX_PREFETCH_BATCHES, Math.max(configured, floor));
-}
-
 export function prefetchAiBatches(gIdx: number, includeCurrent: boolean, currentUrgent = false): void {
   if (isSameLanguage(captionSession.cueSourceLang, settings.targetLang)) return;
   if (!captionSession.sentGroups || !captionSession.semanticBatchWindows.length) return;
   if (!Number.isInteger(gIdx) || gIdx < 0 || gIdx >= captionSession.sentGroups.length) return;
   if (includeCurrent) aiRequestBatch(gIdx, true, !!currentUrgent);
-  // Commit lanes run ahead from their cursors (lookahead is never below
-  // round(rate + 1) batches).
+  // Commit lanes advance ahead of playback based on speech density, playback
+  // speed, and measured provider latency.
   advanceAiLookahead(gIdx);
 }
 

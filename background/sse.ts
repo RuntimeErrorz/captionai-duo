@@ -1,10 +1,9 @@
-// SSE, non-SSE, and bounded error-body readers for AI provider responses.
+// SSE, non-SSE, and bounded error-body readers for OpenAI-compatible AI responses.
 
+import { aiCompletionText } from "../shared/core.ts";
 import { aiSseEvents } from "../shared/stream.ts";
-import type { AiProviderType } from "../shared/types.ts";
 import { AI_STREAM_COMPLETION_GRACE_MS } from "./state.ts";
 import type { AiExtendedError } from "./types.ts";
-import { parseProviderJsonResponse, parseProviderSseChunk } from "./provider-adapters.ts";
 
 export interface StreamControlSignal {
   stop?: boolean;
@@ -29,10 +28,31 @@ export interface AiStreamAttemptResult {
 
 const AI_ERROR_BODY_MAX_BYTES = 65536;
 
-function mergeStreamingUsage(prev: unknown, next: unknown): unknown {
-  if (!next || typeof next !== "object") return prev;
-  if (!prev || typeof prev !== "object") return next;
-  return { ...(prev as Record<string, unknown>), ...(next as Record<string, unknown>) };
+function extractInlineError(payload: unknown): { message: string; code: string } | null {
+  const obj = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+  if (!obj) return null;
+  const rawErr = obj.error && typeof obj.error === "object"
+    ? (obj.error as Record<string, unknown>)
+    : obj.type === "error" ? obj : null;
+  if (!rawErr) return null;
+  const message = String(rawErr.message || rawErr.status || "AI stream returned an inline error").slice(0, 600);
+  const code = String(rawErr.code || rawErr.status || rawErr.type || "").trim().slice(0, 64);
+  return { message, code };
+}
+
+function extractCompletionUsage(payload: unknown): unknown {
+  const obj = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+  if (!obj) return null;
+  return obj.usage || obj.usageMetadata || obj.usage_metadata || null;
+}
+
+function extractFinishReason(payload: unknown): string {
+  const obj = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+  const choices = obj && Array.isArray(obj.choices) ? obj.choices : null;
+  const choice = choices && choices[0] && typeof choices[0] === "object"
+    ? (choices[0] as Record<string, unknown>) : null;
+  return choice && typeof choice.finish_reason === "string" && choice.finish_reason
+    ? choice.finish_reason.slice(0, 64) : "";
 }
 
 function makeInlineProviderError(errorInfo: { message: string; code: string }): AiExtendedError {
@@ -46,8 +66,7 @@ export async function readNonSseResponse(
   response: Response,
   firstByteMs: number,
   started: number,
-  onTextDelta?: TextDeltaHandler | null,
-  providerType?: AiProviderType
+  onTextDelta?: TextDeltaHandler | null
 ): Promise<AiStreamAttemptResult> {
   const payloadText = await response.text();
   let payload: unknown;
@@ -57,14 +76,17 @@ export async function readNonSseResponse(
     error.errorCode = "AI_RESPONSE_INVALID_JSON";
     throw error;
   }
-  const parsed = parseProviderJsonResponse(providerType || "openai", payload);
-  if (parsed.error) throw makeInlineProviderError(parsed.error);
-  if (typeof onTextDelta === "function") onTextDelta(parsed.text, true);
+  const inlineErr = extractInlineError(payload);
+  if (inlineErr) throw makeInlineProviderError(inlineErr);
+  const text = aiCompletionText(payload);
+  const usage = extractCompletionUsage(payload);
+  const finishReason = extractFinishReason(payload);
+  if (typeof onTextDelta === "function") onTextDelta(text, true);
   return {
     response,
-    text: parsed.text,
-    usage: parsed.usage,
-    finishReason: parsed.finishReason,
+    text,
+    usage,
+    finishReason,
     streamed: false,
     firstByteMs,
     totalMs: Date.now() - started
@@ -76,8 +98,7 @@ export async function readSseResponse(
   firstByteMs: number,
   started: number,
   onTextDelta: TextDeltaHandler | null | undefined,
-  markStopped: (reason: string) => void,
-  providerType?: AiProviderType
+  markStopped: (reason: string) => void
 ): Promise<AiStreamAttemptResult> {
   if (!response.body || typeof response.body.getReader !== "function") {
     const error = new Error("AI streaming response has no readable body") as AiExtendedError;
@@ -86,7 +107,6 @@ export async function readSseResponse(
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  const resolvedProvider = providerType || "openai";
   let buffer = "";
   let content = "";
   let usage: unknown = null;
@@ -156,27 +176,22 @@ export async function readSseResponse(
           error.errorCode = "AI_SSE_INVALID_JSON";
           throw error;
         }
-        const piece = parseProviderSseChunk(resolvedProvider, chunk);
-        if (piece.error) {
-          throw makeInlineProviderError(piece.error);
+        const inlineErr = extractInlineError(chunk);
+        if (inlineErr) {
+          throw makeInlineProviderError(inlineErr);
         }
-        if (piece.usage) {
-          usage = resolvedProvider === "anthropic"
-            ? mergeStreamingUsage(usage, piece.usage)
-            : piece.usage;
-        }
-        if (piece.finishReason) finishReason = piece.finishReason;
-        if (piece.delta) {
-          content += piece.delta;
+        const chunkUsage = extractCompletionUsage(chunk);
+        if (chunkUsage) usage = chunkUsage;
+        const chunkFinishReason = extractFinishReason(chunk);
+        if (chunkFinishReason) finishReason = chunkFinishReason;
+        const delta = aiCompletionText(chunk);
+        if (delta) {
+          content += delta;
           if (typeof onTextDelta === "function" &&
-              applyStreamControl(onTextDelta(piece.delta, false))) {
+              applyStreamControl(onTextDelta(delta, false))) {
             observerStopped = true;
             break;
           }
-        }
-        if (piece.done) {
-          done = true;
-          break;
         }
       }
       if (observerStopped) {

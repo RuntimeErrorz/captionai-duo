@@ -1,7 +1,7 @@
 // Shared popup state, DOM helpers, i18n, tab messaging, and debounced sync persistence.
 
 import { DEFAULTS } from "../shared/core.ts";
-import type { AiProviderType, ExtensionSettings } from "../shared/types.ts";
+import type { ExtensionSettings } from "../shared/types.ts";
 
 export const AI_CONFIG_PROFILE_STORE_KEY = "aiConfigProfileStoreV1";
 
@@ -17,14 +17,10 @@ export interface AiConfigProfile {
   id: string;
   name: string;
   targetLang: string;
-  providerType: AiProviderType;
   baseUrl: string;
   model: string;
   apiKey: string;
   extraBody: string;
-  contextPast: number;
-  contextFuture: number;
-  prefetchBatches: number;
   requestItems: number;
   rateLimitRpm: number;
   maxConcurrency: number;

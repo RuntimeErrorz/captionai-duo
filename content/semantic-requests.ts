@@ -1,5 +1,4 @@
 // Semantic request ownership, cancellation and retry state machine.
-import { commitStateResetLookahead } from "../shared/commit-state.ts";
 import { aiErrorDescriptor, aiErrorMessage, parseFiniteNumber } from "../shared/core.ts";
 import {
   scheduleFirstOverdue,
@@ -425,9 +424,13 @@ export function cancelAiRegionRequests(
 export function cancelAiRequestsBeforeRegion(regionIndex: number): void {
   const wanted = Number(regionIndex);
   if (!Number.isInteger(wanted)) return;
+  const keepBackfill = !!captionSession.translateToEnd;
   for (const [key, request] of Array.from(captionSession.semanticRequestMeta.entries())) {
     if (!request || typeof request.regionIndex !== "number" ||
         !Number.isInteger(request.regionIndex) || request.regionIndex >= wanted) continue;
+    // When full-video translation is active, preserve non-urgent backfill lanes
+    // so they are not repeatedly cancelled and restarted on every playback tick.
+    if (keepBackfill && !request.urgent) continue;
     // Keep spanning requests that are still writing regions at or ahead of playback.
     if (Array.isArray(request.spanRegions) &&
         request.spanRegions.some((span) => Number(span && span.regionIndex) >= wanted)) {
@@ -450,7 +453,12 @@ export function cancelAiRequestsBeforeRegion(regionIndex: number): void {
   // cannot resurrect old-region urgent work after playback has moved on.
   revokeAiRequestKeys((key) => {
     const match = /^dsb:(\d+)$/.exec(key);
-    return !!(match && Number(match[1]) < wanted && !captionSession.semanticRequestMeta.has(key));
+    if (!(match && Number(match[1]) < wanted && !captionSession.semanticRequestMeta.has(key))) return false;
+    if (keepBackfill) {
+      const hold = aiRequestHolds().get(key);
+      if (hold && !hold.urgent) return false;
+    }
+    return true;
   });
 }
 
@@ -473,7 +481,7 @@ export function aiCommitRequestsWantedAfterSeek(group: number): Map<string, Kept
   // seek, so a lane just past the reach is wanted again within moments
   // (sim seed 9021: cancelled one item beyond reach, restarted 10 ms later).
   const batchItems = typeof AI_LOOKAHEAD_ITEMS_PER_BATCH === "number" ? AI_LOOKAHEAD_ITEMS_PER_BATCH : 32;
-  const reach = target + (typeof aiLookaheadItems === "function" ? aiLookaheadItems() : 0) + batchItems;
+  const reach = target + (typeof aiLookaheadItems === "function" ? aiLookaheadItems(target) : 0) + batchItems;
   for (const [key, request] of captionSession.semanticRequestMeta.entries()) {
     if (!request || key !== `dsb:${request.regionIndex}` ||
         request.reqEpoch !== captionSession.cueEpoch ||
@@ -543,30 +551,6 @@ export function aiRequestById(
     if (request && request.requestId === wanted) return { inflightKey, request };
   }
   return null;
-}
-
-export function cancelAiPrefetchRequests(): void {
-  for (const [inflightKey, request] of Array.from(captionSession.semanticRequestMeta.entries())) {
-    if (!request || request.urgent) continue;
-    sendRuntimeMessage({
-      type: "cancelAiTranslationRequest",
-      videoId: captionSession.cueVideoId,
-      requestId: request.requestId
-    });
-    emitCaptionStateTransition("semantic-request", "cancelled", {
-      requestId: request.requestId,
-      reason: "prefetch-disabled"
-    });
-    releaseAiRequestOwner(inflightKey);
-  }
-  for (const [, hold] of Array.from(aiRequestHolds().entries())) {
-    if (hold && !hold.urgent) releaseAiRequestHold(hold);
-  }
-  if (captionSession.semanticCommitStateByRegion instanceof Map) {
-    for (const state of captionSession.semanticCommitStateByRegion.values()) {
-      commitStateResetLookahead(state);
-    }
-  }
 }
 
 export interface RetryBatchOptions {

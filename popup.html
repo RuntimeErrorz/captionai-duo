@@ -120,17 +120,6 @@
           </div>
 
           <div class="field">
-            <label for="aiProviderType" data-i18n="aiProviderLabel">API 协议</label>
-            <select id="aiProviderType" aria-label="API protocol"
-                    data-i18n-aria="aiProviderLabel">
-              <option value="openai" data-i18n="aiProviderOpenAI">OpenAI 兼容 (Chat Completions)</option>
-              <option value="anthropic" data-i18n="aiProviderAnthropic">Anthropic Claude (Messages)</option>
-              <option value="gemini" data-i18n="aiProviderGemini">Google Gemini (原生)</option>
-              <option value="openai-responses" data-i18n="aiProviderOpenAIResponses">OpenAI Responses API</option>
-            </select>
-          </div>
-
-          <div class="field">
             <label for="aiBaseUrl" data-i18n="aiBaseUrl">API Base URL</label>
             <input id="aiBaseUrl" type="text" inputmode="url" autocomplete="off"
                    spellcheck="false" placeholder="https://api.deepseek.com" />
@@ -150,22 +139,6 @@
              aria-labelledby="aiTabAdvanced" hidden>
           <div class="compact-grid grid-2">
             <div class="field">
-              <label for="aiContextPast" data-i18n="aiContextPast">上文条数</label>
-              <input id="aiContextPast" type="number" min="0" max="20" step="1" inputmode="numeric" />
-            </div>
-            <div class="field">
-              <label for="aiContextFuture" data-i18n="aiContextFuture">下文条数</label>
-              <input id="aiContextFuture" type="number" min="0" max="20" step="1" inputmode="numeric" />
-            </div>
-            <div class="field">
-              <label for="aiPrefetchBatches" data-i18n="aiPrefetchBatches">预加载批数</label>
-              <input id="aiPrefetchBatches" type="number" min="0" max="10" step="1" inputmode="numeric" />
-            </div>
-            <div class="field">
-              <label for="aiRequestItems" data-i18n="aiRequestItems">单次请求条数</label>
-              <input id="aiRequestItems" type="number" min="32" max="320" step="16" inputmode="numeric" />
-            </div>
-            <div class="field">
               <label for="aiRateLimitRpm" data-i18n="aiRateLimitRpm">每分钟请求上限</label>
               <input id="aiRateLimitRpm" type="number" min="0" max="600" step="1" inputmode="numeric"
                      data-i18n-title="aiRateLimitRpmHint" title="0 表示不限制" />
@@ -175,6 +148,11 @@
               <input id="aiMaxConcurrency" type="number" min="1" max="16" step="1" inputmode="numeric"
                      data-i18n-title="aiMaxConcurrencyHint" title="同时进行的翻译请求数上限" />
             </div>
+          </div>
+
+          <div class="field">
+            <label for="aiRequestItems" data-i18n="aiRequestItems">单次请求条数</label>
+            <input id="aiRequestItems" type="number" min="32" max="320" step="16" inputmode="numeric" />
           </div>
 
           <div class="field">
@@ -231,7 +209,6 @@
         <div class="token-total">
           <strong id="tokenTotal">0</strong>
           <span data-i18n="tokenTotal">总 Token</span>
-          <span id="tokenEstimatedCost" class="token-cost-badge" hidden></span>
         </div>
         <div class="token-grid">
           <div><span data-i18n="tokenInput">输入</span><b id="tokenInput">0</b></div>
@@ -242,7 +219,6 @@
           <div><span data-i18n="tokenRequests">API 响应</span><b id="tokenRequests">0</b></div>
         </div>
       </div>
-      <div id="tokenBreakdown" class="token-breakdown" hidden></div>
     </section>
 
     <!-- ============================ 翻译缓存 ============================ -->
@@ -389,10 +365,6 @@
 
   <!-- ============================ FOOTER ============================ -->
   <footer class="ft" id="toolsFooter" hidden>
-    <label class="chk config-secrets-chk">
-      <input type="checkbox" id="exportIncludeSecrets" checked />
-      <span data-i18n="configIncludeSecrets">导出时包含 API 密钥</span>
-    </label>
     <button id="importConfig" type="button" data-i18n="configImport">导入配置</button>
     <button id="exportConfig" type="button" data-i18n="configExport">导出配置</button>
     <button id="reset" type="button" class="danger" data-i18n="resetAll">重置</button>

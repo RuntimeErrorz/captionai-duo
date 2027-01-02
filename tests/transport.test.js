@@ -485,6 +485,19 @@ test("an RPM setting allows at most that many starts in any 63 s window", async 
   }
 });
 
+test("non-urgent prefetch reserves RPM headroom and paces so urgent seeks start immediately", async () => {
+  const rate = loadRateHarness();
+  const prefetchStarts = [];
+  for (let i = 0; i < 12; i++) prefetchStarts.push(await rate.start(RATE_15, false));
+  // Prefetch starts are paced across the minute instead of burning all 15 in 3 seconds.
+  assert.ok(prefetchStarts[11] > 40000, `expected paced prefetch, got ${prefetchStarts[11]}`);
+  // After 12 prefetch requests (out of 15 RPM), 3 urgent slots remain immediately available.
+  const nowBeforeUrgent = rate.now();
+  const urgentStart = await rate.start(RATE_15, true);
+  assert.ok(urgentStart - nowBeforeUrgent <= 250,
+    `urgent seek should start immediately using reserved headroom, waited ${urgentStart - nowBeforeUrgent}ms`);
+});
+
 test("an unlimited profile is never delayed", async () => {
   const rate = loadRateHarness();
   const config = { ...RATE_15, rateLimitRpm: 0 };
@@ -1041,6 +1054,7 @@ test("a guard-touching unit expands directly to the maximum recovery window", as
     aiRequestItems: 96,
     windowItems: 80, targetThrough: 40, urgentTarget: 40
   });
+  harness.context.advanceAiLookahead = () => 0;
   const pump = vm.runInContext("pumpAiCommitRegion", harness.context);
   pump(0, true);
   await new Promise((resolve) => setImmediate(resolve));
@@ -1075,6 +1089,7 @@ test("urgent giant units wait for a full runway before aligned-chunk recovery", 
     aiRequestItems: 128,
     windowItems: 48, targetThrough: 40, urgentTarget: 40, playbackRate: 3
   });
+  harness.context.advanceAiLookahead = () => 0;
   const pump = vm.runInContext("pumpAiCommitRegion", harness.context);
   pump(0, true);
   await new Promise((resolve) => setImmediate(resolve));
@@ -1744,12 +1759,12 @@ test("accelerated playback prefetches the current semantic batch before promotio
   const batchStarts = Array.from({ length: 9 }, (_value, index) => index);
   const context = {
     Number,
-    settings: { enabled: true, aiPrefetchBatches: 3 },
+    settings: { enabled: true },
     captionSession: {
       cueList: [{ start: 0, end: 1000 }],
       cueToGroup: [0],
       cueToGroups: [[0]],
-      sentGroups: batchStarts.map((group) => ({ start: group, end: group })),
+      sentGroups: batchStarts.map((group) => ({ start: group * 250, end: (group + 1) * 250 })),
       semanticBatchWindows: batchStarts.map((group) => ({ start: group, end: group })),
       semanticGroupToBatch: batchStarts,
       activeCueIdx: 0,
@@ -1760,17 +1775,14 @@ test("accelerated playback prefetches the current semantic batch before promotio
       calls.push({ group, urgent: !!urgent }),
     advanceAiLookahead: (group) => requestedAhead.push(group),
     YTDS_SHARED: { isSameLanguage: () => false },
-    AI_MAX_PREFETCH_BATCHES: 10,
     aiGroupForCueAt: () => 0
   };
   vm.createContext(context);
   loadTsModulesInVm(context, ["content/cue-playback.ts"]);
   vm.runInContext("prefetchFrom(0)", context);
-  // The visible group goes first; the commit lanes' lookahead runs from it,
-  // a 3-batch setting raised to round(3 + 1) = 4 at 3x.
+  // The visible group goes first; the commit lanes' lookahead runs from it.
   assert.deepEqual(calls, [{ group: 0, urgent: true }]);
   assert.deepEqual(requestedAhead, [0]);
-  assert.equal(vm.runInContext("aiPrefetchBatchCount()", context), 4);
 });
 
 test("same-group playback watchdog and rate change re-arm accelerated current prefetch", () => {
