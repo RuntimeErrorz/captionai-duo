@@ -12,6 +12,7 @@ export interface ContentRuntimeHooks {
   applyStateToDom?: (sendConfiguration?: boolean) => void;
   styleOverlay?: () => void;
   syncPlayerToggle?: () => void;
+  syncTranscriptSidebar?: () => void;
   semanticDisplayWidth?: () => number;
   emitDebug?: (
     original: (event: string, data?: Record<string, unknown>) => void,

@@ -16,6 +16,7 @@ import {
   parseAiExtraBody
 } from "../shared/core.ts";
 import { aiSseEvents } from "../shared/stream.ts";
+import type { ChannelGlossaryEntry, VideoMetadata } from "../shared/types.ts";
 import {
   AI_MAX_ATTEMPTS,
   AI_RETRY_AFTER_ATTEMPT_MAX_MS,
@@ -79,6 +80,8 @@ export interface AiCompletionTrace {
   onAttemptStart?: (attempt: number) => void;
   onTextDelta?: TextDeltaHandler;
   hasStreamProgress?: () => boolean;
+  videoMetadata?: VideoMetadata | null;
+  channelGlossary?: ChannelGlossaryEntry[] | null;
 }
 
 function extractCompletionUsage(payload: unknown): unknown {

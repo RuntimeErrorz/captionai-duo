@@ -37,6 +37,7 @@ import {
   stopForInvalidatedExtensionContext
 } from "./state-ui.ts";
 import { aiLedgerAwaitingFirstPaint } from "./translation-ledger.ts";
+import { syncTranscriptPlayback } from "./transcript-sidebar.ts";
 
 // =========================================================================
 // CUE MODE
@@ -280,6 +281,7 @@ export function cueTick(event?: Event | { type?: string }): void {
   if (idx < 0 && !manualTranslation) idx = semanticGapCueIdxAt(t);
 
   if (idx < 0) {
+    if (typeof syncTranscriptPlayback === "function") syncTranscriptPlayback(t, -1);
     // The first caption often starts after a short intro. Use that otherwise
     // idle lead time to translate the upcoming batch before it is visible.
     if (!manualTranslation) {
@@ -322,10 +324,12 @@ export function cueTick(event?: Event | { type?: string }): void {
     }
     setOriginal(displaySource);
     setTranslation(manualTranslationTextAt(t), displaySource);
+    if (typeof syncTranscriptPlayback === "function") syncTranscriptPlayback(t, -1);
     return;
   }
 
   const timedGroupIdx = aiGroupForCueAt(idx, t);
+  if (typeof syncTranscriptPlayback === "function") syncTranscriptPlayback(t, timedGroupIdx);
   if (idx === captionSession.activeCueIdx && timedGroupIdx === captionSession.activeGroupIdx) {
     maybeReflowSemanticDisplay();
     const activeGroup = captionSession.activeGroupIdx;

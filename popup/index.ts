@@ -44,6 +44,12 @@ import {
   wireAiConnectionControls
 } from "./ai-controls.ts";
 import {
+  bindChannelGlossaryUI,
+  loadChannelGlossaries,
+  updateActiveTabChannel,
+  wireChannelGlossaryControls
+} from "./channel-glossary.ts";
+import {
   onExportClick,
   paintAiTokenUsage,
   refreshAiTokenUsage,
@@ -190,6 +196,9 @@ interface CaptionTrackResponse {
   selectedTrackId?: string;
   preferredTrackId?: string;
   selectedTranslationTrackId?: string;
+  channelId?: string;
+  channelName?: string;
+  videoTitle?: string;
   notYoutube?: boolean;
 }
 
@@ -300,11 +309,13 @@ export async function refreshCaptionTracks(): Promise<void> {
     if (serial !== captionTrackRefreshSerial || !captionTrackRefreshActive) return;
     if (response && response.ok) {
       paintCaptionTrackOptions(response);
+      updateActiveTabChannel(response.channelId, response.channelName);
       const hasTracks = Array.isArray(response.tracks) && response.tracks.length > 0;
       captionTrackRefreshIntervalMs = hasTracks
         ? CAPTION_TRACK_REFRESH_IDLE_MS : CAPTION_TRACK_REFRESH_FAST_MS;
     } else {
       paintCaptionTrackOptions({ tracks: [], selectedTrackId: "auto", notYoutube: true });
+      updateActiveTabChannel("", "");
       captionTrackRefreshIntervalMs = CAPTION_TRACK_REFRESH_IDLE_MS;
     }
   } finally {
@@ -425,6 +436,7 @@ export function bindUI(): void {
   paintSegs();
   paintExportSeg();
   paintAiConfigProfileManager();
+  bindChannelGlossaryUI();
   bindLineControls();
   activateWorkspace(popupState.activeWorkspace, false);
 }
@@ -441,6 +453,7 @@ function wire(): void {
     });
   });
   wireAiConnectionControls();
+  wireChannelGlossaryControls();
   wireToolsControls();
 
   // segmented: order
@@ -585,11 +598,16 @@ function wire(): void {
         setAiProfileMenuOpen(false);
         const revision = await allocateNextAiRevision();
         popupState.settings = { ...DEFAULTS, aiExtraBodyRevision: revision };
-        await chrome.storage.local.remove(["aiApiKeys", "aiExtraBodyProfiles", AI_CONFIG_PROFILE_STORE_KEY]);
+        await chrome.storage.local.remove([
+          "aiApiKeys", "aiExtraBodyProfiles", AI_CONFIG_PROFILE_STORE_KEY,
+          "aiChannelGlossariesV1", "aiTopicGlossariesV1", "aiGlossaryDistilledVideosV1",
+          "aiVideoTopicsCacheV1"
+        ]);
         await chrome.storage.sync.set(popupState.settings);
         await clearAiSessionStatus();
         popupState.aiConfigProfileReady = false;
         await initializeAiConfigProfiles();
+        await loadChannelGlossaries({});
         bindUI();
         await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
         const apiKeyInput = $<HTMLInputElement>("aiApiKey");
@@ -630,10 +648,13 @@ export function bootPopup(): void {
 
     chrome.storage.local.get({
       aiApiKeys: {}, aiExtraBodyProfiles: {},
-      [AI_CONFIG_PROFILE_STORE_KEY]: null
+      [AI_CONFIG_PROFILE_STORE_KEY]: null,
+      aiChannelGlossariesV1: {},
+      aiTopicGlossariesV1: {}
     }, async (localGot) => {
       const local = (chrome.runtime && chrome.runtime.lastError) || !localGot ? {} : localGot;
       await initializeAiConfigProfiles(local);
+      await loadChannelGlossaries(local);
       bindUI();
       await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);
       wire();

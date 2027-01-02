@@ -26,6 +26,7 @@ import type {
   TranslationItem
 } from "../shared/types.ts";
 import { aiGroupAtTime } from "./cue-playback.ts";
+import { maybeScheduleAutoGlossaryDistill } from "./channel-glossary.ts";
 import { emitDebug } from "./diagnostics.ts";
 import {
   cacheAiDisplayNeighborhood,
@@ -89,6 +90,7 @@ import {
   hashFnv1aParts,
   recordAiLedgerUnits
 } from "./translation-ledger.ts";
+import { notifyTranscriptDataChanged } from "./transcript-sidebar.ts";
 import type { CommittedSemanticUnit, ContentGroup, SemanticSpanRegion } from "./types.ts";
 
 export {
@@ -410,6 +412,8 @@ export function commitSemanticResponsePrefix(
   }
   cacheAiDisplayNeighborhood(units.flatMap((unit) => unit.members), true);
   if (typeof recordAiLedgerUnits === "function") recordAiLedgerUnits(units);
+  if (typeof notifyTranscriptDataChanged === "function") notifyTranscriptDataChanged();
+  if (typeof maybeScheduleAutoGlossaryDistill === "function") maybeScheduleAutoGlossaryDistill();
   captionSession.semanticLayoutWidth = semanticDisplayWidth();
   emitDebug("semantic-prefix-committed", {
     ...(requestId ? { requestId: String(requestId) } : {}),
@@ -556,6 +560,10 @@ export function pumpAiCommitRegion(
     });
   }
   const video = getVideo();
+  const activeVideoMetadata = captionSession.videoMetadata || null;
+  const activeGlossary = Array.isArray(captionSession.channelGlossary) &&
+    captionSession.channelGlossary.length
+    ? captionSession.channelGlossary : null;
   sendRuntimeMessage({
     type: "translateBatch",
     maxConcurrency: aiMaxConcurrency(),
@@ -577,6 +585,8 @@ export function pumpAiCommitRegion(
     bypassCache: !!(requestOptions && requestOptions.bypassCache),
     urgent: requestUrgent,
     focusGeneration: captionSession.semanticFocusGeneration,
+    ...(activeVideoMetadata ? { videoMetadata: activeVideoMetadata } : {}),
+    ...(activeGlossary ? { channelGlossary: activeGlossary } : {}),
     items,
     contextBefore,
     contextAfter

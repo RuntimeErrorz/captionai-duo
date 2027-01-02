@@ -25,6 +25,7 @@ import {
   readCurrentConfigBackup
 } from "./config-transfer.ts";
 import { clearAiSessionStatus, refreshEngineStatus } from "./ai-controls.ts";
+import { loadChannelGlossaries } from "./channel-glossary.ts";
 import { bindUI, paintExportSeg } from "./index.ts";
 
 function sendRuntime<T = Record<string, unknown>>(msg: unknown): Promise<T | null> {
@@ -143,6 +144,9 @@ export async function onImportConfigFile(event: Event): Promise<void> {
       popupState.settings = { ...restored.settings };
       popupState.aiConfigProfileReady = false;
       await initializeAiConfigProfiles(restored.local);
+      if (typeof loadChannelGlossaries === "function") {
+        await loadChannelGlossaries(restored.local);
+      }
       await clearAiSessionStatus();
       bindUI();
       await Promise.all([loadCurrentAiApiKey(), loadCurrentAiExtraBody()]);

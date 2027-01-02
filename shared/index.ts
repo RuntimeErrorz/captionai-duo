@@ -117,3 +117,37 @@ export {
   causalCueGroups,
   aiSseEvents
 } from "./stream.ts";
+export {
+  AI_CHANNEL_GLOSSARY_STORE_KEY,
+  AI_TOPIC_GLOSSARY_STORE_KEY,
+  AI_GLOSSARY_DISTILLED_VIDEOS_KEY,
+  AI_VIDEO_TOPICS_CACHE_KEY,
+  AI_CHANNEL_GLOSSARY_REVISION_KEY,
+  normalizeChannelId,
+  formatTimestampClock,
+  parseChaptersFromDescription,
+  normalizeVideoMetadata,
+  compressVideoDescription,
+  compressVideoMetadataForPrompt,
+  normalizeChannelGlossaryEntries,
+  parseChannelGlossaryText,
+  formatChannelGlossaryText,
+  normalizeChannelGlossaryStore,
+  normalizeTopicSlug,
+  normalizeTopicGlossaryStore,
+  mergeGlossaryEntries,
+  selectTopicGlossaryEntries,
+  buildEffectiveGlossary,
+  parseLockedTermClassificationResponse,
+  parseGlossaryDistillationResponse,
+  formatChannelGlossaryForPrompt,
+  channelGlossaryFingerprint,
+  buildSystemPromptWithContext
+} from "./context-metadata.ts";
+export {
+  formatTranscriptTime,
+  tokenizeTranscriptQuery,
+  filterTranscriptEntries,
+  activeTranscriptIndex,
+  buildTranscriptMarkdown
+} from "./transcript.ts";

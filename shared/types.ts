@@ -145,6 +145,7 @@ export interface ExtensionSettings {
   aiRequestItems: number;
   aiRateLimitRpm: number;
   aiMaxConcurrency: number;
+  autoGlossaryEnabled: boolean;
   debugEnabled: boolean;
   order: string;
   rowGap: number;
@@ -185,3 +186,58 @@ export interface JsonlDoneRecord {
 }
 
 export type JsonlRecord = JsonlUnitRecord | JsonlDoneRecord;
+
+export interface VideoChapter {
+  startMs: number;
+  title: string;
+}
+
+export interface VideoMetadata {
+  videoId: string;
+  channelId: string;
+  channelName: string;
+  title: string;
+  description: string;
+  chapters: VideoChapter[];
+  category?: string;
+  keywords?: string[];
+}
+
+export interface ChannelGlossaryEntry {
+  source: string;
+  target: string;
+  note?: string;
+  origin?: "manual" | "auto";
+  hits?: number;
+  lastSeenAt?: number;
+}
+
+export interface ChannelGlossaryRecord {
+  channelId: string;
+  channelName: string;
+  entries: ChannelGlossaryEntry[];
+  updatedAt: number;
+}
+
+export type ChannelGlossaryStore = Record<string, ChannelGlossaryRecord>;
+
+export interface TopicGlossaryRecord {
+  topic: string;
+  label: string;
+  aliases: string[];
+  entries: ChannelGlossaryEntry[];
+  updatedAt: number;
+}
+
+export type TopicGlossaryStore = Record<string, TopicGlossaryRecord>;
+
+export interface TranscriptEntry {
+  id: string;
+  startMs: number;
+  endMs: number;
+  firstGroup: number;
+  lastGroup: number;
+  source: string;
+  translation: string;
+  translated: boolean;
+}

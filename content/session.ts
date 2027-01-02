@@ -89,7 +89,10 @@ export function createCaptionSessionState(initialVideoId?: string): CaptionSessi
     semanticRegionAheadCache: new Set(),
     navigationPollTimer: null,
     lastDebugCueIdx: -1,
-    weEnabledCC: false
+    weEnabledCC: false,
+    videoMetadata: null,
+    channelGlossary: [],
+    channelGlossaryFingerprint: ""
   };
   return state;
 }

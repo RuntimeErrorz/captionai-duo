@@ -5,6 +5,7 @@ import {
   onInjectMessage,
   sendConfig
 } from "./bridge.ts";
+import { clearActiveChannelGlossary } from "./channel-glossary.ts";
 import { cueTick, stopCueLoop } from "./cue-playback.ts";
 import { scheduleCueRecovery, stopCueRecovery, syncCaptions } from "./cue-recovery.ts";
 import { emitDebug } from "./diagnostics.ts";
@@ -29,6 +30,7 @@ import {
   videoIdFromLocation
 } from "./state-ui.ts";
 import { flushAiLedger } from "./translation-ledger.ts";
+import { removeTranscriptSidebar, syncTranscriptSidebar } from "./transcript-sidebar.ts";
 
 // =========================================================================
 // STATE / TEARDOWN / SPA NAV
@@ -40,6 +42,7 @@ export function teardownAll(reason?: string): void {
   stopCueLoop();
   resetCaptionSessionState(reason || "teardown");
   removeOverlay();
+  if (typeof removeTranscriptSidebar === "function") removeTranscriptSidebar();
   if (typeof clearCaptionTrackState === "function") {
     clearCaptionTrackState();
   } else {
@@ -62,6 +65,13 @@ export function teardownAll(reason?: string): void {
   captionSession.selectedCaptionTrackId = "auto";
   captionSession.selectedTranslationTrackId = "ai";
   captionSession.liveStreamUnsupported = false;
+  captionSession.videoMetadata = null;
+  if (typeof clearActiveChannelGlossary === "function") {
+    clearActiveChannelGlossary();
+  } else {
+    captionSession.channelGlossary = [];
+    captionSession.channelGlossaryFingerprint = "";
+  }
   if (typeof clearManualTranslationCues === "function") {
     clearManualTranslationCues(false);
   } else {
@@ -79,6 +89,7 @@ export function applyStateToDom(sendConfiguration?: boolean): void {
     "ytds-active", !!(settings.enabled && captionSession.currentVideoId)
   );
   if (typeof syncPlayerToggle === "function") syncPlayerToggle();
+  if (typeof syncTranscriptSidebar === "function") syncTranscriptSidebar();
   if (!settings.enabled) {
     teardownAll();
   } else if (captionSession.currentVideoId) {
@@ -97,6 +108,7 @@ export function onNav(): void {
   // and asks the MAIN bridge to consume the same proof-bearing URL twice.
   if (!nextVideoId && !captionSession.currentVideoId) {
     if (typeof syncPlayerToggle === "function") syncPlayerToggle();
+    if (typeof syncTranscriptSidebar === "function") syncTranscriptSidebar();
     return;
   }
   if (nextVideoId && nextVideoId === captionSession.currentVideoId) {
@@ -105,6 +117,7 @@ export function onNav(): void {
       hasCues: !!(captionSession.cueList && captionSession.cueList.length)
     });
     if (typeof syncPlayerToggle === "function") syncPlayerToggle();
+    if (typeof syncTranscriptSidebar === "function") syncTranscriptSidebar();
     if (settings.enabled) {
       ensureOverlay();
       if (!captionSession.cueList) {
@@ -126,6 +139,7 @@ export function onNav(): void {
     "ytds-active", !!(settings.enabled && captionSession.currentVideoId)
   );
   if (typeof syncPlayerToggle === "function") syncPlayerToggle();
+  if (typeof syncTranscriptSidebar === "function") syncTranscriptSidebar();
   emitCaptionStateTransition("content-lifecycle", "navigation", {
     videoId: captionSession.currentVideoId || ""
   });

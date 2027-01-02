@@ -14,6 +14,7 @@ import { groupKey } from "./semantic.ts";
 import { handleAiTranslationProgress } from "./semantic-progress.ts";
 import type { TranslationProgressMessage } from "./semantic-progress.ts";
 import { captionSession } from "./session.ts";
+import { notifyTranscriptDataChanged } from "./transcript-sidebar.ts";
 import {
   AI_REFLOW_KEYS,
   LIVE_STYLE_KEYS,
@@ -83,6 +84,10 @@ export function handleContentRuntimeMessage(
     }
     if (styleChanged && uiDom.overlay) styleOverlay();
     if (needDisplayReflow) scheduleAiDisplayReflow(true);
+    if (Object.prototype.hasOwnProperty.call(patch, "order") &&
+        typeof notifyTranscriptDataChanged === "function") {
+      notifyTranscriptDataChanged(true);
+    }
     sendResponse({ ok: true });
     return;
   }

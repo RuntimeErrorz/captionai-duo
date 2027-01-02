@@ -12,6 +12,7 @@ import {
 } from "../shared/core.ts";
 import type { AlignedChunk, CommitLaneState, CueItem } from "../shared/types.ts";
 import { prefetchAiBatches } from "./cue-playback.ts";
+import { maybeScheduleAutoGlossaryDistill } from "./channel-glossary.ts";
 import { emitDebug } from "./diagnostics.ts";
 import {
   cacheAiDisplayNeighborhood,
@@ -28,6 +29,7 @@ import {
   isLedgerGenerationCurrent
 } from "./session.ts";
 import { extensionContextAlive, sendRuntimeMessage, settings } from "./state-ui.ts";
+import { notifyTranscriptDataChanged } from "./transcript-sidebar.ts";
 import type {
   CaptionSessionToken,
   CommittedSemanticUnit,
@@ -112,11 +114,14 @@ export function aiLedgerStorageKey(): string {
   const videoId = String(captionSession.cueVideoId || "");
   const track = String(captionSession.cueTrackSignature || "");
   if (!videoId || !track) return "";
-  return AI_LEDGER_KEY_PREFIX + videoId + ":" + aiLedgerHash([
+  const parts: unknown[] = [
     track, settings.targetLang, settings.aiBaseUrl, settings.aiModel,
     settings.aiExtraBodyRevision, settings.aiContextPast, settings.aiContextFuture,
     AI_PROMPT_CACHE_VERSION
-  ]);
+  ];
+  const glossaryFp = String(captionSession.channelGlossaryFingerprint || "");
+  if (glossaryFp) parts.push("glossary:" + glossaryFp);
+  return AI_LEDGER_KEY_PREFIX + videoId + ":" + aiLedgerHash(parts);
 }
 
 function aiLedgerStore(): chrome.storage.StorageArea | null {
@@ -405,6 +410,7 @@ export function hydrateAiLedgerUnits(units: unknown): LedgerUnitRecord[] {
     for (const [regionIndex, state] of captionSession.semanticCommitStateByRegion) {
       aiSkipCommittedBlock(regionIndex, state);
     }
+    if (typeof notifyTranscriptDataChanged === "function") notifyTranscriptDataChanged();
   }
   return hydrated;
 }
@@ -508,6 +514,9 @@ export function loadAiTranslationLedger(options?: { startupGrace?: boolean }): P
     });
     if ((hydrated.length || hadStartupGrace) && typeof repaintActiveAiTranslation === "function") {
       repaintActiveAiTranslation();
+    }
+    if (hydrated.length && typeof maybeScheduleAutoGlossaryDistill === "function") {
+      maybeScheduleAutoGlossaryDistill();
     }
     // Requests were held while loading; resume them from the playhead.
     const active = captionSession.activeGroupIdx;

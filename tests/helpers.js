@@ -21,6 +21,8 @@ const SHARED_FILES = Object.freeze([
   "shared/alignment.ts",
   "shared/display.ts",
   "shared/stream.ts",
+  "shared/context-metadata.ts",
+  "shared/transcript.ts",
   "shared/index.ts"
 ]);
 
@@ -32,6 +34,7 @@ const CONTENT_FILES = Object.freeze([
   "content/player-toggle.ts",
   "content/diagnostics.ts",
   "content/session.ts",
+  "content/channel-glossary.ts",
   "content/semantic-policy.ts",
   "content/cue-playback.ts",
   "content/display.ts",
@@ -41,6 +44,8 @@ const CONTENT_FILES = Object.freeze([
   "content/semantic-progress.ts",
   "content/semantic.ts",
   "content/translation-ledger.ts",
+  "content/transcript-data.ts",
+  "content/transcript-sidebar.ts",
   "content/cue-indicator.ts",
   "content/export.ts",
   "content/bridge.ts",
@@ -56,6 +61,7 @@ const BACKGROUND_FILES = Object.freeze([
   "background/rate-limit.ts",
   "background/http.ts",
   "background/translation.ts",
+  "background/glossary.ts",
   "background/ledger.ts",
   "background/messages.ts",
   "background/index.ts",
@@ -68,6 +74,7 @@ const POPUP_FILES = Object.freeze([
   "popup/profile-menu.ts",
   "popup/config-transfer.ts",
   "popup/ai-controls.ts",
+  "popup/channel-glossary.ts",
   "popup/tools.ts",
   "popup/index.ts"
 ]);
@@ -79,6 +86,7 @@ const MAIN_SHARED_FILES = Object.freeze([
 
 const MAIN_FILES = Object.freeze([
   "inject/caption-tracks.ts",
+  "inject/video-metadata.ts",
   "inject/track-transport.ts",
   "inject/translation-track.ts",
   "inject/network-hooks.ts",
@@ -155,6 +163,7 @@ const CONTENT_HOOK_NAMES = new Set([
   "applyStateToDom",
   "styleOverlay",
   "syncPlayerToggle",
+  "syncTranscriptSidebar",
   "semanticDisplayWidth"
 ]);
 
@@ -201,6 +210,7 @@ function loadTsModulesInVm(context, files, options = {}) {
   const sourceOverrides = options.sources || {};
   const loadedSet = new Set(fileList);
   if (loadedSet.has("content/semantic.ts")) loadedSet.add("content/semantic-progress.ts");
+  if (loadedSet.has("content/transcript-sidebar.ts")) loadedSet.add("content/transcript-data.ts");
   if (loadedSet.has("popup/index.ts")) {
     for (const f of POPUP_FILES) loadedSet.add(f);
   }

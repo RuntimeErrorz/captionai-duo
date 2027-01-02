@@ -1,12 +1,14 @@
 // Content-runtime TypeScript types (shared across content/* modules).
 import type {
   AlignedChunk,
+  ChannelGlossaryEntry,
   CommitLaneState,
   CommitRegion,
   CueGroup,
   CueItem,
   ScheduleLatencyStats,
-  TranslationItem
+  TranslationItem,
+  VideoMetadata
 } from "../shared/types.ts";
 
 export interface CaptionSessionToken {
@@ -233,6 +235,9 @@ export interface CaptionSessionState {
   navigationPollTimer: ReturnType<typeof setInterval> | null;
   lastDebugCueIdx: number;
   weEnabledCC: boolean;
+  videoMetadata: VideoMetadata | null;
+  channelGlossary: ChannelGlossaryEntry[];
+  channelGlossaryFingerprint: string;
 }
 
 export interface ContentDiagnosticContext {

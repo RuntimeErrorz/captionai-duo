@@ -5,6 +5,10 @@ import {
   aiErrorMessage,
   normalizeAiMaxConcurrency
 } from "../shared/core.ts";
+import {
+  normalizeChannelGlossaryEntries,
+  normalizeVideoMetadata
+} from "../shared/context-metadata.ts";
 import { videoIdMatchesPageUrls } from "../shared/youtube-url.ts";
 import type { TranslationListResult } from "../shared/types.ts";
 import {
@@ -33,6 +37,12 @@ import {
 } from "./rate-limit.ts";
 import { sendTranslationBatchProgress } from "./http.ts";
 import { aiTranslateBatch } from "./translation.ts";
+import {
+  classifyLockedTermTopic,
+  distillVideoGlossary,
+  parseClassifyLockedTermRequest,
+  parseGlossaryDistillRequest
+} from "./glossary.ts";
 import { ledgerReadEntry, ledgerWriteEntry } from "./ledger.ts";
 
 const AI_REQUEST_ID_PATTERN = /^[A-Za-z0-9:_-]{1,128}$/;
@@ -209,6 +219,11 @@ function parseTranslateBatch(msg: Record<string, unknown>, sender: chrome.runtim
     return null;
   }
   const rawGuard = msg.commitGuardLocal;
+  const videoId = String(msg.videoId || "");
+  const rawMeta = msg.videoMetadata != null ? normalizeVideoMetadata(msg.videoMetadata) : null;
+  const videoMetadata = rawMeta && (!rawMeta.videoId || rawMeta.videoId === videoId) ? rawMeta : null;
+  const channelGlossary = msg.channelGlossary != null
+    ? normalizeChannelGlossaryEntries(msg.channelGlossary) : [];
   return {
     items,
     targetLang,
@@ -216,7 +231,9 @@ function parseTranslateBatch(msg: Record<string, unknown>, sender: chrome.runtim
     contextBefore,
     contextAfter,
     requestId,
-    videoId: String(msg.videoId || ""),
+    videoId,
+    videoMetadata,
+    channelGlossary,
     urgent: !!msg.urgent,
     debug: !!msg.debug,
     maxConcurrency: normalizeAiMaxConcurrency(msg.maxConcurrency, 4),
@@ -404,6 +421,8 @@ function handleTranslateBatch(
       urgent: batch.urgent,
       bypassCache: !!msg.bypassCache,
       commitGuardLocal: batch.commitGuardLocal,
+      videoMetadata: batch.videoMetadata,
+      channelGlossary: batch.channelGlossary.length ? batch.channelGlossary : null,
       onRegisterPromote: (fn) => {
         if (typeof fn !== "function") return;
         promoteObservers.add(fn);
@@ -492,6 +511,50 @@ type MessageHandler = (
   sendResponse: SendResponseFn
 ) => boolean;
 
+function handleDistillGlossary(
+  msg: Record<string, unknown>,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: SendResponseFn
+): boolean {
+  const fromYoutube = isYoutubeSender(sender);
+  const fromExtension = isExtensionPageSender(sender);
+  if (!fromYoutube && !fromExtension) {
+    sendResponse({ ok: false, error: "untrusted sender", errorCode: "AI_UNTRUSTED_SENDER" });
+    return false;
+  }
+  const req = parseGlossaryDistillRequest(msg);
+  if (!req || (fromYoutube && !videoIdMatchesPageUrls(req.videoId, senderPageUrls(sender)))) {
+    sendResponse({ ok: false, error: "invalid glossary distill request" });
+    return false;
+  }
+  return respondAsync(
+    distillVideoGlossary(req),
+    sendResponse,
+    (result) => result
+  );
+}
+
+function handleClassifyLockedTerm(
+  msg: Record<string, unknown>,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: SendResponseFn
+): boolean {
+  if (!isYoutubeSender(sender)) {
+    sendResponse({ ok: false, error: "untrusted sender", errorCode: "AI_UNTRUSTED_SENDER" });
+    return false;
+  }
+  const req = parseClassifyLockedTermRequest(msg);
+  if (!req || !videoIdMatchesPageUrls(req.videoId, senderPageUrls(sender))) {
+    sendResponse({ ok: false, error: "invalid term classification request" });
+    return false;
+  }
+  return respondAsync(
+    classifyLockedTermTopic(req),
+    sendResponse,
+    (result) => result
+  );
+}
+
 const RUNTIME_MESSAGE_HANDLERS: Readonly<Record<string, MessageHandler>> = Object.freeze({
   getAiTokenUsage: (_msg, sender, sendResponse) =>
     respondPopupAsync(sender, sendResponse, () => currentAiTokenUsage(), (usage) => ({ ok: true, usage })),
@@ -505,6 +568,8 @@ const RUNTIME_MESSAGE_HANDLERS: Readonly<Record<string, MessageHandler>> = Objec
   clearTranslationCache: handleClearTranslationCache,
   ledgerRead: handleLedgerRead,
   ledgerWrite: handleLedgerWrite,
+  distillGlossary: handleDistillGlossary,
+  classifyLockedTerm: handleClassifyLockedTerm,
   cancelAiTranslation: handleCancelAiTranslation,
   cancelAiTranslationRequest: handleCancelAiTranslationRequest,
   promoteAiTranslationRequest: handlePromoteAiTranslationRequest,

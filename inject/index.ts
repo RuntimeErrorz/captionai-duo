@@ -14,6 +14,7 @@ import * as translationTrack from "./translation-track.ts";
 import * as networkHooks from "./network-hooks.ts";
 import type { NetworkHookResponseMeta } from "./network-hooks.ts";
 import * as playerSession from "./player-session.ts";
+import * as videoMetadata from "./video-metadata.ts";
 
 interface InjectGuardWindow extends Window {
   __ytdsInjected?: boolean;
@@ -67,6 +68,7 @@ interface InjectGuardWindow extends Window {
   let latestOriginalUrl = "";
   let sessionDonorUrl = "";
   let liveStreamNotified = false;
+  let videoMetadataFingerprint = "";
 
   let currentVideoId = videoIdFromLocation();
 
@@ -147,7 +149,19 @@ interface InjectGuardWindow extends Window {
     });
   }
 
+  function publishVideoMetadata(force?: boolean): void {
+    try {
+      const meta = videoMetadata.scanVideoMetadata(currentVideoId);
+      if (!meta) return;
+      const fp = videoMetadata.videoMetadataFingerprint(meta);
+      if (cfg && !force && fp === videoMetadataFingerprint) return;
+      if (cfg) videoMetadataFingerprint = fp;
+      post("video-metadata", { metadata: meta });
+    } catch (_e) { /* never throw */ }
+  }
+
   function postCaptionTracks(force?: boolean, skipSourceSelection?: boolean): boolean {
+    publishVideoMetadata(force);
     let catalog = null;
     try { catalog = trackCatalog.scan(currentVideoId); } catch (_e) {
       return availableCaptionTracks.length > 0;
@@ -679,6 +693,7 @@ interface InjectGuardWindow extends Window {
         captionTrackSources = new Map();
         captionTrackSourceKeys = new Map();
         captionTrackFingerprint = "";
+        videoMetadataFingerprint = "";
         resetSelectedSource();
         postCaptionTracks(true);
         return true;

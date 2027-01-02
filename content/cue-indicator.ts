@@ -11,6 +11,7 @@ import { buildHybridCueGroups, cueTrackFingerprint, groupKey } from "./semantic.
 import { captionSession } from "./session.ts";
 import { sanitizeCueList, setTranslation, settings } from "./state-ui.ts";
 import { loadAiTranslationLedger } from "./translation-ledger.ts";
+import { notifyTranscriptDataChanged } from "./transcript-sidebar.ts";
 
 export function pendingTranslationScopeKey(gIdx: number): string {
   return sharedPendingTranslationScopeKey(gIdx, captionSession.semanticGroupToBatch);
@@ -94,6 +95,7 @@ export function onCues(data: IncomingCuesMessage): void {
   captionSession.cueSourceLang = nextSourceLang;
   captionSession.lastDebugCueIdx = -1;
   buildHybridCueGroups(captionSession.cueList);
+  if (typeof notifyTranscriptDataChanged === "function") notifyTranscriptDataChanged(true);
   if (typeof loadAiTranslationLedger === "function" &&
       !(typeof manualTranslationSelected === "function" && manualTranslationSelected()) &&
       !isSameLanguage(captionSession.cueSourceLang, settings.targetLang)) {

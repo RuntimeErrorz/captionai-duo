@@ -16,9 +16,20 @@ import {
   preparePromptContexts
 } from "../shared/core.ts";
 import { aiConcurrencyStatus } from "../shared/commit-state.ts";
+import {
+  channelGlossaryFingerprint,
+  compressVideoMetadataForPrompt
+} from "../shared/context-metadata.ts";
 import { sanitizeDiagnosticValue } from "../shared/diagnostics.ts";
 import { isYoutubePageUrl } from "../shared/youtube-url.ts";
-import type { AiTokenUsage, PromptContextEntry, TranslationItem, TranslationListResult } from "../shared/types.ts";
+import type {
+  AiTokenUsage,
+  ChannelGlossaryEntry,
+  PromptContextEntry,
+  TranslationItem,
+  TranslationListResult,
+  VideoMetadata
+} from "../shared/types.ts";
 import { enqueueAiLedgerTx } from "./ledger.ts";
 import type {
   AiBatchSubscriber,
@@ -408,13 +419,21 @@ export function aiResponseCacheId(
   targetLang: string,
   sourceLang: string,
   contextBefore: PromptContextEntry[],
-  contextAfter: PromptContextEntry[]
+  contextAfter: PromptContextEntry[],
+  promptContext?: {
+    videoMetadata?: VideoMetadata | null;
+    channelGlossary?: ChannelGlossaryEntry[] | null;
+  } | null
 ): string {
   const currentItems = Array.isArray(items) ? items.filter(Boolean) : [];
   const preparedContext = preparePromptContexts(
     contextBefore, contextAfter, config.contextPast, config.contextFuture,
     currentItems, MAX_PROMPT_SOURCE_CHARS
   );
+  const metadataPrompt = promptContext && promptContext.videoMetadata
+    ? compressVideoMetadataForPrompt(promptContext.videoMetadata) : "";
+  const glossaryFp = promptContext && promptContext.channelGlossary
+    ? channelGlossaryFingerprint(promptContext.channelGlossary) : "";
   const canonical = JSON.stringify({
     version: AI_PROMPT_CACHE_VERSION,
     endpoint: String(config.endpoint || ""),
@@ -429,7 +448,9 @@ export function aiResponseCacheId(
     // identity so equal text at different timeline locations cannot collide.
     absoluteIds: currentItems.map((item) => String((item && item.id) || "")),
     past: compactAiPromptContextRows(preparedContext.past),
-    future: compactAiPromptContextRows(preparedContext.future)
+    future: compactAiPromptContextRows(preparedContext.future),
+    ...(metadataPrompt ? { videoMetadata: metadataPrompt } : {}),
+    ...(glossaryFp ? { channelGlossary: glossaryFp } : {})
   });
   return `${canonical.length}:${hashCacheText(canonical, 2166136261).toString(36)}:` +
     hashCacheText(canonical, 3339675911).toString(36);

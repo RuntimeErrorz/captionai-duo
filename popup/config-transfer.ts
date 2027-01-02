@@ -16,7 +16,14 @@ import {
   normalizeTargetLang,
   parseAiExtraBody
 } from "../shared/core.ts";
-import type { ExtensionSettings } from "../shared/types.ts";
+import {
+  AI_CHANNEL_GLOSSARY_REVISION_KEY,
+  AI_CHANNEL_GLOSSARY_STORE_KEY,
+  AI_TOPIC_GLOSSARY_STORE_KEY,
+  normalizeChannelGlossaryStore,
+  normalizeTopicGlossaryStore
+} from "../shared/context-metadata.ts";
+import type { ChannelGlossaryStore, ExtensionSettings, TopicGlossaryStore } from "../shared/types.ts";
 import {
   AI_CONFIG_PROFILE_STORE_KEY,
   cancelPendingSyncPatch,
@@ -34,7 +41,11 @@ export const CONFIG_BACKUP_FORMAT = "captionai-duo-settings";
 export const CONFIG_BACKUP_VERSION = 1;
 export const CONFIG_BACKUP_MAX_BYTES = 1024 * 1024;
 export const CONFIG_LOCAL_KEYS = Object.freeze([
-  "aiApiKeys", "aiExtraBodyProfiles", AI_CONFIG_PROFILE_STORE_KEY
+  "aiApiKeys",
+  "aiExtraBodyProfiles",
+  AI_CONFIG_PROFILE_STORE_KEY,
+  AI_CHANNEL_GLOSSARY_STORE_KEY,
+  AI_TOPIC_GLOSSARY_STORE_KEY
 ]);
 
 export interface ConfigBackup {
@@ -46,6 +57,8 @@ export interface ConfigBackup {
     aiApiKeys: Record<string, string>;
     aiExtraBodyProfiles: Record<string, string>;
     [AI_CONFIG_PROFILE_STORE_KEY]: AiConfigProfileStore;
+    [AI_CHANNEL_GLOSSARY_STORE_KEY]?: ChannelGlossaryStore;
+    [AI_TOPIC_GLOSSARY_STORE_KEY]?: TopicGlossaryStore;
   };
 }
 
@@ -188,6 +201,8 @@ export function normalizeConfigBackup(value: unknown): ConfigBackup {
   if (!profileStore) throw new Error("missing-profiles");
   const apiKeys = normalizeBackupStringMap(local.aiApiKeys, 8192, false);
   const extraBodies = normalizeBackupStringMap(local.aiExtraBodyProfiles, 4096, true);
+  const channelGlossaries = normalizeChannelGlossaryStore(local[AI_CHANNEL_GLOSSARY_STORE_KEY]);
+  const topicGlossaries = normalizeTopicGlossaryStore(local[AI_TOPIC_GLOSSARY_STORE_KEY]);
   const activeProfile = profileStore.profiles.find(
     (profile) => profile.id === profileStore.activeId
   )!;
@@ -214,7 +229,9 @@ export function normalizeConfigBackup(value: unknown): ConfigBackup {
     local: {
       aiApiKeys: apiKeys,
       aiExtraBodyProfiles: extraBodies,
-      [AI_CONFIG_PROFILE_STORE_KEY]: profileStore
+      [AI_CONFIG_PROFILE_STORE_KEY]: profileStore,
+      ...(Object.keys(channelGlossaries).length ? { [AI_CHANNEL_GLOSSARY_STORE_KEY]: channelGlossaries } : {}),
+      ...(Object.keys(topicGlossaries).length ? { [AI_TOPIC_GLOSSARY_STORE_KEY]: topicGlossaries } : {})
     }
   };
 }
@@ -234,7 +251,9 @@ export function createConfigBackup(syncValue: unknown, localValue: unknown, nowV
     local: {
       aiApiKeys: normalizeBackupStringMap(local.aiApiKeys, 8192, false),
       aiExtraBodyProfiles: normalizeBackupStringMap(local.aiExtraBodyProfiles, 4096, true),
-      [AI_CONFIG_PROFILE_STORE_KEY]: profileStore
+      [AI_CONFIG_PROFILE_STORE_KEY]: profileStore,
+      [AI_CHANNEL_GLOSSARY_STORE_KEY]: normalizeChannelGlossaryStore(local[AI_CHANNEL_GLOSSARY_STORE_KEY]),
+      [AI_TOPIC_GLOSSARY_STORE_KEY]: normalizeTopicGlossaryStore(local[AI_TOPIC_GLOSSARY_STORE_KEY])
     }
   };
   return normalizeConfigBackup(backup);
@@ -273,7 +292,20 @@ export async function applyConfigBackup(backupValue: unknown): Promise<ConfigBac
 
   // Materialize local secrets/profiles before updating sync so storage.onChanged
   // listeners in content/background never observe a new revision with stale local keys.
-  await chrome.storage.local.set(backup.local);
+  const localPatch: Record<string, unknown> = {
+    ...backup.local,
+    [AI_CHANNEL_GLOSSARY_STORE_KEY]: normalizeChannelGlossaryStore(backup.local[AI_CHANNEL_GLOSSARY_STORE_KEY]),
+    [AI_TOPIC_GLOSSARY_STORE_KEY]: normalizeTopicGlossaryStore(backup.local[AI_TOPIC_GLOSSARY_STORE_KEY])
+  };
+  await chrome.storage.local.set(localPatch);
+  try {
+    const revGot = (await chrome.storage.local.get({ [AI_CHANNEL_GLOSSARY_REVISION_KEY]: null })) as Record<string, unknown>;
+    const prev = revGot && revGot[AI_CHANNEL_GLOSSARY_REVISION_KEY] as { rev?: unknown } | null | undefined;
+    const prevRev = Math.max(0, Number(prev && prev.rev) || 0);
+    await chrome.storage.local.set({
+      [AI_CHANNEL_GLOSSARY_REVISION_KEY]: { rev: prevRev + 1, channelId: "", at: Date.now() }
+    });
+  } catch (_e) { /* ignore */ }
   await chrome.storage.sync.set(backup.settings);
   return backup;
 }

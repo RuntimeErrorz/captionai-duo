@@ -60,6 +60,7 @@ export const DEFAULTS: Readonly<ExtensionSettings> = Object.freeze({
   aiRequestItems: AI_REQUEST_ITEMS_MAX,
   aiRateLimitRpm: 0,
   aiMaxConcurrency: 4,
+  autoGlossaryEnabled: false,
   debugEnabled: false,
   order: "trans-top",
   rowGap: 4,

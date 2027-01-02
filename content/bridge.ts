@@ -1,4 +1,7 @@
 // Bridge messages from the MAIN-world timedtext interceptor.
+import { normalizeChannelId, normalizeVideoMetadata } from "../shared/context-metadata.ts";
+import { maybeScheduleAutoGlossaryDistill, refreshActiveChannelGlossary } from "./channel-glossary.ts";
+import { notifyTranscriptDataChanged } from "./transcript-sidebar.ts";
 import { computeCueEnds } from "./display.ts";
 import { onCues } from "./cue-indicator.ts";
 import type { IncomingCuesMessage } from "./cue-indicator.ts";
@@ -48,6 +51,30 @@ export function onInjectMessage(evt: MessageEvent): void {
   if (evt.origin !== location.origin) return;
   const d = evt.data as Record<string, unknown> | null | undefined;
   if (!d || d.source !== "ytds-inject") return;
+  if (d.type === "video-metadata") {
+    if (!captionSession.currentVideoId || d.videoId !== captionSession.currentVideoId) return;
+    const meta = normalizeVideoMetadata(d.metadata);
+    if (!meta || (meta.videoId && meta.videoId !== captionSession.currentVideoId)) return;
+    const prevChannelId = String((captionSession.videoMetadata && captionSession.videoMetadata.channelId) || "");
+    captionSession.videoMetadata = meta;
+    emitDebug("video-metadata-received", {
+      videoId: meta.videoId || captionSession.currentVideoId,
+      channelId: meta.channelId,
+      channelName: meta.channelName,
+      titleChars: meta.title.length,
+      descriptionChars: meta.description.length,
+      chapterCount: meta.chapters.length
+    });
+    if (meta.channelId && meta.channelId !== prevChannelId &&
+        typeof refreshActiveChannelGlossary === "function") {
+      void refreshActiveChannelGlossary(meta.channelId, "metadata");
+    }
+    if (typeof maybeScheduleAutoGlossaryDistill === "function") {
+      maybeScheduleAutoGlossaryDistill();
+    }
+    if (typeof notifyTranscriptDataChanged === "function") notifyTranscriptDataChanged();
+    return;
+  }
   if (d.type === "caption-tracks") {
     if (!captionSession.currentVideoId || d.videoId !== captionSession.currentVideoId) return;
     const tracks = Array.isArray(d.tracks)
@@ -261,10 +288,81 @@ export function requestCaptionTrackCatalog(force?: boolean): void {
   } catch (_e) { /* ignore */ }
 }
 
+function readChannelFromDom(): { channelId: string; channelName: string; title: string } {
+  if (typeof document === "undefined" || !document) {
+    return { channelId: "", channelName: "", title: "" };
+  }
+  let channelId = "";
+  let channelName = "";
+  let title = "";
+  try {
+    const metaChannel = document.querySelector('meta[itemprop="channelId"]') as HTMLMetaElement | null;
+    if (metaChannel && metaChannel.content) {
+      channelId = normalizeChannelId(metaChannel.content);
+    }
+    const ownerLinks = typeof document.querySelectorAll === "function"
+      ? Array.from(document.querySelectorAll(
+          'ytd-watch-metadata ytd-video-owner-renderer a[href], ytd-watch-metadata ytd-channel-name a[href], #owner ytd-channel-name a[href]'
+        ))
+      : [];
+    for (const node of ownerLinks) {
+      const link = node as HTMLAnchorElement;
+      if (typeof link.closest === "function" && link.closest("[hidden]")) continue;
+      const href = String(link.getAttribute && link.getAttribute("href") || "");
+      const text = String(link.textContent || "").replace(/\s+/g, " ").trim();
+      if (!channelName && text) channelName = text.slice(0, 100);
+      if (!channelId && href) {
+        const ucMatch = /\/channel\/(UC[A-Za-z0-9_-]{10,40})/.exec(href);
+        if (ucMatch) channelId = normalizeChannelId(ucMatch[1]);
+        else {
+          const handleMatch = /^\/(@[A-Za-z0-9._-]{2,60})(?:\/|$|\?)/.exec(href);
+          if (handleMatch) channelId = normalizeChannelId(handleMatch[1]);
+        }
+      }
+      if (channelId && channelName) break;
+    }
+    const titleEl = document.querySelector(
+      "h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string"
+    );
+    if (titleEl && titleEl.textContent) {
+      title = titleEl.textContent.replace(/\s+/g, " ").trim().slice(0, 160);
+    }
+  } catch (_e) { /* ignore DOM fallback errors */ }
+  return { channelId, channelName, title };
+}
+
+export function ensureDomFallbackVideoMetadata(): void {
+  if (!captionSession.currentVideoId) return;
+  const existing = captionSession.videoMetadata;
+  if (existing && existing.channelId) return;
+  const dom = readChannelFromDom();
+  if (!dom.channelId && !dom.channelName && !dom.title) return;
+  const merged = normalizeVideoMetadata({
+    videoId: captionSession.currentVideoId,
+    channelId: (existing && existing.channelId) || dom.channelId,
+    channelName: (existing && existing.channelName) || dom.channelName,
+    title: (existing && existing.title) || dom.title,
+    description: (existing && existing.description) || "",
+    chapters: (existing && existing.chapters) || []
+  });
+  if (!merged) return;
+  const prevChannelId = String((existing && existing.channelId) || "");
+  captionSession.videoMetadata = merged;
+  if (merged.channelId && merged.channelId !== prevChannelId &&
+      typeof refreshActiveChannelGlossary === "function") {
+    void refreshActiveChannelGlossary(merged.channelId, "dom-fallback");
+  }
+}
+
 export function captionTrackResponse() {
+  ensureDomFallbackVideoMetadata();
+  const meta = captionSession.videoMetadata;
   return {
     ok: true,
     videoId: captionSession.currentVideoId,
+    channelId: String((meta && meta.channelId) || ""),
+    channelName: String((meta && meta.channelName) || ""),
+    videoTitle: String((meta && meta.title) || ""),
     tracks: captionSession.availableCaptionTracks.map((track) => ({ ...track })),
     preferredTrackId: captionSession.preferredCaptionTrackId,
     selectedTrackId: normalizeCaptionTrackSelection(captionSession.selectedCaptionTrackId) || "auto",
@@ -299,6 +397,7 @@ export function onManualTranslationCues(data: IncomingCuesMessage | null | undef
   list.sort((a, b) => a.start - b.start);
   computeCueEnds(list);
   captionSession.translationCueList = list;
+  if (typeof notifyTranscriptDataChanged === "function") notifyTranscriptDataChanged(true);
   if (captionSession.cueList) cueTick();
 }
 

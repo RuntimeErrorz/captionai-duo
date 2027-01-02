@@ -178,6 +178,33 @@
       <button id="aiGrantPermission" type="button" class="grant-btn" data-i18n="aiGrantPermission" hidden>授权访问</button>
     </section>
 
+    <section class="card" id="panel-channel-glossary"
+             data-workspace-panel="translation">
+      <div class="card-head">
+        <h2 class="card-title" data-i18n="secChannelGlossary">术语库</h2>
+        <label class="chk">
+          <input type="checkbox" id="autoGlossaryEnabled" />
+          <span data-i18n="autoGlossaryEnable">AI 自动学习术语</span>
+        </label>
+      </div>
+      <div class="tabs" id="glossaryScopeTabs" role="tablist"
+           aria-label="术语库视图" data-i18n-aria="glossaryScopeTabsAria">
+        <button class="tab on" id="glossaryTabChannels" data-glossary-scope="channels"
+                type="button" role="tab" aria-selected="true"
+                data-i18n="glossaryTabChannels">按频道</button>
+        <button class="tab" id="glossaryTabTopics" data-glossary-scope="topics"
+                type="button" role="tab" aria-selected="false"
+                data-i18n="glossaryTabTopics">按主题</button>
+      </div>
+      <input id="glossarySearchInput" type="text" autocomplete="off" spellcheck="false"
+             placeholder="筛选频道、主题或术语…" data-i18n-aria="glossarySearchAria"
+             aria-label="筛选频道、主题或术语" />
+      <div id="glossaryTree" class="glossary-tree" role="region"
+           aria-label="术语列表" data-i18n-aria="glossaryTreeAria"></div>
+      <p id="glossaryEmpty" class="engine-hint glossary-empty" hidden></p>
+      <p class="export-msg" id="channelGlossaryMsg" role="status" aria-live="polite" hidden></p>
+    </section>
+
     <!-- ============================ Token usage ============================ -->
     <section class="card" id="panel-token-usage"
              data-workspace-panel="tools" hidden>

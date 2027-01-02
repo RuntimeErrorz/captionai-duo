@@ -11,10 +11,12 @@ import {
   normalizeAiRequestItems,
   normalizeTargetLang
 } from "../shared/core.ts";
+import { AI_CHANNEL_GLOSSARY_REVISION_KEY } from "../shared/context-metadata.ts";
 import { resolveFullscreenState } from "../shared/display.ts";
 import type { CueItem, CuePart, ExtensionSettings } from "../shared/types.ts";
 import { videoIdFromUrl } from "../shared/youtube-url.ts";
 import { manualTranslationSelected, sendConfig } from "./bridge.ts";
+import { maybeScheduleAutoGlossaryDistill, refreshActiveChannelGlossary } from "./channel-glossary.ts";
 import { cueTick, prefetchAiBatches, stopCueLoop } from "./cue-playback.ts";
 import { scheduleCueRecovery, stopCueRecovery, syncCaptions } from "./cue-recovery.ts";
 import { emitDebug } from "./diagnostics.ts";
@@ -26,6 +28,7 @@ import { aiRequestBatch, buildSemanticCommitRegions } from "./semantic.ts";
 import { cancelAiPrefetchRequests } from "./semantic-requests.ts";
 import { captionSession, invalidateCaptionSession, resetCaptionSessionState } from "./session.ts";
 import { loadAiTranslationLedger } from "./translation-ledger.ts";
+import { notifyTranscriptDataChanged, stopTranscriptSidebar } from "./transcript-sidebar.ts";
 
 // ---- i18n ----------------------------------------------------------------
 // Safe wrapper around chrome.i18n.getMessage: returns the localized string,
@@ -184,6 +187,7 @@ export function stopForInvalidatedExtensionContext(): void {
   captionSession.sentGroups = null;
   document.documentElement.classList.remove("ytds-active");
   if (typeof stopPlayerToggle === "function") stopPlayerToggle();
+  if (typeof stopTranscriptSidebar === "function") stopTranscriptSidebar();
   removeOverlay();
 }
 
@@ -286,6 +290,26 @@ function handleStorageChange(
         restartAiTranslationSession("cache-cleared", { discardLedger: true });
       }
     }
+    const glossaryChange = changes && changes[AI_CHANNEL_GLOSSARY_REVISION_KEY];
+    if (glossaryChange && typeof refreshActiveChannelGlossary === "function") {
+      const gNext = glossaryChange.newValue as { rev?: unknown; channelId?: unknown; source?: unknown } | null | undefined;
+      const gPrev = glossaryChange.oldValue as { rev?: unknown } | null | undefined;
+      const nextGRev = Math.max(0, Number(gNext && gNext.rev) || 0);
+      const prevGRev = Math.max(0, Number(gPrev && gPrev.rev) || 0);
+      if (nextGRev > prevGRev) {
+        const changedChannel = String((gNext && gNext.channelId) || "");
+        const activeChannel = String((captionSession.videoMetadata && captionSession.videoMetadata.channelId) || "");
+        const source = String((gNext && gNext.source) || "");
+        const keepCurrentCache = source === "auto-distill" || source === "sidebar-manual";
+        if (!changedChannel || (activeChannel && changedChannel === activeChannel)) {
+          void refreshActiveChannelGlossary(
+            activeChannel || undefined,
+            source || "updated",
+            { allowRestart: !keepCurrentCache }
+          );
+        }
+      }
+    }
     return;
   }
   if (area !== "sync") return;
@@ -334,11 +358,16 @@ function handleStorageChange(
     }
   }
   const enabledChanged = Object.prototype.hasOwnProperty.call(changes, "enabled");
+  const autoGlossaryChanged = Object.prototype.hasOwnProperty.call(changes, "autoGlossaryEnabled");
   if ((settings.enabled || enabledChanged) && typeof applyStateToDom === "function") {
     applyStateToDom(false);
   }
   if (typeof syncPlayerToggle === "function") syncPlayerToggle();
   if (uiDom.overlay) styleOverlay();   // position/fonts/colors/bg/stroke/sizes apply live
+  if (Object.prototype.hasOwnProperty.call(changes, "order") &&
+      typeof notifyTranscriptDataChanged === "function") {
+    notifyTranscriptDataChanged(true);
+  }
   if (needDisplayReflow && typeof scheduleAiDisplayReflow === "function") scheduleAiDisplayReflow(true);
   if (enabledChanged && typeof syncCaptions === "function") syncCaptions();   // master switch flipped from popup
   if (needRetranslate && settings.enabled) {
@@ -349,6 +378,11 @@ function handleStorageChange(
       if (typeof aiRequestBatch === "function") aiRequestBatch(captionSession.activeGroupIdx, true, true);
       if (typeof prefetchAiBatches === "function") prefetchAiBatches(captionSession.activeGroupIdx, false);
     }
+  }
+  if (!needRetranslate && settings.enabled && settings.autoGlossaryEnabled === true &&
+      (autoGlossaryChanged || enabledChanged) &&
+      typeof maybeScheduleAutoGlossaryDistill === "function") {
+    maybeScheduleAutoGlossaryDistill();
   }
   if (enabledChanged && settings.enabled && !captionSession.cueList) {
     if (typeof sendConfig === "function") sendConfig("enabled");
